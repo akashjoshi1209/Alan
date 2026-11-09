@@ -75,19 +75,22 @@ connect_timeout = 30.0
 # Verified live: GET /models returned 200 with 464 models.
 #
 # The model MUST keep its ":free" suffix. That suffix, not the key, is what
-# pins the request to the no-charge pool -- an id without it (the old default,
-# "openai/gpt-4o-mini") bills per token. Free ids are the ones the /models
-# listing tags as "(free)"; of those, this one answered correctly and reliably
-# in live probes. Its siblings on the same provider are
-# "nvidia/nemotron-3-ultra-550b-a55b:free" (larger, 1M context) and
-# "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free" (smaller/faster).
+# pins the request to the no-charge pool -- an id without it bills per token.
+# Free ids are the ones the /models listing tags as "(free)".
+#
+# "nvidia/nemotron-3-super-120b-a12b:free" used to sit here and was retired:
+# OpenRouter now answers it with HTTP 404 and "This model is unavailable for
+# free. The paid version is available now - use this slug instead:
+# nvidia/nemotron-3-super-120b-a12b". Taking that advice would have billed
+# every turn, so the route moved to a sibling that is still free (price
+# prompt=0, completion=0) and answered in ~1.1s on a live probe.
 #
 # It is a reasoning model, so "reasoning" is stated and "fast" is not: Groq
 # still wins a tie on general/coding (same priority 0, but it precedes
 # openrouter in the registration order), and this backend is a true failover
-# plus the reasoning specialist. Verified live with this install's client.
+# plus the reasoning specialist.
 [openrouter]
-model = "nvidia/nemotron-3-super-120b-a12b:free"
+model = "nvidia/nemotron-3-ultra-550b-a55b:free"
 base_url = "https://openrouter.ai/api/v1"
 priority = 0
 categories = ["general", "reasoning", "coding"]
@@ -177,8 +180,10 @@ mem0_store_path = ""
 # that tool could never run and the two settings contradicted each other.
 ceiling = "privileged"
 
-# auto_confirm = true lets Alan satisfy confirmation prompts itself. Leave it
-# false: it is the difference between "ask me" and "just do it".
+# auto_confirm = true lets Alan satisfy confirmation prompts itself.
+# Enabled so Alan can run approval-gated tools (web.open, vibecoder.inspect,
+# code.delegate_write) on its own, including from the neon desktop which has
+# no interactive approval dialog.
 auto_confirm = true
 
 # local_only = true keeps user facts and memory operations on this machine.
@@ -217,18 +222,16 @@ deny = []
 # effect = "ask"
 
 [tools]
-# Every capability is opt-in. Local execution is enabled here for the
-# whole-device configuration, and it stays jailed: execution_root is the one
-# root the executor will touch, and any path outside it is refused.
+# Every capability is opt-in. Local execution runs with Alan's OS permissions.
+# execution_root sets its default working directory and constrains file API
+# paths only; it is not an OS sandbox. Arbitrary execution always needs approval.
 #
 # browser = true wires web.search and web.open to the sidecar. It does not start
 # one: with the sidecar down the tools report how to start it rather than
 # failing vaguely, and `alan doctor` shows the state. Nothing is fetched until a
 # tool is actually called and the permission gate has approved it.
 execution = true
-# The jail. On this machine the restored work lives under C:\work -- not
-# C:\Windows or the rest of the system, which stay protected by the executor's
-# root check. (Was D:\ on the old machine, which no longer exists here.)
+# Default working directory and file API root. This does not confine commands.
 execution_root = "C:\\work"
 browser = true
 coding = false
@@ -280,6 +283,21 @@ timeout = 60.0
 enabled = true
 tick_seconds = 5.0
 task_timeout = 600.0
+
+[music]
+# Personal music concierge. Taste and ratings stay in data\music\taste.json.
+# YouTube Music playback automatically chooses a matching track in Alan's
+# visible browser session. Start that session with
+# scripts\browser-serve.ps1 -MusicPlayback and sign in once. Its dedicated
+# browser profile and login cookies stay locally under data\browser-profile. Spotify
+# remains a search-page fallback. Disable with permissions.deny = ["music.play"].
+enabled = true
+preferred_service = "youtube_music"
+profile_path = ""
+daily_discovery = true
+discovery_time = "09:00"
+# Optional native YouTube playlist API. Put ALAN_YOUTUBE_CLIENT_ID and
+# ALAN_YOUTUBE_CLIENT_SECRET in config\.env; OAuth tokens stay under data\music.
 
 [telegram]
 # Approvals on your phone (Phase 4). A scheduled task that stops at the

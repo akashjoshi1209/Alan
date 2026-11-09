@@ -18,7 +18,7 @@
     /_/   \_\ |_____| /_/    \_\ |__| \___|
 ```
 
-**Contents** — [What Alan is](#what-alan-is) · [Why it's different](#why-alan-is-different) · [Install](#install) · [Quick start](#quick-start) · [Commands](#the-commands) · [Brain](#choosing-a-brain) · [Memory](#memory) · [Voice](#voice) · [Failures](#learning-from-failure) · [Always-on](#always-on-scheduling) · [Browsing](#browsing) · [Coding](#coding) · [Skills](#skills-ecc) · [Layout](#layout) · [Anywhere](#location-independence) · [Performance](#performance) · [Troubleshooting](#troubleshooting)
+**Contents** — [What Alan is](#what-alan-is) · [Why it's different](#why-alan-is-different) · [Install](#install) · [Quick start](#quick-start) · [Commands](#the-commands) · [Brain](#choosing-a-brain) · [Memory](#memory) · [Music](#music) · [Voice](#voice) · [Failures](#learning-from-failure) · [Always-on](#always-on-scheduling) · [Browsing](#browsing) · [Coding](#coding) · [Skills](#skills-ecc) · [Layout](#layout) · [Anywhere](#location-independence) · [Performance](#performance) · [Troubleshooting](#troubleshooting)
 
 ---
 
@@ -94,9 +94,25 @@ $env:PYTHONPATH = "$PWD\src"
 .venv\Scripts\python.exe -m alan doctor
 ```
 
-`Alan.cmd` in the folder root is the fast launcher used in development. It
-points at the bundled `env\python`, which a clone does not ship -- use the venv
-above instead.
+Double-click `Alan.cmd` to open the Qt desktop. In a clone, it uses `.venv`
+when available; install the requirements there first. To launch the desktop
+directly:
+
+```powershell
+.venv\Scripts\python.exe run_desktop.py
+```
+
+The Qt desktop opens in a dark chat workspace with an animated core, local
+date/time and weather status, and a multiline message composer.
+
+To configure a supported cloud provider, send its name and API key together in
+one desktop chat message, or enter the key in **Settings**. The desktop
+intercepts recognized credentials before sending a message to the model, stores
+the key in the local, git-ignored `config\.env` file, and reloads Alan.
+
+The pinned `PySide6-Essentials` dependency in `requirements.txt` provides the
+Qt modules used by the desktop app and is installed with the rest of Alan's
+dependencies in a fresh environment.
 
 ---
 
@@ -108,12 +124,10 @@ alan-agent ask "What is the capital of France?"
 alan-agent doctor             # is everything wired up?
 ```
 
-With the repository's own bundled environment, `Alan.cmd` does the same job --
-double-click it in the folder root, or, after `scripts\install-command.ps1`,
-just type `alan` from any prompt. That path is cmd and Python directly (no
-PowerShell in between), so the prompt draws in about two seconds.
-`scripts\run.ps1` is the full launcher -- same commands, sidecar lifecycle
-visible -- and `run.ps1 voice` the only flow that still needs it.
+`Alan.cmd` with no arguments opens the desktop; `Alan.cmd chat` starts the
+console chat. After `scripts\install-command.ps1`, type `alan` to open the
+desktop or `alan chat` for console chat. `scripts\run.ps1` remains the full
+console launcher with sidecar lifecycle visible.
 
 First launch starts the bundled Ollama server and uses the local model in
 `models\`. Add a cloud key later if you want a bigger brain.
@@ -125,7 +139,8 @@ scripts\install-command.ps1
 ```
 
 ```
-alan                     start a chat
+alan                     open the desktop
+alan chat                start a console chat
 alan ask "What is 2+2?"  one question, then exit
 alan doctor              check every part of the install
 alan --help              everything else
@@ -299,6 +314,52 @@ recall stays lexical and everything still works.
 still selects the cognee sidecar, started with `scripts\cognee-serve.ps1`. It
 is no longer started automatically, and on a small machine it is measurably
 slower: see `docs\decisions\architecture-decisions.md` ADR-013 for the numbers.
+
+---
+
+## Music
+
+In chat, say **“play music”**. The first request starts a short taste setup:
+artists, genres, moods, and sounds to avoid. Answer each question naturally or
+say `skip`. Alan saves the profile locally in `data\music\taste.json`, then
+uses it to choose tracks automatically. After listening, tell Alan what you liked or
+disliked; that feedback is saved and shapes future picks. Say `skip` to dismiss
+the feedback question.
+An unfinished taste setup resumes when you next ask to play music; unrelated
+chat is not treated as an answer after Alan restarts.
+Say **“find new music”** to get a new-release search shaped by your saved
+artists, genres, moods, highly rated items, and dislikes. Alan returns a
+service search link; it does not start playback for a discovery request.
+Successful YouTube Music plays are recorded locally (up to 500 tracks). Ask
+**“show my music listening history”** to review them, or **“export my music
+playlist”** to write a portable `data\music\listening-history.m3u` playlist.
+This M3U export contains YouTube Music track links; it does not create a native
+YouTube Music playlist in your account.
+To create a private native playlist, enable **YouTube Data API v3** in a Google
+Cloud project, create an OAuth client of type **Desktop app**, and put
+`ALAN_YOUTUBE_CLIENT_ID` and `ALAN_YOUTUBE_CLIENT_SECRET` in `config\.env`.
+Alan opens Google's consent page in your default browser the first time, uses
+a localhost callback with PKCE, refreshes the token locally, and creates a
+private playlist from the latest 50 locally recorded tracks. It does not read
+Google passwords or retrieve your account's listening history. Playlist
+creation is an external account write and requires confirmation; the default
+medium-risk ceiling permits this only when a confirmer is configured. Google
+Cloud project/API quota and OAuth consent-screen settings apply.
+
+For automatic YouTube Music playback, start Alan's visible music browser with
+`scripts\browser-serve.ps1 -MusicPlayback`. Sign in to YouTube Music in that
+browser once. Alan keeps this dedicated browser profile and its login cookies
+locally under `data\browser-profile`, searches using your local taste profile,
+chooses a track, starts it, and confirms that playback began. Alan does not use
+or read your existing Chrome/Edge profile. The dedicated profile contains your
+YouTube Music login cookies, so do not share that directory.
+
+The browser sidecar must be restarted in music mode if it is already running:
+`scripts\browser-serve.ps1 -Stop`, then `scripts\browser-serve.ps1 -MusicPlayback`.
+Spotify remains a search-page fallback and does not automatically start a
+track. Search terms are sent to the selected music service. Playback uses the
+separate `music.play` permission; set `music.play` in `[permissions].deny` to
+disable it.
 
 ---
 
@@ -637,6 +698,11 @@ command that fetches it.
 
 The first question after a cold start still pays ~12 s to load the model into
 RAM. Nothing in Alan's control changes that.
+
+Optional Ollama embedding checks are deferred until `alan doctor` or the first
+memory search. Alan can therefore open the chat prompt without waiting for an
+embedding sidecar; lexical memory and knowledge search remain available while
+embeddings are offline.
 
 Two things that look slow but aren't: `max_tokens` doesn't affect a short answer
 (verified at 64/128/256/1024 — all 0.46–0.69 s), and the memory sidecar's
