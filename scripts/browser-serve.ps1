@@ -10,11 +10,13 @@
 #
 # Usage:
 #   scripts\browser-serve.ps1          -> start (no-op if already running)
+#   scripts\browser-serve.ps1 -MusicPlayback -> visible persistent YouTube Music session
 #   scripts\browser-serve.ps1 -Stop    -> stop
 #   scripts\browser-serve.ps1 -Status  -> report health
 param(
     [switch]$Stop,
-    [switch]$Status
+    [switch]$Status,
+    [switch]$MusicPlayback
 )
 
 # 'Continue' rather than 'Stop': a sidecar that fails to start must report
@@ -45,6 +47,23 @@ function Get-HealthBody {
     try {
         return (Invoke-WebRequest -Uri $health -UseBasicParsing -TimeoutSec 3).Content
     } catch { return $null }
+}
+
+function Open-MusicBrowser {
+    try {
+        $body = @{ url = 'https://music.youtube.com' } | ConvertTo-Json -Compress
+        $result = Invoke-RestMethod -Uri "http://127.0.0.1:$port/open" `
+            -Method Post -ContentType 'application/json' -Body $body -TimeoutSec 30
+        if (-not $result.ok) {
+            Write-Error "Could not open YouTube Music in Alan's browser: $($result.error)"
+            return $false
+        }
+        Write-Host "YouTube Music opened in Alan's dedicated browser. Sign in there once; Alan will retain that local session." -ForegroundColor Cyan
+        return $true
+    } catch {
+        Write-Error "Could not initialize Alan's YouTube Music browser: $($_.Exception.Message)"
+        return $false
+    }
 }
 
 if ($Status) {
@@ -113,7 +132,15 @@ if (-not (Test-Path $server)) {
 }
 
 if (Test-Sidecar) {
+    $healthBody = Get-HealthBody | ConvertFrom-Json
+    if ($MusicPlayback -and -not $healthBody.music_playback) {
+        Write-Error "browser sidecar is already running without music playback. Run scripts\browser-serve.ps1 -Stop, then scripts\browser-serve.ps1 -MusicPlayback."
+        exit 1
+    }
     Write-Host "browser sidecar already up on port $port." -ForegroundColor Cyan
+    if ($MusicPlayback -and $healthBody.session -eq 'not started') {
+        if (-not (Open-MusicBrowser)) { exit 1 }
+    }
     exit 0
 }
 
@@ -132,6 +159,14 @@ $env:PYTHONPYCACHEPREFIX = (Join-Path $env:TEMP 'alan-browser-pyc')
 # Loopback only. The sidecar drives a real browser and can reach authenticated
 # sessions; it has no business listening on a routable interface.
 $env:ALAN_BROWSER_PORT   = "$port"
+if ($MusicPlayback) {
+    # This explicit mode opens a visible browser and keeps its Alan-only profile
+    # so a YouTube Music sign-in can survive a sidecar restart.
+    $env:ALAN_BROWSER_MUSIC_PLAYBACK = '1'
+    $env:ALAN_BROWSER_HEADLESS = '0'
+} else {
+    $env:ALAN_BROWSER_MUSIC_PLAYBACK = '0'
+}
 
 Write-Host "Starting browser sidecar (port $port) ..." -ForegroundColor Cyan
 
@@ -174,6 +209,7 @@ if ($ok) {
     # `session: not started` above is correct and expected: nothing launches a
     # browser until a tool is called and the permission gate approves it.
     Write-Host ""
+    if ($MusicPlayback -and -not (Open-MusicBrowser)) { exit 1 }
     Write-Host "[tools] browser = true is already the default in config\settings.toml." -ForegroundColor DarkGray
     exit 0
 }
