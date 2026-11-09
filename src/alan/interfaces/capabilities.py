@@ -125,6 +125,10 @@ class BrowserProvider(ABC):
     def extract(self, selector: str) -> BrowserResult:
         """Extract text from the first match of a selector."""
 
+    def play_music(self, query: str, *, dislikes: Sequence[str] = ()) -> BrowserResult:
+        """Find and start a track on a configured authenticated music service."""
+        raise NotImplementedError("automatic music playback is not supported by this browser")
+
     def close(self) -> BrowserResult:
         """Release the page/session."""
         return BrowserResult(ok=True)

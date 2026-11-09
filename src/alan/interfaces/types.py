@@ -260,11 +260,37 @@ class PermissionRequest:
             "agent": self.agent,
             "session_id": self.session_id,
             "trace_id": self.trace_id,
-            "reason": self.reason,
-            "arguments": {
-                k: ("***" if _looks_secret(k) else v) for k, v in self.arguments.items()
-            },
+            "reason": redact(self.reason),
+            "arguments": _redact_arguments(self.arguments),
         }
+
+
+def _redact_arguments(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {
+            str(key): ("***" if _looks_secret(str(key)) else _redact_arguments(item))
+            for key, item in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        result: list[Any] = []
+        index = 0
+        while index < len(value):
+            item = value[index]
+            if isinstance(item, str) and _is_sensitive_option(item):
+                result.append(redact(item))
+                # Commands commonly pass the option and value as separate argv
+                # elements, e.g. ``--password``, ``hunter2``.
+                if "=" not in item and index + 1 < len(value):
+                    result.append("***")
+                    index += 2
+                    continue
+            else:
+                result.append(_redact_arguments(item))
+            index += 1
+        return result
+    if isinstance(value, str):
+        return redact(value)
+    return value
 
 
 _SECRET_HINTS = (
@@ -276,6 +302,17 @@ _SECRET_HINTS = (
 def _looks_secret(key: str) -> bool:
     lowered = key.lower()
     return any(hint in lowered for hint in _SECRET_HINTS)
+
+
+def _is_sensitive_option(text: str) -> bool:
+    import re
+
+    return bool(re.match(
+        r"^--?[\w-]*(?:password|passwd|token|secret|api[-_]?key|"
+        r"access[-_]?key|auth|authorization|cookie)(?:$|=)",
+        text,
+        flags=re.IGNORECASE,
+    ))
 
 
 _SECRET_ENV_NAMES = (
@@ -306,6 +343,22 @@ def redact(text: str) -> str:
         out = re.sub(
             rf"({re.escape(name)}\s*[=:]\s*)\S+", r"\1***", out, flags=re.IGNORECASE
         )
+    # Credential-bearing command line options and HTTP headers. This covers
+    # values embedded in one string as well as the split argv case handled by
+    # ``_redact_arguments`` above.
+    out = re.sub(
+        r"(?i)(--?[\w-]*(?:password|passwd|token|secret|api[-_]?key|"
+        r"access[-_]?key|auth|authorization|cookie)(?:\s*=\s*|\s+|:\s*))"
+        r"(?:bearer\s+)?(?:['\"])?([^\s,;'\"}]+)",
+        r"\1***",
+        out,
+    )
+    out = re.sub(
+        r"(?i)(authorization|proxy-authorization|x-api-key|cookie)\s*:\s*"
+        r"(?:bearer\s+)?([^\s,;]+)",
+        r"\1: ***",
+        out,
+    )
     # key-shaped tokens (sk-..., ghp_..., AKIA...)
     out = re.sub(
         r"\b(sk-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{12,}"

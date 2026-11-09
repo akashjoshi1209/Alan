@@ -479,6 +479,7 @@ class TestApprovalQueue(unittest.TestCase):
         queue = ApprovalQueue()
         self.assertFalse(queue.confirmer(self._request("a")))
         first = queue.pending()[0]
+        self.assertEqual(len(first.fingerprint), 64)
         queue.decide(first.id, True)
         # Same action, same arguments -> the cached approval answers it.
         self.assertTrue(queue.confirmer(self._request("a")))

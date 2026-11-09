@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import os
 import threading
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Callable, Optional
@@ -43,9 +44,9 @@ from typing import Callable, Optional
 from .timeline import TimelineEvent, TimelineStore
 
 if os.name == "nt":  # pragma: no cover - exercised on the platform that has it
-    import msvcrt
+    import ctypes
+    from ctypes import wintypes
 else:  # pragma: no cover
-    msvcrt = None  # type: ignore[assignment]
     import fcntl
 
 #: Consecutive tick failures before the daemon stops itself.
@@ -144,15 +145,17 @@ class SingleInstance:
         if self._handle is not None:
             return True
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        # "a+b" creates without truncating. Truncation matters: on Windows a
-        # byte-range lock covers a region of the file, and shrinking the file
-        # out from under it is how a lock silently stops guarding anything.
-        handle = open(self.path, "a+b")
-        try:
-            self._lock(handle)
-        except OSError:
-            handle.close()
-            return False
+        if os.name == "nt":
+            handle = self._open_windows_exclusive()
+            if handle is None:
+                return False
+        else:
+            handle = open(self.path, "a+b")
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                handle.close()
+                return False
         # We hold it, so record who does -- in the separate pid file, written
         # after the lock so only the holder ever writes it.
         try:
@@ -168,11 +171,13 @@ class SingleInstance:
         if handle is None:
             return
         try:
-            self._unlock(handle)
-        except OSError:
-            pass
+            if os.name == "nt":
+                self._close_windows_handle(handle)
+            else:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
         finally:
-            handle.close()
+            if os.name != "nt":
+                handle.close()
         # Tidy after a clean release. A crash leaves it behind, which is the
         # point of not depending on this file for correctness.
         try:
@@ -180,21 +185,46 @@ class SingleInstance:
         except OSError:
             pass
 
-    @staticmethod
-    def _lock(handle) -> None:
-        handle.seek(0)
-        if os.name == "nt":
-            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-        else:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    def _open_windows_exclusive(self):
+        """Open without sharing; Windows closes this process-owned handle on exit."""
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        create_file = kernel32.CreateFileW
+        create_file.argtypes = (
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.LPVOID,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.HANDLE,
+        )
+        create_file.restype = wintypes.HANDLE
+        for attempt in range(10):
+            handle = create_file(
+                str(self.path),
+                0x80000000 | 0x40000000,
+                0,
+                None,
+                4,
+                0x80,
+                None,
+            )
+            if handle != ctypes.c_void_p(-1).value:
+                return handle
+            error = ctypes.get_last_error()
+            if error != 32:
+                raise ctypes.WinError(error)
+            if attempt < 9:
+                time.sleep(0.02)
+        return None
 
     @staticmethod
-    def _unlock(handle) -> None:
-        handle.seek(0)
-        if os.name == "nt":
-            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-        else:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    def _close_windows_handle(handle) -> None:
+        close_handle = ctypes.WinDLL("kernel32", use_last_error=True).CloseHandle
+        close_handle.argtypes = (wintypes.HANDLE,)
+        close_handle.restype = wintypes.BOOL
+        if not close_handle(handle):
+            raise ctypes.WinError(ctypes.get_last_error())
 
 
 class Daemon:

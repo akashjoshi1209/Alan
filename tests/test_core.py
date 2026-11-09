@@ -605,6 +605,7 @@ class TestPermissions(unittest.TestCase):
 
     def test_path_constraints_apply(self) -> None:
         gate = default_gate(RiskLevel.PRIVILEGED)
+        gate.auto_confirm = True
         gate.set_policy(
             Policy(capability="filesystem.write", allowed_prefixes=("d:/alan",))
         )
@@ -908,6 +909,7 @@ class TestToolIsolation(unittest.TestCase):
     def _scoped(self, allowed, ceiling: RiskLevel, risk: RiskLevel = RiskLevel.SAFE):
         ran: list[bool] = []
         gate = default_gate(RiskLevel.PRIVILEGED)
+        gate.auto_confirm = True
         registry = ToolRegistry(gate, bus=EventBus())
         self.addCleanup(registry.close)
         registry.register(
@@ -1375,6 +1377,17 @@ class TestPlanner(unittest.TestCase):
             self.assertNotEqual(plan.intent, "open",
                                 f"{request!r} was mistaken for a launch")
             self.assertNotIn("open_target", plan.actions())
+
+        with mock.patch(
+            "alan.tools.opening.resolve",
+            return_value={
+                "kind": "shortcut",
+                "target": "server",
+                "path": r"C:\ProgramData\RivaTuner Statistics Server.lnk",
+            },
+        ):
+            plan = self.planner.plan("start the server")
+        self.assertNotEqual(plan.intent, "open")
 
     def test_open_keeps_a_second_request_in_the_same_sentence(self) -> None:
         """Recognising the first clause must not silently drop the second."""
@@ -1939,6 +1952,7 @@ class TestEndToEnd(TempStoreMixin):
     def test_full_request_chain(self) -> None:
         bus = EventBus()
         gate = default_gate(RiskLevel.MEDIUM_RISK)
+        gate.auto_confirm = True
         registry = ToolRegistry(gate, bus=bus)
 
         # A tool the research subagent is allowed to use.

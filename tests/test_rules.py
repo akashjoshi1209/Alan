@@ -22,12 +22,17 @@ import unittest
 
 from alan.config import Settings, _apply_tables
 from alan.interfaces.types import PermissionDecision, PermissionRequest, RiskLevel
-from alan.permissions.gate import FORBIDDEN, default_gate
+from alan.permissions.gate import FORBIDDEN, Policy, default_gate
 from alan.permissions.rules import ActionRule, RuleSet, parse_rules
 
 
-def _request(capability: str, risk: RiskLevel = RiskLevel.MEDIUM_RISK):
-    return PermissionRequest(capability, risk)
+def _request(
+    capability: str,
+    risk: RiskLevel = RiskLevel.MEDIUM_RISK,
+    *,
+    arguments: dict | None = None,
+):
+    return PermissionRequest(capability, risk, arguments=arguments or {})
 
 
 class TestRuleMatching(unittest.TestCase):
@@ -127,7 +132,53 @@ class TestRuleEnforcement(unittest.TestCase):
         gate = default_gate(RiskLevel.HIGH_RISK)
         self.assertEqual(
             gate.check(_request("web.open", RiskLevel.MEDIUM_RISK)),
+            PermissionDecision.CONFIRMATION_REQUIRED,
+        )
+
+    def test_non_safe_actions_require_confirmation_by_default(self) -> None:
+        gate = default_gate(RiskLevel.HIGH_RISK)
+        for capability, risk in (
+            ("filesystem.write", RiskLevel.LOW_RISK),
+            ("shell.execute", RiskLevel.MEDIUM_RISK),
+            ("filesystem.delete", RiskLevel.HIGH_RISK),
+        ):
+            with self.subTest(capability=capability):
+                self.assertEqual(
+                    gate.check(_request(capability, risk)),
+                    PermissionDecision.CONFIRMATION_REQUIRED,
+                )
+
+    def test_explicit_allow_rule_still_skips_confirmation(self) -> None:
+        from alan.permissions.rules import ActionRule, RuleSet
+
+        gate = default_gate(
+            RiskLevel.HIGH_RISK,
+            RuleSet([ActionRule("filesystem.write", "allow")]),
+        )
+        self.assertEqual(
+            gate.check(_request("filesystem.write", RiskLevel.LOW_RISK)),
             PermissionDecision.ALLOWED,
+        )
+
+    def test_allowed_path_prefix_does_not_match_a_sibling(self) -> None:
+        gate = default_gate(RiskLevel.HIGH_RISK)
+        gate.set_policy(Policy(
+            capability="filesystem.write",
+            allowed_prefixes=(r"C:\work\safe",),
+        ))
+        self.assertEqual(
+            gate.check(_request(
+                "filesystem.write", RiskLevel.LOW_RISK,
+                arguments={"path": r"C:\work\safe-elsewhere\secret.txt"},
+            )),
+            PermissionDecision.DENIED,
+        )
+        self.assertEqual(
+            gate.check(_request(
+                "filesystem.write", RiskLevel.LOW_RISK,
+                arguments={"path": r"C:\work\safe\file.txt"},
+            )),
+            PermissionDecision.CONFIRMATION_REQUIRED,
         )
 
 

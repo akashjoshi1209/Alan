@@ -325,15 +325,11 @@ class LocalMemory(MemoryProvider):
         except sqlite3.Error as exc:
             return False, f"sqlite unavailable at {self.path}: {exc}"
         if self._ready is None:
-            embed = "vectors off"
-            if self.embedder is not None:
-                model = getattr(self.embedder, "model", "")
-                base = getattr(self.embedder, "base_url", "")
-                ok, reason = probe(
-                    f"memory|embed|{base}|{model}",
-                    lambda: _safe_available(self.embedder),
-                )
-                embed = f"vectors {reason}" if ok else f"{reason} (lexical only)"
+            embed = (
+                "vectors checked on first search"
+                if self.embedder is not None
+                else "vectors off"
+            )
             self._ready = (True, f"ready ({self.path}, {embed})")
         return self._ready
 

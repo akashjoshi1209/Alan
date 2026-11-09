@@ -264,6 +264,15 @@ class ProfileIsDeterministicTest(unittest.TestCase):
         with mock.patch.object(browser_sidecar, "PORT", 9999):
             self.assertIn("9999", str(browser_sidecar._profile_dir()))
 
+    def test_music_mode_uses_a_separate_persistent_profile(self):
+        with mock.patch.dict(os.environ, {"ALAN_BROWSER_MUSIC_PLAYBACK": "0"}):
+            ordinary = browser_sidecar._profile_dir()
+        with mock.patch.dict(os.environ, {"ALAN_BROWSER_MUSIC_PLAYBACK": "1"}):
+            music = browser_sidecar._profile_dir()
+            self.assertTrue(browser_sidecar._retain_profile())
+        self.assertNotEqual(ordinary, music)
+        self.assertTrue(str(music).endswith("-music"))
+
 
 class ReapingIsScopedTest(unittest.TestCase):
     """Only Alan's own profile may ever be reaped."""

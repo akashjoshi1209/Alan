@@ -48,6 +48,7 @@ import time
 from pathlib import Path
 from typing import Callable, Sequence
 from urllib.error import URLError
+from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 from .config import HOME, VoiceSettings
@@ -74,9 +75,18 @@ TTS_SERVER = HOME / "src" / "tts_server.py"
 
 def ws_url(settings: VoiceSettings) -> str:
     """/ws for the configured sidecar address."""
-    return settings.base_url.replace("http://", "ws://", 1).replace(
+    base_url = _sidecar_url(settings.base_url, "/ws")
+    return base_url.replace("http://", "ws://", 1).replace(
         "https://", "wss://", 1
-    ) + "/ws"
+    )
+
+
+def _sidecar_url(base_url: str, endpoint: str) -> str:
+    """Build an endpoint URL, refusing non-web schemes before any I/O."""
+    parsed = urlsplit(base_url)
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+        raise ValueError("sidecar address must be an http(s) URL with a host")
+    return base_url.rstrip("/") + endpoint
 
 
 def _sidecar_listening(base_url: str) -> bool:
@@ -90,8 +100,6 @@ def _sidecar_listening(base_url: str) -> bool:
     connect answers the same question first, in a quarter second; the real
     request below still handles a port that closes in between.
     """
-    from urllib.parse import urlsplit
-
     from .sidecars import listening_on
 
     parts = urlsplit(base_url or "")
@@ -107,11 +115,15 @@ def ready(settings: VoiceSettings) -> tuple[bool, str]:
     server that changed the wire format fail in ways that look like silence or
     like garbage text, which is far worse than refusing to start.
     """
-    url = settings.base_url.rstrip("/") + "/ready"
+    try:
+        url = _sidecar_url(settings.base_url, "/ready")
+    except ValueError as exc:
+        return False, str(exc)
     if not _sidecar_listening(settings.base_url):
         return False, f"not reachable at {url} (nothing is listening)"
     try:
-        with urlopen(url, timeout=settings.timeout) as response:
+        # _sidecar_url restricts this request to HTTP(S).
+        with urlopen(url, timeout=settings.timeout) as response:  # nosec B310
             payload = json.loads(response.read().decode("utf-8"))
     except (URLError, OSError, ValueError) as exc:
         reason = getattr(exc, "reason", exc)
@@ -237,11 +249,15 @@ def tts_ready(settings: VoiceSettings) -> tuple[bool, str]:
     it and a server that changed the wire format fail as silence or as a
     screech of malformed audio, which is worse than a refusal to start.
     """
-    url = settings.tts_base_url.rstrip("/") + "/ready"
+    try:
+        url = _sidecar_url(settings.tts_base_url, "/ready")
+    except ValueError as exc:
+        return False, str(exc)
     if not _sidecar_listening(settings.tts_base_url):
         return False, f"not reachable at {url} (nothing is listening)"
     try:
-        with urlopen(url, timeout=settings.timeout) as response:
+        # _sidecar_url restricts this request to HTTP(S).
+        with urlopen(url, timeout=settings.timeout) as response:  # nosec B310
             payload = json.loads(response.read().decode("utf-8"))
     except (URLError, OSError, ValueError) as exc:
         reason = getattr(exc, "reason", exc)
@@ -314,13 +330,13 @@ def for_speech(text: str) -> str:
 
 def _synthesize(settings: VoiceSettings, text: str) -> bytes:
     """POST the text to the sidecar and return the WAV bytes."""
+    url = _sidecar_url(settings.tts_base_url, "/synthesize")
     # Fail in a quarter second when nothing is listening, rather than waiting
     # out a SYN retransmit -- see :func:`_sidecar_listening`. Reached on every
     # reply while ``tts_enabled`` is on, so this two-second saving is the one
     # the operator actually feels when the sidecar is simply not running.
     if not _sidecar_listening(settings.tts_base_url):
         raise OSError(f"nothing is listening on {settings.tts_base_url}")
-    url = settings.tts_base_url.rstrip("/") + "/synthesize"
     body = json.dumps({"text": text, "instruct": settings.tts_instruct or None})
     request = Request(
         url,
@@ -328,7 +344,8 @@ def _synthesize(settings: VoiceSettings, text: str) -> bytes:
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-    with urlopen(request, timeout=settings.tts_timeout) as response:
+    # _sidecar_url restricts this request to HTTP(S).
+    with urlopen(request, timeout=settings.tts_timeout) as response:  # nosec B310
         return response.read()
 
 

@@ -34,11 +34,12 @@ class OpenAIProvider(Provider):
         model: str = "gpt-4o-mini",
         base_url: str = "",
         provider: str = "openai",
+        api_key: str | None = None,
         **kwargs,
     ):
         super().__init__(model=model, base_url=base_url, **kwargs)
         self.name = provider
-        self._api_key = get_api_key(provider)
+        self._api_key = api_key if api_key else get_api_key(provider)
         self._client = None
 
     def _get_client(self):

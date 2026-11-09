@@ -180,13 +180,13 @@ class SingleInstanceTests(unittest.TestCase):
         and nothing for a user to be told to delete after a crash.
         """
         child_src = (
-            "import sys, time\n"
+            "import os, sys, time\n"
             f"sys.path.insert(0, {SRC!r})\n"
             "from pathlib import Path\n"
             "from alan.core.daemon import SingleInstance\n"
             "lock = SingleInstance(Path(sys.argv[1]))\n"
             "assert lock.acquire(), 'child failed to acquire'\n"
-            "print('LOCKED', flush=True)\n"
+            "print('LOCKED', os.getpid(), flush=True)\n"
             "time.sleep(60)\n"
         )
         child = subprocess.Popen(
@@ -197,13 +197,14 @@ class SingleInstanceTests(unittest.TestCase):
         )
         try:
             line = child.stdout.readline()
-            self.assertEqual(line.strip(), "LOCKED")
+            marker, holder_pid = line.split()
+            self.assertEqual(marker, "LOCKED")
 
             blocked = SingleInstance(self.path)
             self.assertFalse(
                 blocked.acquire(), "a live holder in another process must block us"
             )
-            self.assertEqual(blocked.holder_pid(), child.pid)
+            self.assertEqual(blocked.holder_pid(), int(holder_pid))
         finally:
             child.kill()
             child.wait(timeout=WAIT)

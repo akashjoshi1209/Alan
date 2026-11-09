@@ -94,6 +94,15 @@ class ReadyProbeTest(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("not reachable", note)
 
+    def test_refuses_non_http_sidecar_schemes_before_network_access(self) -> None:
+        settings = VoiceSettings(base_url="file:///C:/private")
+        with mock.patch.object(voice, "_sidecar_listening") as listening:
+            ok, note = voice.ready(settings)
+
+        self.assertFalse(ok)
+        self.assertIn("http(s)", note)
+        listening.assert_not_called()
+
 
 class EndpointTest(unittest.TestCase):
     def test_ws_url_comes_from_the_http_address(self) -> None:
@@ -102,6 +111,10 @@ class EndpointTest(unittest.TestCase):
     def test_https_becomes_wss(self) -> None:
         settings = VoiceSettings(base_url="https://example.test:9000")
         self.assertEqual(voice.ws_url(settings), "wss://example.test:9000/ws")
+
+    def test_ws_url_rejects_non_http_sidecar_schemes(self) -> None:
+        with self.assertRaisesRegex(ValueError, "http\\(s\\)"):
+            voice.ws_url(VoiceSettings(base_url="file:///C:/private"))
 
     def test_client_defaults_agree_with_the_settings_defaults(self) -> None:
         """The recorder and the settings file must not drift into two truths."""

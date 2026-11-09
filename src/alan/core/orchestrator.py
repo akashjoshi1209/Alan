@@ -28,6 +28,7 @@ Design rules that matter:
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 from typing import Any, Callable, Sequence
 
@@ -40,10 +41,12 @@ from ..interfaces.types import (
     MemoryLevel,
     MemoryType,
     PermissionRequest,
+    RiskLevel,
 )
 from ..models.router import ModelRouter, NoModelAvailable, RoutingRequest
 from ..permissions.gate import PermissionGate
 from ..tools.registry import ScopedTools, ToolRegistry
+from ..tools.music import MusicTools
 from .events import EventBus, Events, new_trace
 from .lessons import LessonStore, render_hint
 from .planner import HeuristicPlanner, Plan, Planner, Step
@@ -118,6 +121,17 @@ _CAPABILITY_HANDLERS = {
     # not an execution gate, so nothing else would have stopped it.
     "kb_search": "knowledge.search",
     "kb_ingest": "knowledge.ingest",
+    # Music playback opens only a fixed, configured service search URL and is
+    # gated separately from arbitrary application launches.
+    "music_taste": "music.taste",
+    "music_rate": "music.rate",
+    "music_feedback": "music.feedback",
+    "music_status": "music.status",
+    "music_discover": "music.discover",
+    "music_history": "music.history",
+    "music_export": "music.export_playlist",
+    "music_publish": "music.publish_playlist",
+    "music_play": "music.play",
 }
 
 #: Which observations carry the authoritative record of a delegation, in the form
@@ -185,6 +199,7 @@ class Orchestrator(AgentRuntime):
         config: OrchestratorConfig | None = None,
         agents: Sequence[Agent] = (),
         lessons: LessonStore | None = None,
+        music_tools: MusicTools | None = None,
     ) -> None:
         self.router = router
         self.registry = registry
@@ -196,6 +211,7 @@ class Orchestrator(AgentRuntime):
         if getattr(router, "bus", None) is None:
             router.bus = self.bus
         self.planner = planner or HeuristicPlanner()
+        self.music_tools = music_tools
         self.config = config or OrchestratorConfig()
         # `is not None`, never `or`: an empty store is falsy, because `__len__`
         # counts its lessons -- and "nothing recorded yet" is exactly the state
@@ -288,7 +304,9 @@ class Orchestrator(AgentRuntime):
         lesson_block = self.lesson_hint(request)
 
         # 2. Plan.
-        plan = self.planner.plan(request, context=_join(recalled, lesson_block))
+        plan = self._plan_request(
+            request, context=_join(recalled, lesson_block)
+        )
         self.last_plan = plan
         self.bus.emit(
             Events.PLAN_CREATED, trace_id=trace, session_id=session_id,
@@ -308,6 +326,13 @@ class Orchestrator(AgentRuntime):
             return self._run_named_agent(
                 agent, request, plan, recalled, trace, session_id
             )
+
+        if self.music_tools is not None and plan.intent in {
+            "music_taste", "music_rate", "music_feedback", "music_status",
+            "music_discover", "music_history", "music_export",
+            "music_publish", "music_play",
+        }:
+            return self._run_music_step(plan, request, trace, session_id)
 
         private = self._privacy_required(request, plan)
         routing = RoutingRequest(
@@ -443,10 +468,132 @@ class Orchestrator(AgentRuntime):
         arrive through the same entry point.
         """
         try:
-            plan = self.planner.plan(request)
+            plan = self._plan_request(request)
         except Exception:  # noqa: BLE001 - planning must not break a chat turn
             return False
         return any(step.action in _CAPABILITY_HANDLERS for step in plan.steps)
+
+    def _plan_request(self, request: str, *, context: str = "") -> Plan:
+        """Route replies to an active, local music onboarding or feedback prompt."""
+        plan = self.planner.plan(request, context=context)
+        if self.music_tools is None:
+            return plan
+        if self.music_tools.taste_test_active():
+            if (
+                plan.intent == "music_taste"
+                and plan.steps
+                and plan.steps[0].arguments.get("action") == "cancel"
+            ):
+                return plan
+            goal = "Save an answer to the music taste test"
+            return Plan(
+                goal=goal,
+                steps=[Step(
+                    "music_taste", goal,
+                    {"action": "answer", "answer": request},
+                    RiskLevel.LOW_RISK,
+                )],
+                category=plan.category,
+                intent="music_taste",
+                complexity=1,
+                needs_memory=False,
+                rationale="reply answers an active local music prompt",
+            )
+
+        preference_reply = bool(
+            plan.intent in ("chat", "memory", "music_rate")
+            and re.search(
+                r"\b(?:music|song|track|artist|genre|beat|melody|"
+                r"i\s+(?:prefer|like|love|hate|dislike|enjoy)|my favorite)\b",
+                request,
+                re.I,
+            )
+            and not re.search(
+                r"\b(?:remember|note that|recall|forget|what do you know)\b",
+                request,
+                re.I,
+            )
+        )
+        if not preference_reply:
+            return plan
+
+        if not self.music_tools.feedback_pending():
+            return plan
+        action = "music_feedback"
+        arguments = {"feedback": request}
+        intent = "music_feedback"
+        goal = "Save feedback from the music session"
+        return Plan(
+            goal=goal,
+            steps=[Step(action, goal, arguments, RiskLevel.LOW_RISK)],
+            category=plan.category,
+            intent=intent,
+            complexity=1,
+            needs_memory=False,
+            rationale="reply answers an active local music prompt",
+        )
+
+    def _run_music_step(
+        self, plan: Plan, request: str, trace: str, session_id: str | None,
+    ) -> AgentResult:
+        """Run the local music concierge without sending preferences to a model."""
+        step = plan.steps[0]
+        handler = _CAPABILITY_HANDLERS[step.action]
+        spec = self.registry.spec(handler)
+        if spec is None:
+            return self._fail(
+                trace, session_id, request, plan,
+                f"music capability unavailable: {handler} is not registered",
+            )
+        result = self.registry.invoke(
+            handler,
+            _filter_arguments(spec, step.arguments),
+            agent="orchestrator",
+            session_id=session_id,
+            trace_id=trace,
+            confirmer=self.config.confirmer,
+        )
+        if not result.ok:
+            return self._fail(
+                trace, session_id, request, plan,
+                result.error or f"{handler} failed",
+            )
+
+        output = result.output
+        if isinstance(output, dict) and output.get("onboarding"):
+            reply = str(output["message"])
+        elif isinstance(output, dict) and output.get("service"):
+            service = "YouTube Music" if output["service"] == "youtube_music" else "Spotify"
+            if output.get("playing"):
+                reply = f"Now playing {output.get('track') or 'a track'} on {service}."
+            else:
+                reply = (
+                    f"Opened a {service} search for {output['query']}. "
+                    f"{output.get('follow_up', '')}"
+                ).strip()
+        else:
+            reply = str(output)
+
+        self._note_success(request, plan, trace, "music")
+        self.bus.emit(
+            Events.REQUEST_FINISHED,
+            trace_id=trace,
+            session_id=session_id,
+            success=True,
+            agent="music",
+            steps=plan.actions(),
+        )
+        return AgentResult(
+            output=reply,
+            agent="music",
+            success=True,
+            steps=plan.actions(),
+            artifacts={
+                "plan": plan.to_dict(),
+                "observations": [reply],
+                "trace_id": trace,
+            },
+        )
 
     def _recall(
         self, request: str, trace: str, session_id: str | None
@@ -1060,8 +1207,7 @@ def _allowed_for(plan: Plan) -> list[str]:
 def _is_durable_fact(text: str) -> bool:
     """True for statements that stay true tomorrow.
 
-    Deliberately narrow: it matches explicit user statements about themselves
-    or their preferences, not questions, not transient task chatter.
+    More inclusive to capture preferences like anime, places, travel, etc.
     """
     lowered = (text or "").lower().strip()
     if not lowered or "?" in lowered:
@@ -1069,6 +1215,7 @@ def _is_durable_fact(text: str) -> bool:
     markers = (
         "i prefer",
         "i like",
+        "i love",
         "i always",
         "i never",
         "my name is",
@@ -1081,5 +1228,30 @@ def _is_durable_fact(text: str) -> bool:
         "my timezone",
         "i am a",
         "i'm a",
+        "i've watched",
+        "i have watched",
+        "i watched",
+        "i want to watch",
+        "i plan to watch",
+        "i want to see",
+        "my favorite",
+        "favourite",
+        "i enjoy",
+        "i hate",
+        "i wish to visit",
+        "i want to visit",
+        "i want to go to",
+        "i'd love to go to",
+        "places i",
+        "anime",
+        "manga",
     )
-    return lowered.startswith(markers) or any(m in lowered for m in markers)
+    # Also catch patterns like "X is my favorite..."
+    if lowered.startswith(markers):
+        return True
+    if any(m in lowered for m in markers):
+        # Avoid remembering generic questions/chitchat
+        if any(x in lowered for x in ("how", "what", "when", "where", "why", "can you")) and not any(x in lowered for x in ("i ", "my ")):
+            return False
+        return True
+    return False

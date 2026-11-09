@@ -15,9 +15,10 @@ Three deliberate choices:
 * **Bounded everything.** Every call has a timeout and a capture limit; nothing
   here can block forever (brief section 15).
 
-This is *not* a security sandbox. It is a capability that the permission gate
-refuses by default (``[tools] execution = false``) and that an agent can only
-reach within its own risk ceiling.
+This is *not* a security sandbox. ``root`` constrains file operations and sets
+the subprocess working directory; it does not prevent commands from accessing
+the rest of the machine. Execution must be explicitly approved by the permission
+gate, and still runs with Alan's operating-system identity.
 """
 
 from __future__ import annotations
@@ -52,7 +53,8 @@ class LocalExecution(ExecutionProvider):
         max_output: int = 200_000,
         allow_shell: bool = False,
     ) -> None:
-        #: Optional jail. When set, paths outside this directory are refused.
+        #: Optional file-operation root and default working directory. This is
+        #: not an OS sandbox and does not constrain subprocess access.
         self.root = Path(root).resolve() if root else None
         self.default_timeout = default_timeout
         self.max_output = max_output
@@ -101,9 +103,10 @@ class LocalExecution(ExecutionProvider):
         merged = {**os.environ, **(env or {})}
         started = time.perf_counter()
         try:
+            # Shell strings require explicit opt-in; runtime construction leaves it disabled.
             completed = subprocess.run(  # noqa: S603 - gated, non-shell by default
                 command,
-                shell=use_shell,
+                shell=use_shell,  # nosec B602
                 cwd=str(workdir),
                 env=merged,
                 capture_output=True,
@@ -166,7 +169,8 @@ class LocalExecution(ExecutionProvider):
 
     def read_file(self, path: str, *, max_bytes: int = 1_000_000) -> str:
         target = self._resolve(path)
-        data = target.read_bytes()[:max_bytes]
+        with target.open("rb") as stream:
+            data = stream.read(max(0, max_bytes))
         return data.decode("utf-8", errors="replace")
 
     def write_file(self, path: str, content: str, *, overwrite: bool = True) -> bool:

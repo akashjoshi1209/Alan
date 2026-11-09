@@ -16,15 +16,14 @@ Namespace map:
 ``shell.*`` and ``filesystem.delete`` only exist when an
 :class:`~alan.interfaces.capabilities.ExecutionProvider` was supplied, which
 itself is gated by ``[tools] execution`` in configuration. Execution is
-opt-in and stays jailed: ``[tools] execution_root`` is the one root the
-executor will touch, and a path outside it is refused.
+opt-in and requires approval. ``[tools] execution_root`` sets the working
+directory and limits file APIs; it does not confine subprocesses.
 """
 
 from __future__ import annotations
 
 import platform
 import sys
-from pathlib import Path
 from typing import Any, Sequence
 
 from ..config import HOME, Settings
@@ -126,10 +125,7 @@ class StandardTools(ToolProvider):
         )
 
     def _list(self, path: str, pattern: str = "*") -> list[str]:
-        if self.execution is not None:
-            return self.execution.list_dir(path, pattern=pattern)
-        return sorted(str(p) for p in Path(path).expanduser().iterdir()
-                      if pattern in ("*", "") or p.match(pattern))
+        return _exec(self.execution, "list_dir", path, pattern=pattern)
 
     def _filesystem_write(self) -> ToolSpec:
         return ToolSpec(
@@ -153,14 +149,9 @@ class StandardTools(ToolProvider):
         )
 
     def _write(self, path: str, content: str, overwrite: bool = True) -> bool:
-        if self.execution is not None:
-            return self.execution.write_file(path, content, overwrite=overwrite)
-        target = Path(path).expanduser()
-        if target.exists() and not overwrite:
-            return False
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(content, encoding="utf-8")
-        return True
+        return _exec(
+            self.execution, "write_file", path, content, overwrite=overwrite
+        )
 
     def _filesystem_delete(self) -> ToolSpec:
         return ToolSpec(
@@ -193,7 +184,8 @@ class StandardTools(ToolProvider):
     def _shell_execute(self) -> ToolSpec:
         return ToolSpec(
             name="shell.execute",
-            description="Run a command. Pass an argument list, never a shell string.",
+            description=("Run an arbitrary command with Alan's OS permissions. "
+                         "Requires explicit approval; pass argv, never a shell string."),
             input_schema={
                 "type": "object",
                 "properties": {
@@ -233,7 +225,8 @@ class StandardTools(ToolProvider):
     def _shell_python(self) -> ToolSpec:
         return ToolSpec(
             name="shell.python",
-            description="Run a Python snippet in a bounded child interpreter.",
+            description=("Run arbitrary Python with Alan's OS permissions in a "
+                         "bounded child interpreter. Requires explicit approval."),
             input_schema={
                 "type": "object",
                 "properties": {
@@ -441,16 +434,17 @@ class StandardTools(ToolProvider):
             ok, _reason = self.internet.available()
             if ok:
                 results = self.internet.search(query, count=5)
+                source = getattr(self.internet, "last_search", "") or "exa"
                 return {
                     "content": format_results(results),
                     "url": "",
-                    "data": {"results": results, "source": "exa", "engine": ""},
+                    "data": {"results": results, "source": source, "engine": ""},
                 }
         if self.browser is None:
             raise RuntimeError(
-                "web search needs the internet tools (Exa via mcporter) or "
-                "the browser sidecar; enable [tools] internet / [tools] "
-                "browser in config/settings.toml"
+                "web search needs an internet backend (a Tavily key, Exa via "
+                "mcporter) or the browser sidecar; enable [tools] internet / "
+                "[tools] browser in config/settings.toml"
             )
         result = self.browser.search(query, engine=engine)
         if not result.ok:

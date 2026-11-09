@@ -31,7 +31,9 @@ approvals, and the task's own recorded state (``waiting_approval`` in
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
+import secrets
 import threading
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional
@@ -41,22 +43,25 @@ from ..interfaces.types import PermissionRequest, new_id, utcnow
 
 #: How long a run's summary of a pending approval stays in history.
 HISTORY_LIMIT = 100
+_FINGERPRINT_KEY = secrets.token_bytes(32)
 
 
-def fingerprint(request: PermissionRequest) -> str:
+def fingerprint(request: PermissionRequest, *, task_id: str = "") -> str:
     """Stable identity of *the action being asked about*.
 
-    Same capability + same arguments (order-insensitive) -> same fingerprint, so
-    re-running a task that wants to do the exact same thing matches the
-    approval it already got. Arguments are redacted before hashing the same way
-    everywhere else, so the queue never keeps a secret the rest of Alan drops.
+    Same task + capability + arguments (order-insensitive) -> same fingerprint,
+    so a task retry matches its approval without authorizing a different task.
+    Raw arguments are used only as HMAC input; the queue stores a redacted
+    display copy, never the raw values.
     """
     try:
         args = json.dumps(request.arguments, sort_keys=True, default=str)
     except (TypeError, ValueError):  # pragma: no cover - defensive
         args = repr(sorted(request.arguments.items()))
-    material = f"{request.capability}\n{args}"
-    return hashlib.sha1(material.encode("utf-8", "replace")).hexdigest()[:16]
+    material = f"{task_id}\n{request.capability}\n{args}"
+    return hmac.new(
+        _FINGERPRINT_KEY, material.encode("utf-8", "replace"), hashlib.sha256
+    ).hexdigest()
 
 
 @dataclass
@@ -124,7 +129,7 @@ class ApprovalQueue:
         for the same fingerprint) and returns ``False`` so the caller stops at
         the gate -- the task records ``waiting_approval`` and surfaces it.
         """
-        fp = fingerprint(request)
+        fp = fingerprint(request, task_id=task_id)
         with self._lock:
             cached = self._approved.get(fp)
         if cached is not None:
@@ -143,7 +148,7 @@ class ApprovalQueue:
         task_id: str = "",
     ) -> Approval:
         """File a request; dedupe an identical pending one."""
-        fp = fingerprint(request)
+        fp = fingerprint(request, task_id=task_id)
         with self._lock:
             for approval in self._pending_list():
                 if approval.fingerprint == fp:
@@ -153,8 +158,8 @@ class ApprovalQueue:
                 capability=request.capability,
                 risk=str(getattr(request.risk, "name", request.risk)),
                 agent=request.agent,
-                reason=request.reason,
-                arguments=dict(request.arguments),
+                reason=request.redacted()["reason"],
+                arguments=request.redacted()["arguments"],
                 source=source,
                 task_id=task_id,
                 session_id=request.session_id,

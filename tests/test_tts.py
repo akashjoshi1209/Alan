@@ -125,6 +125,15 @@ class TtsReadyTest(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("not reachable", note)
 
+    def test_refuses_non_http_sidecar_schemes_before_network_access(self) -> None:
+        settings = VoiceSettings(tts_base_url="file:///C:/private")
+        with mock.patch.object(voice, "_sidecar_listening") as listening:
+            ok, note = voice.tts_ready(settings)
+
+        self.assertFalse(ok)
+        self.assertIn("http(s)", note)
+        listening.assert_not_called()
+
 
 class ForSpeechTest(unittest.TestCase):
     """Markup has to disappear on the way to the speaker, not reach it."""
@@ -328,6 +337,13 @@ class SynthesizeRequestTest(unittest.TestCase):
         # OmniVoice treats an empty instruct as "describe a voice of nothing";
         # absent is what means "let the model pick".
         self.assertIsNone(_TtsHandler.seen[-1]["instruct"])
+
+    def test_synthesis_rejects_non_http_schemes_before_network_access(self) -> None:
+        settings = VoiceSettings(tts_base_url="file:///C:/private")
+        with mock.patch.object(voice, "_sidecar_listening") as listening:
+            with self.assertRaisesRegex(ValueError, "http\\(s\\)"):
+                voice._synthesize(settings, "hello")
+        listening.assert_not_called()
 
 
 class DescribeSpeechTest(unittest.TestCase):

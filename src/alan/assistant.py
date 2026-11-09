@@ -113,8 +113,19 @@ class Alan:
         return routed[0] if routed else None
 
     def describe(self) -> str:
-        routed = self.runtime.router.providers
-        return routed[0].describe() if routed else "no model backend available"
+        # The ranked choice, not the first registered one: with a custom
+        # provider at a negative priority (the usual result of adding a key in
+        # chat) the first registered backend is no longer the one that answers,
+        # and a UI label that says otherwise is simply wrong.
+        router = self.runtime.router
+        if not router.providers:
+            return "no model backend available"
+        try:
+            from .models.router import RoutingRequest
+
+            return router.route(RoutingRequest()).describe()
+        except Exception:  # noqa: BLE001 - a label must never break the UI
+            return router.providers[0].describe()
 
     # -- always-on operation ---------------------------------------------
     # Thin passthroughs: the behaviour lives on the runtime (approval queue,

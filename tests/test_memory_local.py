@@ -100,6 +100,17 @@ class LocalMemoryContractTest(unittest.TestCase):
         self.assertIn("memory.db", reason)
         self.assertNotIn("http", reason)
 
+    def test_available_does_not_wait_for_optional_embedder(self) -> None:
+        embedder = _FakeEmbedder()
+        memory = LocalMemory(self.root / "deferred", embedder=embedder)
+        self.addCleanup(memory.close)
+        with mock.patch.object(
+            embedder, "available", side_effect=AssertionError("must be deferred")
+        ):
+            ok, reason = memory.available()
+        self.assertTrue(ok)
+        self.assertIn("checked on first search", reason)
+
     def test_remember_and_search(self) -> None:
         self.mem.remember(MemoryItem(content="User prefers dark mode"))
         hits = self.mem.search("dark mode preference")

@@ -854,30 +854,28 @@ class VibecoderTools:
         }
 
     def _inspect(self) -> ToolSpec:
-        """Read-only delegation: shown a file, changed nothing.
+        """Delegate an inspection request to Vibecoder, which can execute tools.
 
         A separate tool rather than a flag on ``vibecoder.delegate``, because the
-        two ask for different permission sets and only the write one should cost
-        a confirmation prompt. Reading a file should be cheap; if every
-        inspection also asked "are you sure?", the user would learn to answer
-        "yes" without reading, which is precisely when the question matters.
+        Vibecoder can use its own shell and tools, so its prompt is not a security
+        boundary. Treat inspection as arbitrary execution and require approval.
         """
         return ToolSpec(
             name="vibecoder.inspect",
             description=(
-                "Have Vibecoder read a file or project and explain what it "
+                "Ask Vibecoder to inspect a file or project and explain what it "
                 "actually contains. Vibecoder's own model may invent a description "
                 "of a file it never opened, so a run that made no tool calls is "
-                "reported as having done nothing."
+                "reported as having done nothing. Vibecoder can execute tools and "
+                "may modify files; this operation requires approval."
             ),
             input_schema=self._schema(),
             output_schema={"type": "object"},
-            risk=RiskLevel.LOW_RISK,
-            permissions=("app.launch", "filesystem.read"),
+            risk=RiskLevel.MEDIUM_RISK,
+            permissions=("app.launch", "filesystem.read", "code.delegate_write"),
             timeout=960.0,
-            # Forced, not defaulted: a caller that omits ``read_only`` on a tool
-            # named "inspect" must not receive a write. Forcing it here is what
-            # makes the name of the tool a guarantee rather than a hint.
+            # The prompt passed to Vibecoder is advisory only. Never present this
+            # operation as guaranteed read-only; permission is required above.
             executor=self._run_inspect,
             tags=("coding", "vibecoder", "read"),
         )
@@ -911,7 +909,7 @@ class VibecoderTools:
         max_steps: int = 0,
         timeout: float = 0.0,
     ) -> dict[str, Any]:
-        """``vibecoder.inspect``'s executor: read-only, always."""
+        """Run an inspection prompt; Vibecoder's read-only request is advisory."""
         return self._run(
             task,
             cwd=cwd,

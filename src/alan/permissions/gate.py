@@ -151,7 +151,8 @@ class PermissionGate:
             if pattern and pattern.lower() in target.lower():
                 return PermissionDecision.DENIED
         if policy.allowed_prefixes:
-            if not any(target.lower().startswith(p.lower()) for p in policy.allowed_prefixes):
+            if not any(_matches_allowed_prefix(target, prefix)
+                       for prefix in policy.allowed_prefixes):
                 return PermissionDecision.DENIED
 
         # Deny-only guards. This runs *after* the hard checks and *before*
@@ -165,10 +166,17 @@ class PermissionGate:
                 self.last_reason = guard.explain()
                 return PermissionDecision.DENIED
 
-        requires_confirmation = policy.requires_confirmation
+        requires_confirmation = (
+            policy.requires_confirmation or risk > RiskLevel.SAFE
+        )
         if rule_effect == "allow":
             requires_confirmation = False
         elif rule_effect == "ask":
+            requires_confirmation = True
+
+        # These capabilities can run arbitrary code with Alan's OS identity.
+        # An operator allow rule must not turn them into unattended execution.
+        if capability in {"shell.execute", "shell.python", "code.delegate_write"}:
             requires_confirmation = True
 
         if requires_confirmation and not self.auto_confirm:
@@ -189,6 +197,15 @@ class PermissionGate:
 
     def reset(self) -> None:
         self.decisions.clear()
+
+
+def _matches_allowed_prefix(target: str, prefix: str) -> bool:
+    """Match a complete path/URL prefix, not a similarly named sibling."""
+    candidate = target.replace("\\", "/").rstrip("/").casefold()
+    allowed = prefix.replace("\\", "/").rstrip("/").casefold()
+    return bool(allowed) and (
+        candidate == allowed or candidate.startswith(allowed + "/")
+    )
 
 
 def default_gate(
@@ -212,6 +229,7 @@ def default_gate(
         ("filesystem.write", RiskLevel.LOW_RISK),
         ("filesystem.edit", RiskLevel.LOW_RISK),
         ("shell.execute", RiskLevel.MEDIUM_RISK),
+        ("shell.python", RiskLevel.MEDIUM_RISK),
         # Starting a program the user named is the same class of act as running
         # a local command, so it sits at the same tier -- and unlike
         # ``browser.open`` it pulls nothing from the network into the prompt.
@@ -228,7 +246,10 @@ def default_gate(
             Policy(
                 capability=capability,
                 risk=risk,
-                requires_confirmation=(risk >= RiskLevel.HIGH_RISK),
+                requires_confirmation=(
+                    risk >= RiskLevel.HIGH_RISK
+                    or capability in {"shell.execute", "shell.python"}
+                ),
             )
         )
 

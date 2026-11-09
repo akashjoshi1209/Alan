@@ -362,7 +362,15 @@ def _validate(raw: str) -> str:
         raise ValueError("no application or website given")
     if len(target) > MAX_TARGET:
         raise ValueError(f"target is longer than {MAX_TARGET} characters; that is a command line, not an application")
-    bad = sorted(_METACHARS & set(target))
+    # Query delimiters and percent escapes are required for ordinary search
+    # URLs (including fixed music-service URLs). They are not shell syntax when
+    # passed as a URL to the OS URL handler; other command metacharacters remain
+    # refused.
+    safe_query_delimiter = (
+        "?%" if _SCHEME.match(target) and target.lower().startswith(("http://", "https://"))
+        else ""
+    )
+    bad = sorted((_METACHARS - set(safe_query_delimiter)) & set(target))
     if bad:
         raise ValueError(
             "refusing characters that a command shell would interpret: "

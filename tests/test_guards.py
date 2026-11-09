@@ -24,7 +24,7 @@ from alan.permissions.guards import Guard, GuardSet, parse_guards
 from alan.permissions.rules import ActionRule, RuleSet
 
 
-def req(capability: str, risk: RiskLevel = RiskLevel.LOW_RISK, **args) -> PermissionRequest:
+def req(capability: str, risk: RiskLevel = RiskLevel.SAFE, **args) -> PermissionRequest:
     return PermissionRequest(capability=capability, risk=risk, arguments=args)
 
 

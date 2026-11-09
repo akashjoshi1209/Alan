@@ -17,6 +17,7 @@ from __future__ import annotations
 import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ..interfaces.model import ModelCategory, ModelProvider
@@ -138,6 +139,31 @@ _MEMORY = re.compile(
     r"what do you know|do you remember)\b",
     re.I,
 )
+# Music is intentionally recognised before general research/opening.  These
+# phrases describe an action in the user's player, not a request for a web
+# article about music.
+_MUSIC_TASTE = re.compile(r"\b(?:start|begin|take|do|cancel|stop)\b[^.?!]{0,30}\b(?:music )?taste test\b|\btaste test\b", re.I)
+_MUSIC_RATE = re.compile(
+    r"\b(?:i\s+(?:love|hate|dislike)\s+(?:this\s+)?(?:song|track)|"
+    r"(?:this|that)\s+(?:song|track)[^.?!]{0,30}\b(?:love|like|hate|dislike)\b|"
+    r"(?:love|like|hate|dislike)\b[^.?!]{0,60}\b(?:song|track|album)\b)", re.I
+)
+_MUSIC_PLAY = re.compile(r"\b(?:play|put on|listen to|spin|blast)\b[^.?!]{0,150}\b(?:music|song|songs|something|track|tracks|playlist|playlists|artist|artists|album|albums|this|some|good|great|new)\b|\bplay\s+music\b|\bmusic\s+please\b|\bplay\s+something\b", re.I)
+_MUSIC_DISCOVER = re.compile(r"\b(?:find|discover|recommend|show me)\b[^.?!]{0,60}\b(?:new music|new releases?|music)\b", re.I)
+_MUSIC_HISTORY = re.compile(
+    r"\b(?:show|list|view|see)\b[^.?!]{0,40}\b(?:music|listening|played)\s+history\b"
+    r"|\bmy\s+(?:music|listening)\s+history\b",
+    re.I,
+)
+_MUSIC_EXPORT = re.compile(
+    r"\b(?:export|save|create)\b[^.?!]{0,40}\b(?:music\s+)?(?:playlist|m3u)\b",
+    re.I,
+)
+_MUSIC_PUBLISH = re.compile(
+    r"\b(?:create|make|publish)\b[^.?!]{0,80}\bplaylist\b",
+    re.I,
+)
+_MUSIC_STATUS = re.compile(r"\b(?:music (?:taste|profile|preferences)|what music do i like)\b", re.I)
 #: A request to do something *later*, on a schedule. Checked before the memory
 #: intent, because "remember to water the plants every day" is an instruction
 #: to schedule -- not a fact about the user to store -- and before research,
@@ -275,7 +301,12 @@ def _is_launchable(target: str) -> bool:
         return False
     except Exception:  # noqa: BLE001 - platform or permission problem
         return True
-    return not (isinstance(found, dict) and found.get("assumed"))
+    if isinstance(found, dict):
+        if found.get("assumed"):
+            return False
+        if found.get("kind") == "shortcut":
+            return Path(found.get("path", "")).stem.casefold() == target.casefold()
+    return True
 
 
 #: Leading connectives that join two requests: "open cmd and then start
@@ -325,6 +356,32 @@ def _strip_connective(text: str) -> str:
         if stripped == out:
             return out
         out = stripped
+
+
+def _music_query(text: str) -> str:
+    """Keep the useful subject while removing the conversational command."""
+    query = re.sub(
+        r"\b(?:please|can you|could you|would you|find|discover|recommend|"
+        r"show me|play|put on|listen to|spin|blast|good|great|new|"
+        r"some|something|music|songs?|tracks?|artists?|albums?|playlists?|"
+        r"new releases?|for me|i like|that i like)\b",
+        " ", text, flags=re.I,
+    )
+    query = re.sub(r"\s+", " ", query).strip()
+    return query or "music"
+
+
+def _music_plan(action: str, description: str, arguments: dict, intent: str,
+                *, risk: RiskLevel = RiskLevel.SAFE) -> Plan:
+    return Plan(
+        goal=description,
+        steps=[Step(action, description, arguments, risk)],
+        category=ModelCategory.FAST,
+        intent=intent,
+        complexity=1,
+        needs_memory=False,
+        rationale="request is for the local music concierge",
+    )
 
 
 # -- whole-device filesystem requests ---------------------------------------
@@ -801,6 +858,54 @@ class HeuristicPlanner(Planner):
                 complexity=2,
                 rationale="request asks about the user's own corpus",
             )
+
+        # Personal music concierge. Playback opens only a fixed music-service
+        # search URL and is gated by its own explicit capability.
+        if _MUSIC_TASTE.search(text):
+            cancel = bool(re.search(r"\b(cancel|stop)\b", text, re.I))
+            return _music_plan(
+                "music_taste",
+                "Cancel the guided music taste test" if cancel else "Start the guided music taste test",
+                {"action": "cancel" if cancel else "start"},
+                "music_taste",
+            )
+        if _MUSIC_RATE.search(text):
+            negative = bool(re.search(r"\b(hate|dislike)\b", text, re.I))
+            item = "this song" if re.search(r"\bthis (?:song|track)\b", text, re.I) else text
+            return _music_plan("music_rate", "Save music feedback",
+                               {"item": item, "rating": 1 if negative else 5}, "music_rate")
+        if _MUSIC_EXPORT.search(text) and not re.search(
+            r"\b(?:youtube|youtube music)\b", text, re.I
+        ):
+            return _music_plan(
+                "music_export", "Export the local listening history playlist",
+                {}, "music_export",
+            )
+        if _MUSIC_PUBLISH.search(text):
+            return _music_plan(
+                "music_publish", "Create a private YouTube playlist from listening history",
+                {}, "music_publish", risk=RiskLevel.MEDIUM_RISK,
+            )
+        if _MUSIC_EXPORT.search(text):
+            return _music_plan(
+                "music_export", "Export the local listening history playlist",
+                {}, "music_export",
+            )
+        if _MUSIC_HISTORY.search(text):
+            return _music_plan(
+                "music_history", "Show recently played tracks",
+                {}, "music_history",
+            )
+        if _MUSIC_STATUS.search(text):
+            return _music_plan("music_status", "Show music taste profile", {}, "music_status")
+        if _MUSIC_DISCOVER.search(text):
+            return _music_plan("music_discover", "Find matching new releases",
+                               {"query": _music_query(text)}, "music_discover")
+        if _MUSIC_PLAY.search(text):
+            query = _music_query(text) or "music"
+            return _music_plan("music_play", "Play matching music",
+                               {"query": query}, "music_play",
+                               risk=RiskLevel.SAFE)
 
         # Memory intent: an explicit store/forget is the whole task.
         if re.search(r"\b(remember|note that)\b", text, re.I) or _MEMORY.search(text):

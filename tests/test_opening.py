@@ -377,6 +377,12 @@ class LaunchTest(unittest.TestCase):
         self.assertEqual(result["launched"], True)
         self.startfile.assert_called_once_with("https://youtube.com")
 
+    def test_search_urls_allow_query_delimiters_and_encoded_values(self) -> None:
+        target = "https://music.youtube.com/search?q=anuv+jain+%26%26+funk"
+        result = opening.launch(target)
+        self.assertTrue(result["launched"])
+        self.startfile.assert_called_once_with(target)
+
     def test_an_application_is_started_from_its_resolved_path(self) -> None:
         result = opening.launch("notepad")
         self.startfile.assert_called_once()
@@ -407,7 +413,9 @@ class RegisteredToolTest(unittest.TestCase):
     def _runtime(self):
         from alan.runtime import build_runtime
 
-        return build_runtime()
+        runtime = build_runtime()
+        runtime.gate.auto_confirm = True
+        return runtime
 
     def test_the_tool_is_registered_and_reachable(self) -> None:
         spec = self._runtime().registry.spec("system.open")
@@ -435,6 +443,7 @@ class RegisteredToolTest(unittest.TestCase):
 
         settings = Settings()
         settings.permissions.ceiling = "medium_risk"
+        settings.permissions.auto_confirm = True
         runtime = build_runtime(settings)
         result = runtime.registry.invoke("system.open", {"target": "notepad"})
         self.assertTrue(result.ok, result.error)
@@ -494,8 +503,11 @@ class StreamingEscalationTest(unittest.TestCase):
 
     def _runtime(self):
         from alan.runtime import build_runtime
+        from alan.config import Settings
 
-        return build_runtime()
+        settings = Settings()
+        settings.music.enabled = False
+        return build_runtime(settings)
 
     def test_a_command_is_recognised_as_needing_a_tool(self) -> None:
         orchestrator = self._runtime().orchestrator

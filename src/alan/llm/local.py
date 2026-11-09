@@ -71,6 +71,8 @@ class OllamaProvider(Provider):
 
         url = (self.base_url or "http://127.0.0.1:11435").rstrip("/") + "/api/tags"
         parts = urlsplit(url)
+        if parts.scheme.lower() not in {"http", "https"} or not parts.netloc:
+            raise ValueError("Ollama address must be an http(s) URL with a host")
         host = parts.hostname or "127.0.0.1"
         port = parts.port or (443 if parts.scheme == "https" else 80)
         # A closed loopback port is dropped, not refused, on Windows: without
@@ -78,7 +80,8 @@ class OllamaProvider(Provider):
         if not listening_on(host, port):
             raise OSError(f"nothing is listening on {host}:{port}")
         request = urllib.request.Request(url, headers={"Accept": "application/json"})
-        with urllib.request.urlopen(request, timeout=_PROBE_TIMEOUT) as response:
+        # The URL above is restricted to HTTP(S).
+        with urllib.request.urlopen(request, timeout=_PROBE_TIMEOUT) as response:  # nosec B310
             payload = json.loads(response.read().decode("utf-8"))
         names: list[str] = []
         for row in payload.get("models") or []:

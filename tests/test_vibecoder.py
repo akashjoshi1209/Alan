@@ -512,12 +512,10 @@ class DelegationHardeningTest(unittest.TestCase):
 
 
 class TwoToolSplitTest(unittest.TestCase):
-    """Read-only and write delegation are separate tools with separate gates.
+    """Inspection and write delegation each require approval before delegation.
 
-    One tool with a `read_only` flag was rejected because the two ask for
-    different permissions: if inspection also required `code.delegate_write`,
-    every read would cost a confirmation prompt, and a prompt a user answers
-    reflexively is worse than no prompt at all when the prompt matters.
+    Vibecoder can execute its own tools during either operation, so the prompt
+    requesting inspection cannot guarantee that no files will be changed.
     """
 
     def _specs(self) -> dict:
@@ -536,27 +534,19 @@ class TwoToolSplitTest(unittest.TestCase):
             ["vibecoder.delegate", "vibecoder.inspect", "vibecoder.report"],
         )
 
-    def test_only_the_write_tool_needs_the_confirming_capability(self) -> None:
+    def test_inspection_and_write_delegation_need_confirmation(self) -> None:
         specs = self._specs()
         self.assertIn("code.delegate_write", specs["vibecoder.delegate"].permissions)
-        self.assertNotIn(
+        self.assertIn(
             "code.delegate_write",
             specs["vibecoder.inspect"].permissions,
-            "a read-only tool must not demand a confirmation prompt",
+            "Vibecoder may execute tools during inspection",
         )
 
-    def test_inspect_is_read_only_whatever_the_caller_says(self) -> None:
-        """"read_only": false on an inspect call must still not write.
-
-        Forcing it in the executor rather than in the schema is deliberate: the
-        guarantee belongs where the decision is made, so a malformed or
-        adversarial argument cannot get around it.
-        """
+    def test_inspect_reports_no_action_for_invalid_project_directory(self) -> None:
         result = self._specs()["vibecoder.inspect"].executor(
             "make the file longer", cwd=r"C:\definitely\not\here", read_only=False
         )
-        # The directory does not exist, so nothing can have been written; the
-        # point is that it attempted an inspect-shaped run rather than an edit.
         self.assertFalse(result["acted"])
         self.assertFalse(result["verified"])
 
