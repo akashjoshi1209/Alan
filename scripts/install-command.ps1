@@ -1,7 +1,7 @@
 # Alan - make `alan` runnable from any command prompt
 # ---------------------------------------------------------------------------
 # Installs two things, so that typing `alan` in any cmd or PowerShell window
-# starts the assistant:
+# opens Alan:
 #
 #   1. A forwarder at <shimDir>\alan.cmd. This is the one that actually runs.
 #   2. This folder on your *user* PATH, as a second, independent route.
@@ -178,7 +178,8 @@ Write-Host "  ALAN_HOME  -> $root" -ForegroundColor Green
 
 Write-Host ""
 Write-Host "Done. Open a NEW command prompt (PATH is read at launch), then try:" -ForegroundColor Cyan
-Write-Host "  alan          start a chat"
+Write-Host "  alan          open the desktop"
+Write-Host "  alan chat     start a console chat"
 Write-Host "  alan ask ""...""  one question"
 Write-Host "  alan doctor   check every part of the install"
 Write-Host ""

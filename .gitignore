@@ -3,6 +3,7 @@ data/
 models/
 env/
 config/.env
+config/custom_providers.json
 
 # Third-party content clone (ECC, pinned ef648e01 - see docs/integrations/ecc.md).
 # Only its markdown is read at runtime; a fresh clone restores it with

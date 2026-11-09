@@ -10,8 +10,8 @@
 # rebuild it is not portable.
 #
 # SCOPE
-#   This file is Alan's MAIN environment only -- the provider layer, the CLI,
-#   the tool registry and the memory providers. Heavy or conflicting stacks are
+#   This file is Alan's MAIN environment -- the provider layer, CLI, desktop
+#   app, tool registry and memory providers. Heavy or conflicting stacks are
 #   NOT installed here; they live in isolated sidecar environments:
 #
 #     env\cognee\python   cognee + CPU-only PyTorch   (scripts\setup-cognee.ps1)
@@ -23,10 +23,10 @@
 # environment that does not move (ADR-003).
 #
 # MINIMAL INSTALL
-#   Everything above the "optional" line is needed for Alan to start. mem0 and
-#   pytest are not: memory falls back to the JSON store when mem0 is absent, and
-#   Alan runs its own suite on the standard library's unittest. Both are listed
-#   so a rebuild matches the environment that was actually verified.
+#   The CLI and desktop dependencies are needed by their respective launchers.
+#   mem0 and pytest are not: memory falls back to the JSON store when mem0 is
+#   absent, and Alan runs its own suite on the standard library's unittest.
+#   Both are listed so a rebuild matches the environment that was verified.
 # ---------------------------------------------------------------------------
 
 # -- model providers ---------------------------------------------------------
@@ -53,6 +53,11 @@ rich==15.0.0
 # runtime -- the chat loop falls back to plain input() when it is absent or the
 # console is not interactive (pipes, tests), so it is never load-bearing.
 pyreadline3==3.5.6
+
+# -- desktop -----------------------------------------------------------------
+# QtCore, QtGui and QtWidgets used by the desktop app; Essentials avoids
+# pulling in Qt Addons that the app does not use.
+PySide6-Essentials==6.8.3
 
 # -- optional: alternative memory backend ------------------------------------
 # Behind MemoryProvider. Selected with [memory] backend = "mem0". Points at the

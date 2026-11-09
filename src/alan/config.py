@@ -148,11 +148,14 @@ _PROVIDER_DEFAULTS: dict[str, dict] = {
         "categories": ("general", "fast", "coding"),
     },
     "openrouter": {
-        # ":free" pins this to OpenRouter's no-charge pool; the old
-        # "openai/gpt-4o-mini" default billed per token. A reasoning model, so
-        # "fast" is dropped in favour of the honest "reasoning" claim. Keep
-        # this in step with [openrouter] in config/settings.toml.
-        "model": "nvidia/nemotron-3-super-120b-a12b:free",
+        # ":free" pins this to OpenRouter's no-charge pool; an id without it
+        # bills per token. The previous id
+        # ("nvidia/nemotron-3-super-120b-a12b:free") was retired and now
+        # returns 404 with a pointer to the paid slug, so this points at a
+        # sibling that is still in the free pool. A reasoning model, so "fast"
+        # is dropped in favour of the honest "reasoning" claim. Keep this in
+        # step with [openrouter] in config/settings.toml.
+        "model": "nvidia/nemotron-3-ultra-550b-a55b:free",
         "base_url": "https://openrouter.ai/api/v1",
         "priority": 0,
         "categories": ("general", "reasoning", "coding"),
@@ -261,6 +264,24 @@ class SchedulerSettings:
 
 
 @dataclass
+class MusicSettings:
+    """Local music settings with optional YouTube OAuth client credentials."""
+
+    enabled: bool = True
+    preferred_service: str = "youtube_music"
+    profile_path: str = ""
+    daily_discovery: bool = True
+    discovery_time: str = "09:00"
+    youtube_client_id: str = field(
+        default_factory=lambda: os.environ.get("ALAN_YOUTUBE_CLIENT_ID", "").strip()
+    )
+    youtube_client_secret: str = field(
+        default_factory=lambda: os.environ.get("ALAN_YOUTUBE_CLIENT_SECRET", "").strip()
+    )
+    youtube_token_path: str = ""
+
+
+@dataclass
 class TelegramSettings:
     """Phone bridge to the approval queue (Phase 4).
 
@@ -294,9 +315,8 @@ class ToolSettings:
 
     #: browser is off by default (ADR-003) and execution off until enabled.
     execution: bool = False
-    #: The jail `LocalExecution` enforces: any path outside this root is
-    #: refused by the executor itself. Empty falls back to Alan's own folder.
-    #: This is what makes "whole-device" access scoped rather than rootless.
+    #: File API root and default subprocess working directory. This is not an
+    #: OS sandbox; arbitrary commands can still access the whole machine.
     execution_root: str = ""
     browser: bool = False
     coding: bool = False
@@ -562,6 +582,7 @@ class Settings:
     memory: MemorySettings = field(default_factory=MemorySettings)
     permissions: PermissionSettings = field(default_factory=PermissionSettings)
     scheduler: SchedulerSettings = field(default_factory=SchedulerSettings)
+    music: MusicSettings = field(default_factory=MusicSettings)
     telegram: TelegramSettings = field(default_factory=TelegramSettings)
     tools: ToolSettings = field(default_factory=ToolSettings)
     browser: BrowserSettings = field(default_factory=BrowserSettings)
@@ -645,7 +666,7 @@ def _as_bool(value: Any, key: str) -> bool:
 
 def _apply_tables(settings: Settings, raw: dict) -> Settings:
     """Overlay the optional ``[memory]``, ``[permissions]``, ``[scheduler]``,
-    ``[telegram]``, ``[tools]``, ``[browser]``, ``[voice]``, ``[vibecoder]``,
+    ``[telegram]``, ``[music]``, ``[tools]``, ``[browser]``, ``[voice]``, ``[vibecoder]``,
     ``[ecc]``, ``[knowledge]`` and ``[daemon]`` tables.
 
     Every key is optional and every section absent from settings.toml keeps its
@@ -723,6 +744,27 @@ def _apply_tables(settings: Settings, raw: dict) -> Settings:
         s.enabled = _as_bool(sched.get("enabled", s.enabled), "scheduler.enabled")
         s.tick_seconds = float(sched.get("tick_seconds", s.tick_seconds))
         s.task_timeout = float(sched.get("task_timeout", s.task_timeout))
+
+    music = raw.get("music", {})
+    if music:
+        m = settings.music
+        m.enabled = _as_bool(music.get("enabled", m.enabled), "music.enabled")
+        preferred = str(music.get("preferred_service", m.preferred_service)).lower()
+        m.preferred_service = preferred if preferred in ("youtube_music", "spotify") else "youtube_music"
+        m.profile_path = str(music.get("profile_path", m.profile_path))
+        m.daily_discovery = _as_bool(
+            music.get("daily_discovery", m.daily_discovery), "music.daily_discovery"
+        )
+        m.discovery_time = str(music.get("discovery_time", m.discovery_time))
+        m.youtube_client_id = str(
+            music.get("youtube_client_id", m.youtube_client_id)
+        )
+        m.youtube_client_secret = str(
+            music.get("youtube_client_secret", m.youtube_client_secret)
+        )
+        m.youtube_token_path = str(
+            music.get("youtube_token_path", m.youtube_token_path)
+        )
 
     tg = raw.get("telegram", {})
     if tg:
@@ -825,3 +867,69 @@ def get_api_key(provider: str) -> str | None:
         return None
     value = os.environ.get(env, "").strip()
     return value or None
+
+import json as _json
+import hashlib as _hashlib
+
+CUSTOM_PROVIDERS_FILE = CONFIG_DIR / "custom_providers.json"
+
+
+def _custom_provider_env(name: str) -> str:
+    digest = _hashlib.sha256(name.encode("utf-8")).hexdigest()[:20].upper()
+    return f"ALAN_CUSTOM_PROVIDER_{digest}_API_KEY"
+
+
+def load_custom_providers() -> list:
+    if not CUSTOM_PROVIDERS_FILE.exists():
+        return []
+    try:
+        data = _json.loads(CUSTOM_PROVIDERS_FILE.read_text(encoding="utf-8"))
+        if not isinstance(data, list):
+            return []
+        for provider in data:
+            name = provider.get("name") if isinstance(provider, dict) else None
+            if isinstance(name, str) and name:
+                key = os.environ.get(_custom_provider_env(name))
+                if key:
+                    provider["api_key"] = key
+        return data
+    except Exception:
+        return []
+
+
+def save_custom_providers(providers: list) -> None:
+    from dotenv import set_key, unset_key
+
+    if any(
+        not isinstance(item, dict)
+        or not isinstance(item.get("name"), str)
+        or not item["name"]
+        for item in providers
+    ):
+        raise ValueError("each custom provider must have a name")
+    previous = load_custom_providers()
+    names = {item["name"] for item in providers}
+    for item in previous:
+        name = item.get("name") if isinstance(item, dict) else None
+        if isinstance(name, str) and name and name not in names:
+            env_name = _custom_provider_env(name)
+            unset_key(str(ENV_FILE), env_name)
+            os.environ.pop(env_name, None)
+
+    safe_providers = []
+    for provider in providers:
+        safe = dict(provider)
+        name = safe.get("name")
+        api_key = safe.pop("api_key", "")
+        if not isinstance(api_key, str):
+            raise ValueError(f"API key for {name} must be a string")
+        if api_key:
+            env_name = _custom_provider_env(name)
+            set_key(str(ENV_FILE), env_name, api_key, quote_mode="always")
+            os.environ[env_name] = api_key
+        safe_providers.append(safe)
+
+    CUSTOM_PROVIDERS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    CUSTOM_PROVIDERS_FILE.write_text(
+        _json.dumps(safe_providers, indent=2, ensure_ascii=False), encoding="utf-8"
+    )

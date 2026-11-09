@@ -1,14 +1,12 @@
 @echo off
-rem Alan's launcher -- chat without the PowerShell tax.
+rem Alan's launcher -- desktop without the PowerShell tax.
 rem
 rem This used to hand off to scripts\run.ps1, which meant every `alan` paid
 rem ~0.5s for a PowerShell process plus its sidecar bookkeeping before Python
 rem even started. The chat prompt should draw in the next moment, not the
 rem next few seconds, so the fast door is cmd itself: set the environment,
-rem run Python, exit. scripts\run.ps1 remains the full launcher -- visible
-rem sidecar lifecycle, one-shot commands -- and `voice` still routes through
-rem it, because that is the one flow that must *wait* (the speech model
-rem loads before the first word can be read).
+rem run Python, exit. scripts\run.ps1 remains the full console launcher, and
+rem `voice` still routes through it because that flow must wait for its model.
 setlocal
 
 set "ALAN_HOME=%~dp0"
@@ -29,10 +27,27 @@ if /i "%~1"=="voice" (
     exit /b %ERRORLEVEL%
 )
 
-rem No arguments means chat, the same default run.ps1 has always given a
-rem bare launch -- and the one a double-click asks for.
+rem A bare launch / double-click opens the desktop UI. Pass "chat" or any
+rem other command explicitly to use Alan's command-line interface.
 if "%~1"=="" (
-    "%ALAN_HOME%\env\python\python.exe" -m alan chat
+    if exist "%ALAN_HOME%\.venv\Scripts\python.exe" (
+        "%ALAN_HOME%\.venv\Scripts\python.exe" -c "import PySide6" >nul 2>&1
+        if errorlevel 1 (
+            echo Alan Desktop needs PySide6. Install requirements.txt in .venv.
+            exit /b 1
+        )
+        "%ALAN_HOME%\.venv\Scripts\python.exe" "%ALAN_HOME%\run_desktop.py"
+    ) else if exist "%ALAN_HOME%\env\python\python.exe" (
+        "%ALAN_HOME%\env\python\python.exe" -c "import PySide6" >nul 2>&1
+        if errorlevel 1 (
+            echo Alan Desktop needs PySide6. Install requirements.txt in env\python.
+            exit /b 1
+        )
+        "%ALAN_HOME%\env\python\python.exe" "%ALAN_HOME%\run_desktop.py"
+    ) else (
+        echo Alan Desktop needs a Python environment. Create .venv and install requirements.txt.
+        exit /b 1
+    )
 ) else (
     "%ALAN_HOME%\env\python\python.exe" -m alan %*
 )

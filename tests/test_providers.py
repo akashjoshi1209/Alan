@@ -494,6 +494,17 @@ class OllamaProbeTest(unittest.TestCase):
         self.assertEqual(names, ["a:1", "b:2"])
         self.assertIn("/api/tags", urlopen.call_args.args[0].full_url)
 
+    def test_non_http_ollama_url_is_refused_before_network_access(self) -> None:
+        provider = OllamaProvider(base_url="file:///C:/private")
+        with mock.patch("alan.sidecars.listening_on") as listening, \
+                mock.patch("urllib.request.urlopen") as urlopen:
+            ok, reason = provider.available()
+
+        self.assertFalse(ok)
+        self.assertIn("http(s)", reason)
+        listening.assert_not_called()
+        urlopen.assert_not_called()
+
     def test_a_listed_model_is_ready(self) -> None:
         provider = OllamaProvider(model="qwen2.5:1.5b")
         with mock.patch.object(provider, "_list_models", lambda: ["qwen2.5:1.5b"]):
