@@ -14,7 +14,9 @@ text -- the index is local, but a key in an index is a key in every backup.
 
 from __future__ import annotations
 
+import hashlib
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -44,8 +46,13 @@ SKIP_DIRS = {
 #: secret in every copy of that index.
 SKIP_NAMES = {
     ".env", ".env.local", ".env.production", "id_rsa", "id_ed25519",
-    ".netrc", ".npmrc", ".pypirc", "credentials", "secrets",
+    ".netrc", ".npmrc", ".pypirc", "credentials", "credentials.json",
+    "secrets", "secrets.json", "service-account.json",
 }
+_SECRET_NAME_PARTS = frozenset({
+    "credential", "credentials", "secret", "secrets", "password", "passwd",
+    "privatekey", "apikey", "token",
+})
 #: Extension-less files that are still plain text worth indexing.
 _NAMED_TEXT = {"dockerfile", "makefile", "procfile", "readme", "license", "notice"}
 
@@ -58,6 +65,8 @@ class LoadedDoc:
     kind: str
     title: str
     path: str
+    content_hash: str = ""
+    size: int = 0
 
 
 def detect_kind(path: Path) -> str | None:
@@ -77,15 +86,42 @@ def detect_kind(path: Path) -> str | None:
 def is_indexable(path: Path) -> bool:
     """Whether ``path`` should be handed to :func:`load` at all."""
     name = path.name.lower()
-    if name in SKIP_NAMES or path.name.startswith("."):
+    if _has_symlink_component(path) or name in SKIP_NAMES or path.name.startswith("."):
+        return False
+    # Also catch conventional suffix/prefix variants such as
+    # ``client_secret.yaml`` and ``id_rsa_backup`` without matching words like
+    # ``secretary``.
+    tokens = set(re.findall(r"[a-z0-9]+", name))
+    compact = re.sub(r"[^a-z0-9]", "", name)
+    if (
+        tokens & _SECRET_NAME_PARTS
+        or compact.startswith(("idrsa", "ided25519"))
+        or "serviceaccount" in compact
+        or "firebaseadminsdk" in compact
+    ):
         return False
     return detect_kind(path) is not None
 
 
+def _has_symlink_component(path: Path) -> bool:
+    """Refuse symlinks in the path, including a symlinked parent directory."""
+    current = path
+    while True:
+        if current.is_symlink():
+            return True
+        parent = current.parent
+        if parent == current:
+            return False
+        current = parent
+
+
 def walk(root: Path):
     """Yield indexable files under ``root`` (or ``root`` itself if it is a file)."""
+    if root.is_symlink():
+        return
     if root.is_file():
-        yield root
+        if is_indexable(root):
+            yield root
         return
     for dirpath, dirnames, filenames in os.walk(root):
         # Prune in place: os.walk only descends into what survives here, which is
@@ -101,19 +137,25 @@ def walk(root: Path):
 
 def load(path: Path, *, max_bytes: int) -> LoadedDoc:
     """Read one file. Raises ``ValueError`` for anything v1 refuses, with a reason."""
+    if not is_indexable(path):
+        raise ValueError(f"refusing to index sensitive or unsupported file: {path.name}")
     kind = detect_kind(path)
     if kind is None:
         raise ValueError(f"unsupported file type: {path.suffix or path.name}")
-    raw = path.read_bytes()
+    with path.open("rb") as stream:
+        raw = stream.read(max(0, max_bytes) + 1)
     if len(raw) > max_bytes:
         raise ValueError(
-            f"file is {len(raw)} bytes, over the {max_bytes}-byte cap"
+            f"file is over the {max_bytes}-byte cap"
         )
     if _looks_binary(raw):
         raise ValueError("file looks binary, not text")
     text = _decode(raw)
     text = text.replace("\r\n", "\n").replace("\r", "\n")
-    return LoadedDoc(text=text, kind=kind, title=_title(path, text, kind), path=str(path))
+    return LoadedDoc(
+        text=text, kind=kind, title=_title(path, text, kind), path=str(path),
+        content_hash=hashlib.sha256(raw).hexdigest(), size=len(raw),
+    )
 
 
 def _decode(raw: bytes) -> str:

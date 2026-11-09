@@ -229,6 +229,62 @@ class KnowledgeStore:
             self._conn.commit()
         return len(rows)
 
+    def replace_document_chunks(
+        self,
+        doc_id: int | None,
+        doc: LoadedDoc,
+        chunks: Sequence[TextChunk],
+        vectors: Sequence[Sequence[float]] | None,
+        *,
+        content_hash: str,
+        size: int,
+        mtime: float,
+    ) -> int:
+        """Atomically replace document metadata and its full chunk set.
+
+        The document hash is committed with its chunks, so readers cannot see a
+        new hash paired with missing or stale chunks after an interrupted write.
+        """
+        rows = []
+        for index, chunk in enumerate(chunks):
+            vector = vectors[index] if vectors and index < len(vectors) else None
+            blob, dims = _pack_vector(vector)
+            rows.append((index, chunk.text, chunk.char_start, chunk.char_end,
+                         chunk.line_start, chunk.line_end, blob, dims))
+
+        with self._lock:
+            try:
+                self._conn.execute("BEGIN IMMEDIATE")
+                if doc_id is None:
+                    cursor = self._conn.execute(
+                        "INSERT INTO documents(source, kind, title, content_hash, size, mtime) "
+                        "VALUES (?, ?, ?, ?, ?, ?)",
+                        (doc.path, doc.kind, doc.title, content_hash, size, mtime),
+                    )
+                    actual_id = int(cursor.lastrowid)
+                else:
+                    actual_id = doc_id
+                    self._conn.execute(
+                        "UPDATE documents SET kind=?, title=?, content_hash=?, size=?, "
+                        "mtime=?, updated_at=datetime('now') WHERE id=?",
+                        (doc.kind, doc.title, content_hash, size, mtime, actual_id),
+                    )
+                    self._conn.execute(
+                        "DELETE FROM chunks WHERE doc_id = ?", (actual_id,)
+                    )
+                if rows:
+                    self._conn.executemany(
+                        "INSERT INTO chunks(doc_id, ordinal, text, char_start, char_end, "
+                        "line_start, line_end, embedding, dims) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        [(actual_id, *row) for row in rows],
+                    )
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
+        return len(rows)
+
     # -- search --------------------------------------------------------
     def search_lexical(self, query: str, limit: int = 20) -> list[tuple[int, int, float]]:
         """bm25-ranked full-text hits as ``(chunk_id, doc_id, rank)``, best first.

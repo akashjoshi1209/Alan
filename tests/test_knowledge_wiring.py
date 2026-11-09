@@ -120,6 +120,7 @@ class RuntimeWiringTests(unittest.TestCase):
             # Keep the build hermetic and fast: no memory sidecar, no scheduler.
             settings.memory.enabled = False
             settings.scheduler.enabled = False
+            settings.permissions.auto_confirm = True
             settings.knowledge.store_path = str(Path(tmp) / "kb.db")
 
             runtime = build_runtime(settings, register_tools=True)
@@ -166,6 +167,41 @@ class RuntimeWiringTests(unittest.TestCase):
                 names = {spec.name for spec in runtime.tools()}
                 self.assertFalse([name for name in names if name.startswith("knowledge.")])
                 self.assertIsNone(runtime.knowledge)
+            finally:
+                runtime.close()
+
+    def test_embedding_probe_is_deferred_until_diagnostics(self) -> None:
+        from unittest import mock
+
+        class Embedder:
+            name = "test"
+
+            def __init__(self):
+                self.probes = 0
+
+            def available(self):
+                self.probes += 1
+                return False, "offline"
+
+            def embed(self, texts):
+                return [[] for _ in texts]
+
+        with tempfile.TemporaryDirectory(prefix="kb_probe_") as tmp:
+            settings = Settings()
+            settings.memory.enabled = False
+            settings.scheduler.enabled = False
+            settings.tools.browser = False
+            settings.tools.internet = False
+            settings.knowledge.store_path = str(Path(tmp) / "kb.db")
+            embedder = Embedder()
+
+            with mock.patch("alan.runtime.build_embedder", return_value=embedder):
+                runtime = build_runtime(settings, register_tools=False)
+            try:
+                self.assertEqual(embedder.probes, 0)
+                status = runtime.status()
+                self.assertEqual(embedder.probes, 1)
+                self.assertIn("offline", status["knowledge"]["note"])
             finally:
                 runtime.close()
 

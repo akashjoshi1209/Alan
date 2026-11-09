@@ -9,7 +9,6 @@ makes it feel broken the moment the embedding server is slow.
 
 from __future__ import annotations
 
-import hashlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Sequence
@@ -112,8 +111,7 @@ def _ingest_file(
         report.errors.append(f"{path}: {exc}")
         return
 
-    raw = path.read_bytes()
-    digest = hashlib.sha256(raw).hexdigest()
+    digest = doc.content_hash
     try:
         stat = path.stat()
     except OSError as exc:
@@ -126,9 +124,7 @@ def _ingest_file(
         report.skipped += 1
         return
 
-    doc_id, was_update = store.upsert_document(
-        doc, content_hash=digest, size=len(raw), mtime=stat.st_mtime
-    )
+    was_update = existing is not None
     chunks = chunk_text(doc.text, chunk_size=chunk_size, overlap=overlap)
 
     vectors = None
@@ -139,7 +135,10 @@ def _ingest_file(
             report.errors.append(f"{path}: embeddings failed ({exc}); stored lexically")
             vectors = None
 
-    count = store.add_chunks(doc_id, chunks, vectors)
+    count = store.replace_document_chunks(
+        existing.id if existing is not None else None, doc, chunks, vectors,
+        content_hash=digest, size=doc.size, mtime=stat.st_mtime,
+    )
     report.chunks += count
     if vectors:
         report.embedded += sum(1 for vector in vectors if vector)

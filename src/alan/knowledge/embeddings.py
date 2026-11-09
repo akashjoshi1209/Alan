@@ -17,6 +17,7 @@ import json
 import urllib.error
 import urllib.request
 from typing import Protocol, Sequence, runtime_checkable
+from urllib.parse import urlsplit
 
 
 @runtime_checkable
@@ -71,10 +72,19 @@ class OllamaEmbedder:
         #: Learned from the first successful response; 0 means "not yet known".
         self.dims = 0
 
+    def _endpoint(self, path: str) -> str:
+        url = self.base_url + path
+        parsed = urlsplit(url)
+        if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+            raise ValueError("Ollama address must be an http(s) URL with a host")
+        return url
+
     # -- availability --------------------------------------------------
     def available(self) -> tuple[bool, str]:
         try:
             models = self._tags()
+        except ValueError as exc:
+            return False, f"Ollama endpoint or response is invalid ({exc})"
         except Exception as exc:  # noqa: BLE001 - availability must never raise
             return False, f"Ollama unreachable at {self.base_url} ({type(exc).__name__})"
         if _has_model(models, self.model):
@@ -87,8 +97,9 @@ class OllamaEmbedder:
         return False, "Ollama is running but has no models"
 
     def _tags(self) -> list[str]:
-        req = urllib.request.Request(self.base_url + "/api/tags")
-        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+        req = urllib.request.Request(self._endpoint("/api/tags"))
+        # _endpoint restricts this request to HTTP(S).
+        with urllib.request.urlopen(req, timeout=self.timeout) as resp:  # nosec B310
             payload = json.loads(resp.read().decode("utf-8", "replace"))
         return [str(m.get("name", "")) for m in payload.get("models", [])]
 
@@ -105,12 +116,13 @@ class OllamaEmbedder:
     def _embed_batch(self, texts: list[str]) -> list[list[float]] | None:
         body = json.dumps({"model": self.model, "input": texts}).encode("utf-8")
         req = urllib.request.Request(
-            self.base_url + "/api/embed",
+            self._endpoint("/api/embed"),
             data=body,
             headers={"Content-Type": "application/json"},
         )
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            # _endpoint restricts this request to HTTP(S).
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:  # nosec B310
                 payload = json.loads(resp.read().decode("utf-8", "replace"))
         except (urllib.error.URLError, urllib.error.HTTPError, OSError, ValueError):
             return None
@@ -122,11 +134,12 @@ class OllamaEmbedder:
     def _embed_one(self, text: str) -> list[float]:
         body = json.dumps({"model": self.model, "prompt": text}).encode("utf-8")
         req = urllib.request.Request(
-            self.base_url + "/api/embeddings",
+            self._endpoint("/api/embeddings"),
             data=body,
             headers={"Content-Type": "application/json"},
         )
-        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+        # _endpoint restricts this request to HTTP(S).
+        with urllib.request.urlopen(req, timeout=self.timeout) as resp:  # nosec B310
             payload = json.loads(resp.read().decode("utf-8", "replace"))
         vector = payload.get("embedding") or []
         return [float(x) for x in vector]

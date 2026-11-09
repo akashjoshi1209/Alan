@@ -518,6 +518,17 @@ class EmbedderTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("unreachable", reason.lower())
 
+    def test_non_http_ollama_url_is_refused_before_network_access(self) -> None:
+        embedder = OllamaEmbedder(base_url="file:///C:/private")
+        with mock.patch(
+            "alan.knowledge.embeddings.urllib.request.urlopen"
+        ) as urlopen:
+            ok, reason = embedder.available()
+
+        self.assertFalse(ok)
+        self.assertIn("http(s)", reason)
+        urlopen.assert_not_called()
+
 
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()
