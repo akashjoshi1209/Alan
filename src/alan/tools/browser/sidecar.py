@@ -29,7 +29,7 @@ runtimes" constraint).
 from __future__ import annotations
 
 import base64
-from typing import Any
+from typing import Any, Sequence
 
 from ...interfaces.capabilities import BrowserProvider, BrowserResult
 
@@ -170,6 +170,9 @@ class SidecarBrowser(BrowserProvider):
 
     def extract(self, selector: str) -> BrowserResult:
         return self._post("/extract", {"selector": selector})
+
+    def play_music(self, query: str, *, dislikes: Sequence[str] = ()) -> BrowserResult:
+        return self._post("/music_play", {"query": query, "dislikes": list(dislikes)})
 
     def screenshot(self, *, full_page: bool = False) -> BrowserResult:
         """PNG bytes, base64-encoded on the wire and decoded back here."""

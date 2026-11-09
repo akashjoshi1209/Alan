@@ -25,10 +25,14 @@ from unittest import mock
 from alan.config import Settings
 from alan.tools.internet import (
     MAX_READ_CHARS,
+    MAX_RESULTS,
+    TAVILY_ENDPOINT,
     ExaSearch,
     Internet,
     InternetUnavailable,
     JinaReader,
+    LayeredSearch,
+    TavilySearch,
     _run,
     _validate_url,
     format_results,
@@ -120,6 +124,118 @@ class TestExaSearch(unittest.TestCase):
         })))
         results = exa.search("q")
         self.assertLess(len(results[0]["snippet"]), 500)
+
+
+class TestTavilySearch(unittest.TestCase):
+    def test_key_comes_from_the_environment_when_not_passed(self) -> None:
+        with mock.patch.dict("os.environ", {"TAVILY_API_KEY": "tvly-env"}, clear=False):
+            self.assertEqual(TavilySearch().api_key, "tvly-env")
+        with mock.patch.dict("os.environ", {}, clear=True):
+            self.assertFalse(TavilySearch().available()[0])
+            with self.assertRaisesRegex(InternetUnavailable, "TAVILY_API_KEY"):
+                TavilySearch().search("q")
+
+    def test_search_posts_json_and_parses_results(self) -> None:
+        seen: list = []
+
+        def opener(url, body, timeout):
+            seen.append((url, body, timeout))
+            return json.dumps({
+                "results": [
+                    {"title": "T", "url": "https://a.x", "content": "snippet text"},
+                    {"title": "no url"},
+                ],
+            })
+
+        tavily = TavilySearch(api_key="tvly-test", opener=opener)
+        results = tavily.search("python", count=3)
+        url, body, _timeout = seen[0]
+        self.assertEqual(url, TAVILY_ENDPOINT)
+        self.assertEqual(body["query"], "python")
+        self.assertEqual(body["api_key"], "tvly-test")
+        # Tavily rejects strings here: 400 "Invalid value for include_answer".
+        self.assertIs(body["include_answer"], False)
+        self.assertEqual(body["max_results"], 3)
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["snippet"], "snippet text")
+
+    def test_count_is_clamped(self) -> None:
+        seen: list = []
+
+        def opener(url, body, timeout):
+            seen.append(body["max_results"])
+            return json.dumps({"results": []})
+
+        tavily = TavilySearch(api_key="k", opener=opener)
+        tavily.search("q", count=999)
+        tavily.search("q", count=0)
+        self.assertEqual(seen, [MAX_RESULTS, 5])
+
+    def test_api_error_is_an_actionable_error(self) -> None:
+        tavily = TavilySearch(
+            api_key="k",
+            opener=lambda url, body, timeout: json.dumps({"error": "bad key"}),
+        )
+        with self.assertRaisesRegex(InternetUnavailable, "bad key"):
+            tavily.search("q")
+
+    def test_non_json_reply_is_an_error(self) -> None:
+        tavily = TavilySearch(api_key="k", opener=lambda u, b, t: "<html>no</html>")
+        with self.assertRaisesRegex(InternetUnavailable, "non-JSON"):
+            tavily.search("q")
+
+    def test_snippets_are_clipped(self) -> None:
+        tavily = TavilySearch(
+            api_key="k",
+            opener=lambda u, b, t: json.dumps(
+                {"results": [{"title": "T", "url": "https://x.y", "content": "y" * 4000}]}
+            ),
+        )
+        self.assertLess(len(tavily.search("q")[0]["snippet"]), 400)
+
+
+class TestLayeredSearch(unittest.TestCase):
+    @staticmethod
+    def _backend(name, ok=True, results=None, raises=False):
+        class Backend:
+            pass
+
+        backend = Backend()
+        backend.name = name
+        backend.available = lambda: (ok, f"ready ({name})" if ok else f"{name} off")
+
+        def search(query, count=5, *, timeout=None):
+            if raises:
+                raise InternetUnavailable(f"{name} down")
+            return results or [{"title": name, "url": f"https://{name}.x", "snippet": ""}]
+
+        backend.search = search
+        return backend
+
+    def test_first_available_backend_wins(self) -> None:
+        layered = LayeredSearch((self._backend("tavily"), self._backend("exa")))
+        self.assertTrue(layered.available()[0])
+        results = layered.search("q")
+        self.assertEqual(results[0]["url"], "https://tavily.x")
+        self.assertEqual(layered.last_backend, "tavily")
+
+    def test_unavailable_backend_is_skipped(self) -> None:
+        layered = LayeredSearch((self._backend("tavily", ok=False), self._backend("exa")))
+        results = layered.search("q")
+        self.assertEqual(results[0]["url"], "https://exa.x")
+        self.assertEqual(layered.last_backend, "exa")
+
+    def test_failing_backend_falls_through(self) -> None:
+        layered = LayeredSearch(
+            (self._backend("tavily", raises=True), self._backend("exa"))
+        )
+        self.assertEqual(layered.search("q")[0]["url"], "https://exa.x")
+
+    def test_no_backend_names_the_reason(self) -> None:
+        layered = LayeredSearch((self._backend("tavily", ok=False),))
+        self.assertFalse(layered.available()[0])
+        with self.assertRaisesRegex(InternetUnavailable, "no search backend"):
+            layered.search("q")
 
 
 class TestJinaReader(unittest.TestCase):

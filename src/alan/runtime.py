@@ -44,6 +44,7 @@ from .tools.coding import LocalCoding
 from .tools.execution import LocalExecution
 from .tools.internet import Internet
 from .tools.knowledge import KnowledgeTools
+from .tools.music import MusicTools
 from .tools.registry import ToolRegistry
 from .tools.schedule import ScheduleTools
 from .tools.standard import StandardTools
@@ -132,6 +133,13 @@ class AlanRuntime:
         from . import voice as voice_module
 
         browser_note = self._browser_note()
+        if self.knowledge is not None:
+            ok, reason = self.knowledge_embedder.available()
+            self.knowledge_note = (
+                f"embeddings ready ({reason})"
+                if ok
+                else f"{self.settings.knowledge.embedder}: {reason}"
+            )
 
         models = [
             {"provider": p.name, "model": p.model, "local": p.local,
@@ -351,6 +359,19 @@ def build_gate(settings: Settings) -> PermissionGate:
     return gate
 
 
+def build_internet(settings: Settings) -> tuple[Internet | None, str]:
+    """Build the web surface, or ``None`` when ``[tools] internet`` is off.
+
+    Kept separate from :func:`build_runtime` so a search key added at runtime
+    can be turned into a live backend without rebuilding the whole assistant.
+    """
+    if not settings.tools.internet:
+        return None, "disabled"
+    internet = Internet()
+    ok, reason = internet.available()
+    return internet, reason if ok else f"unavailable ({reason})"
+
+
 def build_router(settings: Settings) -> tuple[ModelRouter, str]:
     """Add every *available* backend so the router can fail over between them.
 
@@ -364,9 +385,23 @@ def build_router(settings: Settings) -> tuple[ModelRouter, str]:
     # provider names, so a provider added to ``llm._NAMES`` was still unknown
     # here and never reached the router -- the failure mode looks exactly like
     # "my API key does nothing".
+    custom = []
+    try:
+        from .config import load_custom_providers
+        custom = load_custom_providers()
+    except Exception:
+        custom = []
+    custom_names = tuple(c.get("name") for c in custom if c.get("name"))
+
     if requested == "auto":
-        names: tuple[str, ...] = PROVIDER_NAMES
+        # dict.fromkeys de-duplicates while keeping order: a custom entry that
+        # reuses a built-in name (someone pasting their own OpenAI key) must be
+        # registered once, not twice -- and the custom entry is the one with
+        # the key and endpoint the user actually supplied.
+        names: tuple[str, ...] = tuple(dict.fromkeys(tuple(PROVIDER_NAMES) + custom_names))
     elif requested in PROVIDER_NAMES:
+        names = (requested,)
+    elif requested in custom_names:
         names = (requested,)
     else:
         return router, f"unknown provider {requested!r}; no models registered"
@@ -374,8 +409,25 @@ def build_router(settings: Settings) -> tuple[ModelRouter, str]:
     problems: list[str] = []
     for name in names:
         try:
-            provider = _construct(name, settings)
+            if name in custom_names:
+                c = next(x for x in custom if x.get("name") == name)
+                from .llm.cloud import OpenAIProvider
+
+                provider = OpenAIProvider(
+                    model=c.get("model", ""),
+                    base_url=c.get("base_url", ""),
+                    provider=name,
+                    api_key=c.get("api_key", ""),
+                    temperature=settings.temperature,
+                    max_tokens=settings.max_tokens,
+                    priority=int(c.get("priority", 0)),
+                )
+            else:
+                provider = _construct(name, settings)
         except ProviderError as exc:
+            problems.append(f"{name}: {exc}")
+            continue
+        except Exception as exc:
             problems.append(f"{name}: {exc}")
             continue
         ok, reason = provider.available()
@@ -495,10 +547,8 @@ def build_runtime(
     else:
         memory_note = f"injected {memory.name}"
 
-    # The jail is the configured execution root: a request outside it is
-    # refused by the executor itself, so "whole-device" access stays a scoped
-    # privilege rather than an unrestricted one. Empty falls back to Alan's
-    # own folder, which is the conservative default.
+    # The root constrains file APIs and supplies the default subprocess cwd. It
+    # is not an OS sandbox: commands can access the whole machine as Alan.
     execution = (
         LocalExecution(root=settings.tools.execution_root or HOME)
         if settings.tools.execution
@@ -530,14 +580,10 @@ def build_runtime(
         browser_probe = _probe_browser
         browser_note = ""  # resolved by AlanRuntime._browser_note()
 
-    # The internet backends are zero-config: `available()` only asks whether
-    # mcporter and curl exist, so probing costs nothing and starts nothing.
-    internet: Internet | None = None
-    internet_note = "disabled"
-    if settings.tools.internet:
-        internet = Internet()
-        ok, reason = internet.available()
-        internet_note = reason if ok else f"unavailable ({reason})"
+    # The internet backends are cheap to probe: `available()` asks whether a
+    # key is set, whether mcporter/curl exist. Nothing is started, so this
+    # runs on every build -- and again whenever a key is added at runtime.
+    internet, internet_note = build_internet(settings)
 
     registry = ToolRegistry(gate, bus=bus)
     closeables: list[Any] = [router]
@@ -562,12 +608,14 @@ def build_runtime(
             else DATA_DIR / "knowledge" / "knowledge.db"
         )
         knowledge = KnowledgeStore(knowledge_path)
-        ok, reason = knowledge_embedder.available()
-        knowledge_note = (
-            f"embeddings ready ({reason})" if ok
-            else f"{settings.knowledge.embedder}: {reason}"
-        )
+        knowledge_note = "embedding availability is checked by alan doctor"
         closeables.append(knowledge)
+
+    music_tools = (
+        MusicTools(settings.music, browser=browser)
+        if register_tools and settings.music.enabled
+        else None
+    )
 
     if register_tools:
         registry.register_provider(
@@ -618,6 +666,7 @@ def build_runtime(
         gate=gate,
         bus=bus,
         planner=HeuristicPlanner(skills=ecc_catalog),
+        music_tools=music_tools,
         config=OrchestratorConfig(
             system_prompt=system_prompt,
             top_k=settings.memory.top_k,
@@ -664,6 +713,16 @@ def build_runtime(
         approvals.set_on_decide(scheduler.on_approval_decided)
         if register_tools:
             registry.register_provider(ScheduleTools(scheduler))
+
+    # Music discovery is an ordinary scheduled request: it reaches the same
+    # orchestrator and permission gate as every other background task.  The
+    # provider is registered here (rather than with StandardTools) because it
+    # needs that scheduler instance to install its single daily check.
+    if music_tools is not None:
+        music_tools.scheduler = scheduler
+        registry.register_provider(music_tools)
+        if scheduler is not None:
+            music_tools.ensure_daily_discovery()
 
     runtime = AlanRuntime(
         settings=settings,
@@ -877,6 +936,7 @@ def _summary(
 __all__ = [
     "AlanRuntime",
     "build_gate",
+    "build_internet",
     "build_router",
     "build_runtime",
     "known_providers",

@@ -83,6 +83,14 @@ _ACTION_TIMEOUT = 120.0
 _MAX_TEXT = 20_000
 
 
+def _music_playback_enabled() -> bool:
+    return os.environ.get("ALAN_BROWSER_MUSIC_PLAYBACK", "0") == "1"
+
+
+def _retain_profile() -> bool:
+    return _music_playback_enabled()
+
+
 def _find_browser() -> str:
     override = os.environ.get("ALAN_BROWSER_PATH", "")
     if override and os.path.exists(override):
@@ -539,7 +547,8 @@ def _profile_dir() -> Path:
     home = os.environ.get("ALAN_HOME", "").strip()
     if not home:
         home = str(Path(__file__).resolve().parents[1])
-    return Path(home) / "data" / "browser-profile" / f"{_PROFILE_MARKER}-{PORT}"
+    suffix = "-music" if _music_playback_enabled() else ""
+    return Path(home) / "data" / "browser-profile" / f"{_PROFILE_MARKER}-{PORT}{suffix}"
 
 
 def _clear_stale_profile() -> None:
@@ -675,10 +684,8 @@ async def _get_session() -> Any:
     from browser_use import BrowserSession
 
     if _SESSION is None:
-        # Free the profile before asking for it. Safe unconditionally: the match
-        # is on this sidecar's own deterministic profile path, so nothing outside
-        # it is ever touched, and _SESSION being None means no browser of ours is
-        # supposed to be alive anyway.
+        # Reap only browsers using this sidecar's deterministic profile. Normal
+        # browser mode starts clean; explicit music mode retains its local login.
         _reap_orphans()
 
         profile = _profile_dir()
@@ -688,13 +695,22 @@ async def _get_session() -> Any:
             print(f"[sidecar] could not create profile directory: {exc}", flush=True)
         # A profile directory still holding a dead instance's lock file makes
         # Chrome exit immediately. Now that nothing holds it, clear it.
-        _clear_stale_profile()
+        if not _retain_profile():
+            _clear_stale_profile()
 
         _SESSION = BrowserSession(
             executable_path=_find_browser(),
-            headless=os.environ.get("ALAN_BROWSER_HEADLESS", "1") == "1",
+            headless=(
+                False if _music_playback_enabled()
+                else os.environ.get("ALAN_BROWSER_HEADLESS", "1") == "1"
+            ),
             user_data_dir=str(profile),
-            args=["--disable-gpu", "--no-sandbox", "--disable-dev-shm-usage"],
+            args=[
+                "--disable-gpu",
+                "--no-sandbox",
+                "--disable-dev-shm-usage",
+                *(["--autoplay-policy=no-user-gesture-required"] if _music_playback_enabled() else []),
+            ],
         )
         try:
             await _SESSION.start()
@@ -709,10 +725,10 @@ async def _get_session() -> Any:
 
 
 async def _close_session() -> None:
-    """Stop the browser and remove its profile.
+    """Stop the browser and remove its profile unless music mode retains it.
 
     Stopping the session is not enough: Chrome survives an unclean exit and the
-    profile directory is left behind, which is what accumulated.
+    normal-mode profile directory is left behind, which is what accumulated.
     """
     global _SESSION
     session, _SESSION = _SESSION, None
@@ -721,10 +737,11 @@ async def _close_session() -> None:
             await session.stop()
         except Exception as exc:  # noqa: BLE001
             print(f"[sidecar] session stop reported: {exc}", flush=True)
-    try:
-        _clear_stale_profile()
-    except Exception:  # noqa: BLE001
-        pass
+    if not _retain_profile():
+        try:
+            _clear_stale_profile()
+        except Exception:  # noqa: BLE001
+            pass
 
 
 async def _current_page() -> Any:
@@ -824,6 +841,117 @@ async def act_navigate(url: str) -> dict[str, Any]:
     page = await _current_page()
     await page.goto(url)
     return {"content": await _readable_text(page), **(await _page_info(page))}
+
+
+_MUSIC_RESULTS_JS = """() => JSON.stringify(
+    Array.from(document.querySelectorAll('ytmusic-responsive-list-item-renderer'))
+        .map(row => {
+            const link = row.querySelector('a[href*="/watch?v="]');
+            const title = row.querySelector('#title');
+            return {
+                url: link ? link.href : '',
+                title: title ? (title.innerText || title.textContent || '').trim() : ''
+            };
+        })
+        .filter(item => item.url && item.title)
+        .slice(0, 20)
+)"""
+
+
+_MUSIC_PLAY_STATE_JS = """() => {
+    const video = document.querySelector('video');
+    const title = document.querySelector('ytmusic-player-bar yt-formatted-string.title');
+    return JSON.stringify({
+        playing: Boolean(video && !video.paused && !video.ended),
+        title: title ? (title.innerText || title.textContent || '').trim() : ''
+    });
+}"""
+
+
+async def act_music_play(query: str, dislikes: list[str] | None = None) -> dict[str, Any]:
+    """Choose the first playable YouTube Music result and start it."""
+    if not _music_playback_enabled():
+        raise RuntimeError(
+            "automatic playback is not enabled. Stop the browser sidecar and "
+            "restart it with scripts\\browser-serve.ps1 -MusicPlayback, then "
+            "sign in to YouTube Music in the browser it opens."
+        )
+    query = query.strip()
+    if not query:
+        raise ValueError("music search query is empty")
+    avoided = {
+        term.lower()
+        for dislike in (dislikes or [])
+        for term in re.findall(r"[a-z0-9]{4,}", str(dislike).lower())
+    }
+    page = await _current_page()
+    search_url = "https://music.youtube.com/search?q=" + urllib.parse.quote_plus(query)
+    await page.goto(search_url)
+
+    deadline = time.monotonic() + 20
+    results: list[dict[str, str]] = []
+    while time.monotonic() < deadline:
+        raw = await page.evaluate(_MUSIC_RESULTS_JS)
+        try:
+            parsed = json.loads(str(raw or "[]"))
+        except (TypeError, ValueError):
+            parsed = []
+        if isinstance(parsed, list):
+            results = [item for item in parsed if isinstance(item, dict)]
+        if results:
+            break
+        await asyncio.sleep(0.4)
+    if not results:
+        raise LookupError(
+            "YouTube Music returned no playable tracks. Check the signed-in "
+            "browser window and try again."
+        )
+
+    track = next((
+        item for item in results
+        if _valid_music_track_url(str(item.get("url") or ""))
+        and not avoided.intersection(
+            re.findall(r"[a-z0-9]{4,}", str(item.get("title") or "").lower())
+        )
+    ), None)
+    if track is None:
+        raise LookupError("YouTube Music results did not contain a valid track link")
+
+    track_url = str(track["url"])
+    await page.goto(track_url)
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        raw_state = await page.evaluate(_MUSIC_PLAY_STATE_JS)
+        try:
+            state = json.loads(str(raw_state or "{}"))
+        except (TypeError, ValueError):
+            state = {}
+        if isinstance(state, dict) and state.get("playing"):
+            return {
+                "content": f"Playing {track.get('title', 'a YouTube Music track')}",
+                "url": track_url,
+                "title": str(track.get("title") or ""),
+                "data": {"service": "youtube_music", "playing": True},
+            }
+        await asyncio.sleep(0.4)
+    raise RuntimeError(
+        "YouTube Music opened the selected track but playback could not be "
+        "verified. Check the browser window for sign-in, autoplay, or network issues."
+    )
+
+
+def _valid_music_track_url(raw: str) -> bool:
+    try:
+        parsed = urllib.parse.urlparse(raw)
+        query = urllib.parse.parse_qs(parsed.query)
+    except ValueError:
+        return False
+    return (
+        parsed.scheme == "https"
+        and parsed.hostname in {"music.youtube.com", "www.youtube.com"}
+        and parsed.path == "/watch"
+        and bool(query.get("v", [""])[0])
+    )
 
 
 async def act_click(selector: str) -> dict[str, Any]:
@@ -970,6 +1098,8 @@ class Handler(BaseHTTPRequestHandler):
                 "browser_use": _version("browser-use"),
                 "executable": _browser_name(),
                 "session": "started" if _SESSION is not None else "not started",
+                "music_playback": _music_playback_enabled(),
+                "profile_retained": _retain_profile(),
             })
             return
         self._fail(f"no such endpoint: {self.path}", status=404)
@@ -1017,6 +1147,15 @@ class Handler(BaseHTTPRequestHandler):
 
             if route == "/navigate":
                 self._ok(_LOOP.run(act_navigate(_require(payload, "url"))))
+                return
+
+            if route == "/music_play":
+                dislikes = payload.get("dislikes")
+                if not isinstance(dislikes, list):
+                    dislikes = []
+                self._ok(_LOOP.run(
+                    act_music_play(_require(payload, "query"), dislikes), 50
+                ))
                 return
 
             if route == "/click":
@@ -1140,11 +1279,11 @@ def main() -> None:
     print("[sidecar] no browser is launched until the first request", flush=True)
     _install_shutdown_handlers(server)
     # A sidecar that was killed outright leaves its browser running. Reap it
-    # before doing anything else, then clear the profile it was using, so a
-    # restart starts from a known-clean state instead of inheriting a dead one.
+    # before doing anything else; keep its profile only in explicit music mode.
     try:
         _reap_orphans()
-        _clear_stale_profile()
+        if not _retain_profile():
+            _clear_stale_profile()
     except Exception:  # noqa: BLE001
         pass
     try:

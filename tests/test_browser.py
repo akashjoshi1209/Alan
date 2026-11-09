@@ -21,10 +21,13 @@ Run with:  python -m unittest discover -s tests
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import json
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import requests
 
@@ -250,10 +253,69 @@ class VerbRoutingTest(_StubbedTransportCase):
         self.browser.open("https://example.com", timeout=12.5)
         self.assertEqual(self._last()[2]["timeout"], 12.5)
 
+    def test_music_play_sends_search_and_dislikes_to_its_endpoint(self):
+        self.browser.play_music("jazz pop", dislikes=["slang"])
+        method, url, payload = self._last()
+        self.assertEqual(method, "POST")
+        self.assertTrue(url.endswith("/music_play"))
+        self.assertEqual(payload, {"query": "jazz pop", "dislikes": ["slang"]})
+
 
 # ---------------------------------------------------------------------------
 # Sidecar: search correctness, tested offline
 # ---------------------------------------------------------------------------
+class MusicPlaybackTest(unittest.TestCase):
+    class Page:
+        def __init__(self):
+            self.urls = []
+
+        async def goto(self, url):
+            self.urls.append(url)
+
+        async def evaluate(self, script):
+            if script == sidecar._MUSIC_RESULTS_JS:
+                return json.dumps([
+                    {
+                        "title": "Random words and slangs",
+                        "url": "https://music.youtube.com/watch?v=avoid1",
+                    },
+                    {
+                        "title": "A suitable song",
+                        "url": "https://music.youtube.com/watch?v=good123",
+                    },
+                ])
+            if script == sidecar._MUSIC_PLAY_STATE_JS:
+                return json.dumps({"playing": True, "title": "A suitable song"})
+            raise AssertionError("unexpected page script")
+
+    def test_chooses_a_non_disliked_track_and_verifies_playback(self):
+        page = self.Page()
+        with mock.patch.dict("os.environ", {"ALAN_BROWSER_MUSIC_PLAYBACK": "1"}):
+            with mock.patch.object(sidecar, "_current_page", return_value=page):
+                result = asyncio.run(sidecar.act_music_play(
+                    "anuv jain relaxed", ["random words slangs"]
+                ))
+        self.assertEqual(page.urls[0], "https://music.youtube.com/search?q=anuv+jain+relaxed")
+        self.assertEqual(page.urls[1], "https://music.youtube.com/watch?v=good123")
+        self.assertTrue(result["data"]["playing"])
+        self.assertEqual(result["title"], "A suitable song")
+
+    def test_music_play_requires_explicit_persistent_session_mode(self):
+        with mock.patch.dict("os.environ", {"ALAN_BROWSER_MUSIC_PLAYBACK": "0"}):
+            with self.assertRaisesRegex(RuntimeError, "MusicPlayback"):
+                asyncio.run(sidecar.act_music_play("jazz"))
+
+    def test_track_url_must_be_on_youtube_music(self):
+        for url in (
+            "https://example.com/watch?v=abc",
+            "http://music.youtube.com/watch?v=abc",
+            "https://music.youtube.com/playlist?list=abc",
+            "https://music.youtube.com/watch",
+        ):
+            with self.subTest(url=url):
+                self.assertFalse(sidecar._valid_music_track_url(url))
+
+
 class SearchRelevanceTest(unittest.TestCase):
     """The relevance rule exists because of a real failure, so it is pinned.
 
