@@ -10,7 +10,7 @@ from PySide6.QtWebEngineWidgets import QWebEngineView
 
 from alan.assistant import Alan
 from alan.core.events import Events
-from .confirmer import GuiConfirmer
+from .approvals import ApprovalBridge
 from .neon_server import start_server
 
 
@@ -90,9 +90,16 @@ class AlanNeonWindow(QMainWindow):
                 pass
 
     def init_alan(self):
+        # Chat runs in the HTTP server's worker threads, so the confirmer must
+        # also be thread-safe: ApprovalBridge blocks the worker while this
+        # Qt window's web UI shows the request and answers Approve/Reject.
+        # A Qt dialog raised from a server thread is not safe, which is why
+        # the old neon desktop could not ask at all.
+        self.approvals = ApprovalBridge()
+        import alan.desktop.neon_server as ns
+        ns.APPROVAL_BRIDGE = self.approvals
         try:
-            confirmer = GuiConfirmer(self)
-            self.alan = Alan(confirmer=confirmer.confirm)
+            self.alan = Alan(confirmer=self.approvals.confirm)
         except Exception as e:
             print(f"[ERROR] Failed to initialize Alan: {e}")
 

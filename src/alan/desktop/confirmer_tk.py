@@ -1,23 +1,23 @@
 """GUI confirmation dialog replacing console prompt (tkinter)."""
+import queue as _queue
+import threading
 import tkinter as tk
+
 from tkinter import ttk
 from alan.interfaces.types import PermissionRequest
 
 
-class GuiConfirmer:
-    def __init__(self, parent=None):
-        self.parent = parent
+def _ask_dialog(request: PermissionRequest, parent=None) -> bool:
+    """Build the permission dialog on the Tk main thread and wait for it."""
+    result = [False]
 
-    def confirm(self, request: PermissionRequest) -> bool:
-        result = [False]
-        
-        def on_yes():
-            result[0] = True
-            dialog.destroy()
-        
-        def on_no():
-            result[0] = False
-            dialog.destroy()
+    def on_yes():
+        result[0] = True
+        dialog.destroy()
+
+    def on_no():
+        result[0] = False
+        dialog.destroy()
         
         dialog = tk.Toplevel(self.parent) if self.parent else tk.Tk()
         dialog.title("Alan - Approval needed")
@@ -145,3 +145,56 @@ class GuiConfirmer:
         
         dialog.wait_window()
         return result[0]
+
+
+class GuiConfirmer:
+    """Confirmer for use from the Tk main thread itself."""
+
+    def __init__(self, parent=None):
+        self.parent = parent
+
+    def confirm(self, request: PermissionRequest) -> bool:
+        return _ask_dialog(request, self.parent)
+
+
+class MarshalConfirmer:
+    """Confirmer that may be called from a chat worker thread.
+
+    Tk widgets may only be touched on the loop's thread, so ``confirm()``
+    serializes the request into a queue that a small poller drains on the
+    main loop (``root.after``), shows the dialog there, and hands the answer
+    back through a threading event. No answer after ``timeout`` expires
+    denied: silence is not consent.
+    """
+
+    POLL_MS = 80
+
+    def __init__(self, root: tk.Misc, timeout: float = 600.0):
+        self.root = root
+        self.timeout = timeout
+        self._queue: _queue.Queue = _queue.Queue()
+        self._pump()
+
+    def _pump(self) -> None:
+        while True:
+            try:
+                item = self._queue.get_nowait()
+            except _queue.Empty:
+                break
+            try:
+                item["approved"] = _ask_dialog(item["request"], self.root)
+            except Exception:  # noqa: BLE001 - no dialog still means no approval
+                item["approved"] = False
+            finally:
+                item["event"].set()
+        self.root.after(self.POLL_MS, self._pump)
+
+    def confirm(self, request: PermissionRequest) -> bool:
+        item = {
+            "request": request,
+            "event": threading.Event(),
+            "approved": False,
+        }
+        self._queue.put(item)
+        item["event"].wait(self.timeout)
+        return item["approved"]

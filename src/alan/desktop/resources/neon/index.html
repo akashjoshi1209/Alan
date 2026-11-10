@@ -119,6 +119,7 @@
 
     </aside>
     <main class="main">
+      <div id="approvalBar" style="display:none;border-bottom:1px solid var(--border);background:rgba(139,61,255,0.08);padding:10px 24px;flex-shrink:0"></div>
       <div class="chat-scroll" id="chatScroll">
         <div class="msgs" id="msgs" style="padding-top:16px"></div>
       </div>
@@ -823,6 +824,57 @@ async function send(){
   }
   return;
 }
+
+// ---- Approvals -------------------------------------------------------------
+// When auto_confirm is off, a tool that needs a human answer blocks Alan's
+// worker on the server; the pending request appears here as Approve / Reject.
+let _approvalsShown = {};
+
+function renderApprovals(pending) {
+  const bar = document.getElementById("approvalBar");
+  const seen = {};
+  pending.forEach(a => seen[a.id] = a);
+  let changed = JSON.stringify(Object.keys(seen)) !== JSON.stringify(Object.keys(_approvalsShown));
+  _approvalsShown = seen;
+  if (!pending.length) {
+    if (bar.style.display !== "none") bar.style.display = "none";
+    bar.innerHTML = "";
+    return;
+  }
+  if (changed || !bar.innerHTML) bar.innerHTML = pending.map(a =>
+    `<div style="display:flex;align-items:center;gap:12px;padding:6px 0">` +
+    `<span style="font-weight:700;color:#ffaa00">Approval needed</span>` +
+    `<span style="font-family:monospace;font-size:12px">${a.capability} (risk=${a.risk})</span>` +
+    (a.reason ? `<span style="color:var(--text-muted);font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:40%">${a.reason}</span>` : "") +
+    `<span style="flex:1"></span>` +
+    `<button data-approve="${a.id}" style="border:none;border-radius:8px;background:#238636;color:#fff;font-weight:700;padding:6px 16px;cursor:pointer">Approve</button>` +
+    `<button data-reject="${a.id}" style="border:none;border-radius:8px;background:#30363d;color:#e6edf3;padding:6px 16px;cursor:pointer">Reject</button>` +
+    `</div>`
+  ).join("");
+  bar.style.display = "";
+}
+document.getElementById("approvalBar").addEventListener("click", async function (e) {
+  const approve = e.target.getAttribute("data-approve");
+  const reject = e.target.getAttribute("data-reject");
+  const id = approve || reject;
+  if (!id) return;
+  try {
+    await fetch(`/api/approvals/${id}`, {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({approve: !!approve})
+    });
+  } catch (err) { /* the request expires denied anyway */ }
+  renderApprovals([]);
+});
+async function pollApprovals() {
+  try {
+    const r = await fetch("/api/approvals");
+    const d = await r.json();
+    renderApprovals(d.pending || []);
+  } catch (err) { /* server down; keep the last frame */ }
+}
+setInterval(pollApprovals, 1500);
 
 </script>
 </body>

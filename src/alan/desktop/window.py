@@ -9,7 +9,7 @@ from PySide6.QtWidgets import QMainWindow
 from alan.assistant import Alan
 from alan.tools.music import MusicTools
 from .bridge import AlanBridge
-from .confirmer import GuiConfirmer
+from .confirmer import ThreadSafeConfirmer
 from .credentials import configure_provider_from_message, provider_setup_requested
 from alan.interfaces.types import MemoryItem, MemoryLevel, MemoryType
 from .terminal import TerminalWidget
@@ -82,8 +82,10 @@ class AlanDesktopWindow(QMainWindow):
 
     def init_alan(self):
         try:
-            confirmer = GuiConfirmer(self)
-            self.alan = Alan(confirmer=confirmer.confirm)
+            # Chat runs in an AlanWorker QThread, so the confirmer marshals the
+            # permission dialog to this Qt main thread (see ThreadSafeConfirmer).
+            confirm_proxy = ThreadSafeConfirmer(self)
+            self.alan = Alan(confirmer=confirm_proxy.confirm)
             self.bridge = AlanBridge(self.alan)
             self.print_welcome()
         except Exception as e:

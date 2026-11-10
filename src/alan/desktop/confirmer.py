@@ -1,5 +1,7 @@
 """GUI confirmation dialog replacing console prompt."""
-from PySide6.QtCore import Qt
+import threading
+
+from PySide6.QtCore import Qt, QObject, Signal
 from PySide6.QtWidgets import (
     QDialog,
     QVBoxLayout,
@@ -10,6 +12,47 @@ from PySide6.QtWidgets import (
 )
 
 from alan.interfaces.types import PermissionRequest
+
+
+class _PendingConfirmation:
+    """Bucket handed across the worker/main thread boundary with a request."""
+
+    def __init__(self, request: PermissionRequest):
+        self.request = request
+        self.approved = False
+        self.event = threading.Event()
+
+
+class ThreadSafeConfirmer(QObject):
+    """Raise the permission dialog on the Qt main thread, always.
+
+    ``confirm()`` is called wherever the tool call ran -- most often out of an
+    :class:`~alan.desktop.bridge.AlanWorker` QThread -- but a dialog may only be
+    created on the thread owning ``QApplication``. The default queued-signal
+    connection moves the request to the main thread, shows the dialog there,
+    and hands the boolean back through a threading event the worker blocks on.
+    """
+
+    requested = Signal(object)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.requested.connect(self._show_dialog)
+
+    def confirm(self, request: PermissionRequest) -> bool:
+        pending = _PendingConfirmation(request)
+        self.requested.emit(pending)
+        pending.event.wait()
+        return pending.approved
+
+    def _show_dialog(self, pending: _PendingConfirmation) -> None:
+        try:
+            dialog = PermissionDialog(pending.request, self.parent())
+            pending.approved = dialog.exec() == QDialog.DialogCode.Accepted
+        except Exception:  # noqa: BLE001 - no dialog still means no approval
+            pending.approved = False
+        finally:
+            pending.event.set()
 
 
 class GuiConfirmer:

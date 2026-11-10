@@ -7,7 +7,7 @@ from tkinter import messagebox
 
 from alan.assistant import Alan
 from alan.interfaces.types import MemoryItem, MemoryLevel, MemoryType
-from .confirmer_tk import GuiConfirmer
+from .confirmer_tk import MarshalConfirmer
 from .terminal_tk import TerminalWidget
 
 
@@ -162,7 +162,9 @@ class AlanDesktopWindow:
     
     def init_alan(self):
         try:
-            confirmer = GuiConfirmer(self.root)
+            # Chat runs in a plain threading.Thread, so the Tk confirmer is
+            # marshalled onto the root loop's thread (see MarshalConfirmer).
+            confirmer = MarshalConfirmer(self.root)
             self.alan = Alan(confirmer=confirmer.confirm)
             self.status_label.config(text="● Connected", fg="#3fb950")
             self.print_welcome()

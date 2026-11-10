@@ -42,6 +42,10 @@ from .. import provider_setup
 RESOURCES = Path(__file__).parent / "resources" / "neon"
 PORT = 8765
 NOTIFY_CALLBACK = None
+#: The thread-safe approval bridge installed by AlanNeonWindow. When it is
+#: absent (headless use, tests) nothing here confirms anything: the runtime
+#: fails closed and the chat shows "confirmation required".
+APPROVAL_BRIDGE = None
 
 
 def _chat_response(text: str, alan) -> dict:
@@ -92,6 +96,15 @@ class NeonHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path
 
+        if path == "/api/approvals":
+            pending = APPROVAL_BRIDGE.pending() if APPROVAL_BRIDGE is not None else []
+            out = json.dumps({"pending": pending}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+            return
         if path == "/api/status":
             data = {}
             if self.alan is not None:
@@ -290,7 +303,24 @@ class NeonHandler(BaseHTTPRequestHandler):
         except Exception:
             data = {}
 
-        if parsed.path == "/api/chat":
+        if parsed.path.startswith("/api/approvals/"):
+            decision = {"ok": False, "message": "no approval bridge"}
+            if APPROVAL_BRIDGE is not None:
+                try:
+                    approval_id = int(parsed.path.rsplit("/", 1)[-1])
+                except (ValueError, TypeError):
+                    approval_id = None
+                if approval_id is not None:
+                    resolved = APPROVAL_BRIDGE.decide(
+                        approval_id, bool(data.get("approve"))
+                    )
+                    decision = {
+                        "ok": resolved,
+                        "message": "" if resolved else "already resolved or expired",
+                    }
+            out = json.dumps(decision).encode("utf-8")
+
+        elif parsed.path == "/api/chat":
             text = (data.get("message") or "").strip()
             result = _chat_response(text, self.alan)
             if result.pop("configured", False):

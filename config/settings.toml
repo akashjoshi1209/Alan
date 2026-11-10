@@ -181,10 +181,14 @@ mem0_store_path = ""
 ceiling = "privileged"
 
 # auto_confirm = true lets Alan satisfy confirmation prompts itself.
-# Enabled so Alan can run approval-gated tools (web.open, vibecoder.inspect,
-# code.delegate_write) on its own, including from the neon desktop which has
-# no interactive approval dialog.
-auto_confirm = true
+# OFF: every capability that needs a human answer asks for it. The desktop
+# surfaces those requests interactively -- the Qt/tk windows raise their
+# approval dialog on the UI thread, and the neon web UI polls /api/approvals
+# and renders Approve / Reject buttons while the calling thread waits. The
+# console chat asks on the terminal, scheduled tasks land in /activity
+# (answerable from Telegram), and a surface with no channel fails closed --
+# nobody answering is never read as a yes.
+auto_confirm = false
 
 # local_only = true keeps user facts and memory operations on this machine.
 # When it is true and no local model is running, Alan refuses those requests
