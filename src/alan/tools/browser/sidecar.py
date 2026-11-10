@@ -29,9 +29,14 @@ runtimes" constraint).
 from __future__ import annotations
 
 import base64
+import os
+import subprocess
+import time
+from pathlib import Path
 from typing import Any, Sequence
 
 from ...interfaces.capabilities import BrowserProvider, BrowserResult
+from ...config import DATA_DIR, HOME
 
 #: Where the sidecar listens. Deliberately not 8012 (cognee) or the Ollama
 #: ports: each subsystem gets a fixed port so a collision is never ambiguous.
@@ -171,8 +176,159 @@ class SidecarBrowser(BrowserProvider):
     def extract(self, selector: str) -> BrowserResult:
         return self._post("/extract", {"selector": selector})
 
+    def ensure_running(self) -> bool:
+        """Bring the browser sidecar up if it is not already listening.
+
+        Starts ``scripts\\browser-serve.ps1 -MusicPlayback`` detached and waits
+        for /health. Safe to call repeatedly: the script itself checks its own
+        port first (so a duplicate launch is a no-op), and a short-lived
+        private breadcrumb stops two concurrent auto-starts from launching two
+        sidecars on a slow machine. Returns True when the sidecar answers
+        /health, False when it cannot be started (setup-browser.ps1 was never
+        run, or the start did not answer within ~12 s).
+        """
+        if self._sidecar_up():
+            return True  # already up
+
+        # Not running: is it worth trying to start?
+        exe = HOME / "env" / "browser" / "python" / "python.exe"
+        if not exe.is_file():
+            return False  # scripts\setup-browser.ps1 was never run
+        script = HOME / "scripts" / "browser-serve.ps1"
+        if not script.is_file():
+            return False
+
+        from ...sidecars import _started_recently
+
+        # Private short-window breadcrumb: only race-guards concurrent
+        # auto-starts; never blocks a retry for minutes like Ollama's shared
+        # flag does. Two calls a second apart both launch, but the script's
+        # own port check makes the second a no-op.
+        flag = DATA_DIR / "starting-browser-autostart.flag"
+        try:
+            age = time.time() - flag.stat().st_mtime
+        except OSError:
+            age = None
+        if age is not None and age < 15:
+            # Another auto-start is in flight: wait up to ~6 s for it.
+            deadline = time.monotonic() + 6.0
+            while time.monotonic() < deadline:
+                if self._sidecar_up():
+                    return True
+                time.sleep(0.5)
+            return False
+        try:
+            flag.parent.mkdir(parents=True, exist_ok=True)
+            flag.touch()
+        except OSError:
+            pass
+
+        # Launch detached: closing the chat window must not take the sidecar
+        # down with it. DETACHED_PROCESS (Ollama's flag) makes powershell exit
+        # immediately on this box, so CREATE_NEW_PROCESS_GROUP alone is used --
+        # the process runs in its own group with redirected stdio, which is
+        # enough to survive the chat window closing.
+        newpg = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        try:
+            subprocess.Popen(
+                [
+                    "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                    "-File", str(script), "-MusicPlayback",
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                stdin=subprocess.DEVNULL,
+                creationflags=newpg,
+            )
+        except OSError:
+            pass
+
+        # Wait for /health: a loopback connect answers in well under 10 ms, so
+        # a quarter-second connect cap per attempt is plenty. Total budget is
+        # ~12 s; a slow cold start on this box is the only thing that uses it.
+        deadline = time.monotonic() + 12.0
+        while time.monotonic() < deadline:
+            if self._sidecar_up():
+                return True
+            time.sleep(0.5)
+        return False
+
+    def _sidecar_up(self) -> bool:
+        try:
+            http = _http()
+            http.get(
+                f"{self.base_url}/health",
+                timeout=(_CONNECT_TIMEOUT, 1.5),
+            )
+            return True
+        except Exception:
+            return False
+
     def play_music(self, query: str, *, dislikes: Sequence[str] = ()) -> BrowserResult:
+        # Auto-start the sidecar on first use so "play music" works without a
+        # manual scripts\browser-serve.ps1 -MusicPlayback. The sidecar keeps
+        # its own music profile (sign in once) and survives the chat window.
+        if not self.ensure_running():
+            raise BrowserUnavailable(
+                "the browser sidecar is not running and could not be started. "
+                "Run scripts\\setup-browser.ps1 once, then "
+                "scripts\\browser-serve.ps1 -MusicPlayback, or ask again."
+            )
         return self._post("/music_play", {"query": query, "dislikes": list(dislikes)})
+
+    def music_state(self) -> dict[str, Any]:
+        """The live player state while music plays: playing/ended/title/url.
+
+        A GET with no side effect -- the watcher polls this many times a
+        minute while a session is active, and a poll must never be the thing
+        that launches a browser (it does not). Returns an empty data block
+        when nothing is playing.
+        """
+        if not self.ensure_running():
+            return {
+                "ok": False,
+                "error": "sidecar not running",
+                "data": {"session": "none", "playing": False, "ended": False,
+                         "video_present": False, "title": "", "url": ""},
+            }
+        http = _http()
+        try:
+            response = http.get(
+                f"{self.base_url}/music_state",
+                timeout=(_CONNECT_TIMEOUT, 3.0),
+            )
+        except http.RequestException as exc:
+            return {
+                "ok": False,
+                "error": f"sidecar not reachable: {exc.__class__.__name__}",
+                "data": {"session": "none", "playing": False, "ended": False,
+                         "video_present": False, "title": "", "url": ""},
+            }
+        if response.status_code != 200:
+            return {
+                "ok": False,
+                "error": f"sidecar returned HTTP {response.status_code}",
+                "data": {"session": "none", "playing": False, "ended": False,
+                         "video_present": False, "title": "", "url": ""},
+            }
+        try:
+            body = response.json()
+        except ValueError as exc:
+            return {
+                "ok": False,
+                "error": f"sidecar returned non-JSON body: {exc}",
+                "data": {"session": "none", "playing": False, "ended": False,
+                         "video_present": False, "title": "", "url": ""},
+            }
+        data = body.get("data") if isinstance(body, dict) else {}
+        if not isinstance(data, dict):
+            data = {}
+        data.setdefault("session", "none")
+        data.setdefault("playing", False)
+        data.setdefault("ended", False)
+        data.setdefault("title", "")
+        data.setdefault("url", "")
+        return {"ok": True, "data": data}
 
     def screenshot(self, *, full_page: bool = False) -> BrowserResult:
         """PNG bytes, base64-encoded on the wire and decoded back here."""

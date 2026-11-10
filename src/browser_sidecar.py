@@ -843,28 +843,102 @@ async def act_navigate(url: str) -> dict[str, Any]:
     return {"content": await _readable_text(page), **(await _page_info(page))}
 
 
-_MUSIC_RESULTS_JS = """() => JSON.stringify(
-    Array.from(document.querySelectorAll('ytmusic-responsive-list-item-renderer'))
-        .map(row => {
-            const link = row.querySelector('a[href*="/watch?v="]');
-            const title = row.querySelector('#title');
-            return {
-                url: link ? link.href : '',
-                title: title ? (title.innerText || title.textContent || '').trim() : ''
-            };
-        })
-        .filter(item => item.url && item.title)
-        .slice(0, 20)
-)"""
+_MUSIC_CANDIDATES_JS = """() => {
+    // Search-result rows stopped carrying their own watch link -- the only
+    // hrefs left on a row point to a browse or channel page. What is still
+    // there, per row, is the play button with an aria-label of
+    // ``Play <title> - <artist>``; clicking it is how the UI itself starts a
+    // track. Candidates are rows that have one (plus the DOM index so the
+    // click phase addresses the right row), tagged by the type word the row
+    // text leads with (Song / Video / Album ...), so the picker can prefer
+    // individual tracks over whole albums.
+    const rows = Array.from(
+        document.querySelectorAll('ytmusic-responsive-list-item-renderer'));
+    return JSON.stringify(rows.map((row, domIndex) => {
+        const btn = row.querySelector('ytmusic-play-button-renderer');
+        const label = btn ? (btn.getAttribute('aria-label') || '') : '';
+        const text = (row.innerText || '').replace(/\\s+/g, ' ').trim();
+        return { label: label, text: text.slice(0, 200), domIndex };
+    }).filter(item => item.label.startsWith('Play ') && item.label.length > 5)
+      .slice(0, 25));
+}"""
 
 
 _MUSIC_PLAY_STATE_JS = """() => {
     const video = document.querySelector('video');
     const title = document.querySelector('ytmusic-player-bar yt-formatted-string.title');
+    const link = document.querySelector('ytmusic-player-bar a[href*="watch?v="]');
     return JSON.stringify({
         playing: Boolean(video && !video.paused && !video.ended),
-        title: title ? (title.innerText || title.textContent || '').trim() : ''
+        ended: Boolean(video && video.ended),
+        video_present: Boolean(video),
+        title: title ? (title.innerText || title.textContent || '').trim() : '',
+        url: link ? link.href : ''
     });
+}"""
+
+
+_MUSIC_DIAGNOSE_JS = """() => {
+    // Why did the results poll come back empty? Count the candidate row
+    // shapes instead of guessing: YT Music renames its row renderer every so
+    // often, and "no playable tracks" should say which of several known
+    // shapes matched (and otherwise what the page actually is).
+    const text = (document.body ? document.body.innerText : '').slice(0, 400);
+    return JSON.stringify({
+        rows: {
+            responsive_list: document.querySelectorAll(
+                'ytmusic-responsive-list-item-renderer').length,
+            shelf: document.querySelectorAll('ytmusic-shelf-renderer').length,
+            card: document.querySelectorAll('ytmusic-data-based-renderer').length,
+            two_row: document.querySelectorAll('ytmusic-two-row-item-renderer').length,
+            basic: document.querySelectorAll('yt-detailed-metadata-renderer').length,
+            any_row: document.querySelectorAll('[role="row"]').length,
+        },
+        watch_links: document.querySelectorAll('a[href*="/watch?v="]').length,
+        row_links: (function () {
+            const row = document.querySelector('ytmusic-responsive-list-item-renderer');
+            if (!row) return [];
+            return Array.from(row.querySelectorAll('a')).slice(0, 6).map(
+                a => (a.getAttribute('href') || '') + ' | role=' + (a.getAttribute('role') || ''));
+        })(),
+        first_row_tags: (function () {
+            const row = document.querySelector('ytmusic-responsive-list-item-renderer');
+            if (!row) return [];
+            return Array.from(new Set(
+                Array.from(row.querySelectorAll('*')).map(el => el.tagName.toLowerCase())
+            )).slice(0, 30);
+        })(),
+        row_probe: Array.from(
+            document.querySelectorAll('ytmusic-responsive-list-item-renderer')
+        ).slice(0, 8).map(row => ({
+            text: (row.innerText || '').replace(/\\s+/g, ' ').slice(0, 70),
+            data: Object.fromEntries(Array.from(row.attributes)
+                .filter(a => a.name.startsWith('data-'))
+                .map(a => [a.name, a.value].slice(0, 2))),
+            play_btn: (function () {
+                const btn = row.querySelector(
+                    'ytmusic-play-button-renderer button, ytmusic-play-button-renderer [role="button"], ytmusic-play-button-renderer'
+                );
+                return btn ? {
+                    tag: btn.tagName.toLowerCase(),
+                    aria: btn.getAttribute('aria-label') || '',
+                    data: Object.fromEntries(Array.from(btn.attributes)
+                        .filter(a => a.name.startsWith('data-'))
+                        .map(a => [a.name, a.value].slice(0, 3))),
+                } : null;
+            })(),
+        })),
+        is_search_page: Boolean(document.querySelector('ytmusic-search-page')),
+        player_present: Boolean(document.querySelector('ytmusic-player-page')),
+        body_text: text.replace(/\\s+/g, ' '),
+    });
+}"""
+
+
+_MUSIC_MARK_CLEAR_JS = """() => {
+    document.querySelectorAll('ytmusic-play-button-renderer[data-alan-play="1"]')
+        .forEach(btn => btn.removeAttribute('data-alan-play'));
+    return true;
 }"""
 
 
@@ -889,37 +963,93 @@ async def act_music_play(query: str, dislikes: list[str] | None = None) -> dict[
     await page.goto(search_url)
 
     deadline = time.monotonic() + 20
-    results: list[dict[str, str]] = []
+    rows: list[dict[str, str]] = []
     while time.monotonic() < deadline:
-        raw = await page.evaluate(_MUSIC_RESULTS_JS)
+        raw = await page.evaluate(_MUSIC_CANDIDATES_JS)
         try:
             parsed = json.loads(str(raw or "[]"))
         except (TypeError, ValueError):
             parsed = []
         if isinstance(parsed, list):
-            results = [item for item in parsed if isinstance(item, dict)]
-        if results:
+            rows = [item for item in parsed if isinstance(item, dict)]
+        if rows:
             break
         await asyncio.sleep(0.4)
-    if not results:
+    if not rows:
+        raw = await page.evaluate(_MUSIC_DIAGNOSE_JS)
+        try:
+            diagnosis = json.loads(str(raw or "{}"))
+        except (TypeError, ValueError):
+            diagnosis = {}
         raise LookupError(
-            "YouTube Music returned no playable tracks. Check the signed-in "
-            "browser window and try again."
+            "YouTube Music returned no playable tracks. DOM diagnosis: "
+            + json.dumps(diagnosis)
         )
 
-    track = next((
-        item for item in results
-        if _valid_music_track_url(str(item.get("url") or ""))
-        and not avoided.intersection(
-            re.findall(r"[a-z0-9]{4,}", str(item.get("title") or "").lower())
-        )
-    ), None)
-    if track is None:
-        raise LookupError("YouTube Music results did not contain a valid track link")
+    # Prefer a single track (Song, Video) over an album or playlist card, and
+    # skip anything whose title carries one of the dislikes. Artist rows have
+    # no play button at all, so they never reach this list.
+    def _row_rank(row: dict[str, str]) -> int:
+        text = str(row.get("text") or "")
+        if re.search(r"\bSong\b\s*•", text):
+            return 0
+        if re.search(r"\bVideo\b\s*•", text):
+            return 1
+        if re.search(r"\b(Episode|Album|Playlist)\b\s*•", text):
+            return 2
+        return 3
 
-    track_url = str(track["url"])
-    await page.goto(track_url)
-    deadline = time.monotonic() + 20
+    chosen_row: dict[str, str] | None = None
+    chosen_title = ""
+    seen: list[str] = []
+    for row in rows:
+        title = re.sub(r"^Play\s+", "", str(row.get("label") or ""))
+        terms = re.findall(r"[a-z0-9]{4,}", title.lower())
+        if avoided.intersection(terms):
+            seen.append(title)
+            continue
+        seen.append(title)
+        dom_index = int(row.get("domIndex", 0))
+        row_for_rank = next(
+            (r for r in rows if int(r.get("domIndex", 0)) == dom_index), row
+        )
+        if chosen_row is None:
+            chosen_row = row
+            chosen_title = title
+        elif _row_rank(row_for_rank) < _row_rank(chosen_row):
+            chosen_row = row
+            chosen_title = title
+    if chosen_row is None:
+        raise LookupError(
+            "YouTube Music results matched only disliked items. Tried: "
+            + ", ".join(seen[:5])
+        )
+
+    # Click inside the page context in one bridge call: mark-then-select
+    # across two page.evaluate / get_elements calls races with YouTube Music's
+    # constant DOM re-renders and the element goes stale.
+    clicked = await page.evaluate(
+        """(domIndex) => {
+            const rows = document.querySelectorAll(
+                'ytmusic-responsive-list-item-renderer');
+            const row = rows[domIndex];
+            if (!row) return 'no row';
+            const btn = row.querySelector('ytmusic-play-button-renderer');
+            if (!btn) return 'no button';
+            const inner = btn.querySelector('button, [role="button"]') || btn;
+            inner.click();
+            return 'clicked';
+        }""",
+        int(chosen_row.get("domIndex", 0)),
+    )
+    if str(clicked or "") != "clicked":
+        raise LookupError(
+            f"could not click the play button for track {chosen_title!r}: {clicked}"
+        )
+    await page.evaluate(_MUSIC_MARK_CLEAR_JS)
+
+    deadline = time.monotonic() + 25
+    state: dict[str, Any] = {}
     while time.monotonic() < deadline:
         raw_state = await page.evaluate(_MUSIC_PLAY_STATE_JS)
         try:
@@ -927,16 +1057,22 @@ async def act_music_play(query: str, dislikes: list[str] | None = None) -> dict[
         except (TypeError, ValueError):
             state = {}
         if isinstance(state, dict) and state.get("playing"):
+            title = str(state.get("title") or "") or chosen_title
+            url = str(state.get("url") or "")
+            if not _valid_music_track_url(url):
+                # In-place playback keeps the search URL; the player bar's
+                # title anchor then carries the real track link.
+                url = urllib.parse.urljoin("https://music.youtube.com/", url or "/")
             return {
-                "content": f"Playing {track.get('title', 'a YouTube Music track')}",
-                "url": track_url,
-                "title": str(track.get("title") or ""),
+                "content": f"Playing {title}",
+                "url": url,
+                "title": title,
                 "data": {"service": "youtube_music", "playing": True},
             }
         await asyncio.sleep(0.4)
     raise RuntimeError(
-        "YouTube Music opened the selected track but playback could not be "
-        "verified. Check the browser window for sign-in, autoplay, or network issues."
+        "YouTube Music did not start playback within 25 s of clicking the "
+        "track. Player state: " + json.dumps(state)
     )
 
 
@@ -952,6 +1088,42 @@ def _valid_music_track_url(raw: str) -> bool:
         and parsed.path == "/watch"
         and bool(query.get("v", [""])[0])
     )
+
+
+async def act_music_state() -> dict[str, Any]:
+    """The live player state for a watching client, without opening a browser.
+
+    Only reports when the player is already there: this is polled while music
+    plays, and creating a browser session as a side effect of a poll would
+    launch a window asking "what are you doing". ``(session none)`` says as
+    much as matters -- nothing is playing.
+    """
+    if _SESSION is None:
+        return {
+            "content": "",
+            "data": {
+                "session": "none",
+                "playing": False,
+                "ended": False,
+                "video_present": False,
+                "title": "",
+                "url": "",
+            },
+        }
+    page = await _current_page()
+    raw = await page.evaluate(_MUSIC_PLAY_STATE_JS)
+    try:
+        state = json.loads(str(raw or "{}"))
+    except (TypeError, ValueError):
+        state = {}
+    if not isinstance(state, dict):
+        state = {}
+    state.setdefault("session", "running")
+    state.setdefault("playing", False)
+    state.setdefault("ended", False)
+    state.setdefault("title", "")
+    state.setdefault("url", "")
+    return {"content": "", "data": state}
 
 
 async def act_click(selector: str) -> dict[str, Any]:
@@ -1101,6 +1273,18 @@ class Handler(BaseHTTPRequestHandler):
                 "music_playback": _music_playback_enabled(),
                 "profile_retained": _retain_profile(),
             })
+            return
+        if self.path.rstrip("/") == "/music_state":
+            # A GET with no side effect, like /health: the watcher while music
+            # plays polls this many times a minute, and a poll must never be
+            # the thing that launches a browser (act_music_state does not).
+            if not _music_playback_enabled():
+                self._fail("automatic playback is not enabled for this session", status=400)
+                return
+            try:
+                self._ok(_LOOP.run(act_music_state(), 15))
+            except Exception as exc:
+                self._fail(f"{type(exc).__name__}: {exc}")
             return
         self._fail(f"no such endpoint: {self.path}", status=404)
 

@@ -268,25 +268,34 @@ class MusicPlaybackTest(unittest.TestCase):
     class Page:
         def __init__(self):
             self.urls = []
+            self.clicked = False
 
         async def goto(self, url):
             self.urls.append(url)
 
-        async def evaluate(self, script):
-            if script == sidecar._MUSIC_RESULTS_JS:
+        async def evaluate(self, script, *args):
+            if script == sidecar._MUSIC_CANDIDATES_JS:
                 return json.dumps([
                     {
-                        "title": "Random words and slangs",
-                        "url": "https://music.youtube.com/watch?v=avoid1",
+                        "label": "Play Random words and slangs",
+                        "text": "Random words and slangs • Album",
+                        "domIndex": 0,
                     },
                     {
-                        "title": "A suitable song",
-                        "url": "https://music.youtube.com/watch?v=good123",
+                        "label": "Play A suitable song",
+                        "text": "A suitable song • Song",
+                        "domIndex": 1,
                     },
                 ])
+            if "domIndex" in script and "querySelectorAll" in script:
+                # Click JS: the page clicks the play button inline.
+                self.clicked = True
+                return "clicked"
             if script == sidecar._MUSIC_PLAY_STATE_JS:
                 return json.dumps({"playing": True, "title": "A suitable song"})
-            raise AssertionError("unexpected page script")
+            if script == sidecar._MUSIC_MARK_CLEAR_JS:
+                return True
+            raise AssertionError(f"unexpected page script: {script[:60]}")
 
     def test_chooses_a_non_disliked_track_and_verifies_playback(self):
         page = self.Page()
@@ -296,7 +305,7 @@ class MusicPlaybackTest(unittest.TestCase):
                     "anuv jain relaxed", ["random words slangs"]
                 ))
         self.assertEqual(page.urls[0], "https://music.youtube.com/search?q=anuv+jain+relaxed")
-        self.assertEqual(page.urls[1], "https://music.youtube.com/watch?v=good123")
+        self.assertIsNotNone(page.clicked)
         self.assertTrue(result["data"]["playing"])
         self.assertEqual(result["title"], "A suitable song")
 

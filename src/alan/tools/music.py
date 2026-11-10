@@ -3,6 +3,14 @@
 Preferences and play history stay in a local profile. YouTube Music playback is
 controlled through a visible, dedicated local browser profile; Alan never
 downloads, relays, or stores audio.
+
+A music *session* is a loop: play a track from the local taste profile, watch
+the player through the browser sidecar's ``/music_state`` endpoint, and when a
+track ends advance to the next one without waiting on the user. A short review
+prompt is left after each track -- answering it is optional, silence means
+"keep playing in the same order" -- and explicit like/dislike shapes the queue
+and a soft-avoid ledger (dislikes expire after a few days instead of lasting
+forever).
 """
 
 from __future__ import annotations
@@ -10,6 +18,7 @@ from __future__ import annotations
 import json
 import re
 import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Sequence
@@ -18,7 +27,7 @@ from urllib.parse import parse_qs, quote_plus, urlparse
 from ..config import DATA_DIR, MusicSettings
 from ..core.atomic import write_atomic
 from ..core.scheduler import Scheduler
-from ..interfaces.capabilities import BrowserProvider
+from ..interfaces.capabilities import BrowserProvider, BrowserResult
 from ..interfaces.tools import ToolProvider
 from ..interfaces.types import RiskLevel, ToolSpec
 from . import opening
@@ -36,6 +45,12 @@ _GENRES = (
     "country", "reggae", "indie", "metal", "jazz", "soul", "folk", "blues",
     "rock", "pop", "rap", "funk", "house", "techno", "punk", "disco",
 )
+
+#: A soft-avoided item (explicitly skipped in a session) is retried after this
+#: many days; only rejections on separate days promote it to permanent dislikes.
+_SOFT_AVOID_DAYS = 3
+#: The background poller checks /music_state this often while a session plays.
+_POLL_INTERVAL = 3.0
 
 
 class MusicTools(ToolProvider):
@@ -61,6 +76,12 @@ class MusicTools(ToolProvider):
         )
         self._lock = threading.RLock()
         self._taste_test_active = False
+        # -- music session state -----------------------------------------
+        self._session: dict[str, Any] | None = None
+        self._poller: threading.Thread | None = None
+        self._poller_stop = threading.Event()
+        self._queue: list[dict[str, str]] = []
+        self._queue_index = 0
 
     def available(self) -> tuple[bool, str]:
         return True, f"local profile at {self.path}"
@@ -115,6 +136,325 @@ class MusicTools(ToolProvider):
         profile["updated_at"] = _now()
         if not write_atomic(self.path, json.dumps(profile, indent=2, ensure_ascii=False) + "\n"):
             raise RuntimeError(f"could not save music taste profile at {self.path}")
+
+    # -- music session ---------------------------------------------------------
+
+    def _migrate_profile(self, profile: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+        """Repair taste-profile artifacts from earlier versions.
+
+        Returns (profile, changed). Repairs:
+
+        * ``"hey"`` leaked into genres as a junk entry.
+        * One rating key used to lump several artists into a single comma
+          separated string; split it into per-artist ratings.
+        """
+        changed = False
+        genres = profile.get("genres", [])
+        if "hey" in genres:
+            profile["genres"] = [g for g in genres if g.strip().lower() not in {"hey", "hi", "hello", "ok", "okay"}]
+            changed = True
+        ratings = profile.get("ratings", {})
+        new_ratings: dict[str, int] = {}
+        for key, value in ratings.items():
+            parts = [p.strip() for p in key.split(",") if p.strip()]
+            if len(parts) > 1:
+                changed = True
+                rating = int(value) if isinstance(value, (int, float)) else 5
+                for part in parts:
+                    new_ratings[part] = rating
+            else:
+                new_ratings[key] = value
+        if changed:
+            profile["ratings"] = new_ratings
+        profile.setdefault("soft_avoid", {})
+        profile.setdefault("session_mood", None)
+        profile.setdefault("pending_review", None)
+        return profile, changed
+
+    def _session_active(self) -> bool:
+        with self._lock:
+            return self._session is not None
+
+    def _session_state(self, profile: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Snapshot of the current music session for the desktop/chat surface."""
+        with self._lock:
+            if self._session is None:
+                return {"active": False, "pending_review": None}
+            state = dict(self._session)
+            state["queue_remaining"] = max(0, len(self._queue) - self._queue_index - 1)
+            state["current_track"] = self._session.get("current_track")
+            state["pending_review"] = (
+                (profile or {}).get("pending_review")
+                or self._session.get("pending_review")
+            )
+            return state
+
+    def session_state(self) -> dict[str, Any]:
+        """Public snapshot of the current music session (for the orchestrator/desktop)."""
+        with self._lock:
+            profile = self._load()
+            return self._session_state(profile)
+
+    def _build_queue(self, profile: dict[str, Any]) -> list[dict[str, str]]:
+        """Build a rotating queue of taste-matched candidates.
+
+        Each entry is {title, url, artist, genre, mood}. We rotate through the
+        user's artists/genres so a session never fixates on a single corner;
+        the session mood (set once at session start) biases the order.
+        Taste notes (free-form examples from the taste test) are folded into
+        the first few seeds so a personalized pick actually reflects them.
+        """
+        artists = [a for a in profile.get("artists", []) if a.strip()]
+        genres = [g for g in profile.get("genres", []) if g.strip()]
+        moods = [m for m in profile.get("moods", []) if m.strip()]
+        taste_notes = [
+            n for n in profile.get("taste_notes", []) if n.strip()
+        ]
+        session_mood = profile.get("session_mood") or (moods[0] if moods else "")
+
+        seeds: list[str] = []
+        # The first seed combines artists + genres + moods + taste notes so a
+        # personalized start leans on everything the profile knows at once;
+        # later seeds rotate through single corners so the session never
+        # fixates.
+        if artists or genres or moods or taste_notes:
+            first = " ".join(
+                x
+                for x in (
+                    ", ".join(artists[:3]),
+                    ", ".join(genres[:3]),
+                    ", ".join(taste_notes[:2]),
+                    session_mood,
+                )
+                if x
+            )
+            seeds.insert(0, first)
+        # Additional taste notes as their own seeds (they carry the user's
+        # own words about what they like, e.g. "energetic && relaxed").
+        for note in taste_notes[:3]:
+            if note not in seeds:
+                seeds.append(note)
+        # Rotate: one artist, one genre, one mood per round, repeating.
+        rounds = max(len(artists), len(genres), len(moods), 1)
+        for i in range(rounds):
+            a = artists[i % len(artists)] if artists else ""
+            g = genres[i % len(genres)] if genres else ""
+            m = moods[i % len(moods)] if moods else ""
+            combo = " ".join(x for x in (a, g, m, session_mood) if x)
+            if combo and combo not in seeds:
+                seeds.append(combo)
+        if not seeds:
+            seeds = ["personalized music"]
+
+        soft_avoid = profile.get("soft_avoid", {})
+        now = datetime.now(timezone.utc)
+        queue: list[dict[str, str]] = []
+        for seed in seeds[:12]:
+            query = seed
+            if soft_avoid:
+                # Skip items soft-avoided within the window.
+                avoid_terms = [
+                    item for item, meta in soft_avoid.items()
+                    if isinstance(meta, dict)
+                    and _days_since(meta.get("last_rejected")) < _SOFT_AVOID_DAYS
+                ]
+                if avoid_terms:
+                    query += " -" + " -".join(avoid_terms[:4])
+            queue.append({
+                "title": seed,
+                "url": "",
+                "artist": "",
+                "genre": "",
+                "mood": session_mood,
+                "query": query[:240],
+            })
+        return queue
+
+    def _start_session(self, query: str, profile: dict[str, Any]) -> dict[str, Any]:
+        """Begin a music session: build the queue, start the poller, play track 1."""
+        with self._lock:
+            self._stop_session_locked()
+            self._queue = self._build_queue(profile)
+            self._queue_index = 0
+            self._session = {
+                "active": True,
+                "started_at": _now(),
+                "current_track": None,
+                "track_started_at": None,
+                "pending_review": None,
+                "plays": 0,
+                "likes": 0,
+                "skips": 0,
+            }
+            profile["session_mood"] = (profile.get("moods") or [""])[0] or ""
+            self._save(profile)
+
+        self._poller_stop.clear()
+        self._poller = threading.Thread(target=self._poller_loop, daemon=True)
+        self._poller.start()
+
+        # Play the first track now (outside the lock; play_music may block).
+        return self._play_next_track(profile)
+
+    def _stop_session_locked(self) -> None:
+        """Stop the background poller. Caller must hold self._lock."""
+        self._poller_stop.set()
+        if self._poller is not None and self._poller.is_alive():
+            self._poller.join(timeout=2.0)
+        self._poller = None
+        self._session = None
+
+    def _stop_session(self) -> None:
+        with self._lock:
+            self._stop_session_locked()
+
+    def _poller_loop(self) -> None:
+        """Background thread: poll /music_state, advance on track end."""
+        while not self._poller_stop.is_set():
+            self._poller_stop.wait(_POLL_INTERVAL)
+            if self._poller_stop.is_set():
+                break
+            try:
+                self._poll_once()
+            except Exception:  # noqa: BLE001 - poller must never crash the session
+                pass
+
+    def _poll_once(self) -> None:
+        with self._lock:
+            session = self._session
+            browser = self.browser
+        if session is None or browser is None:
+            return
+        try:
+            state = browser.music_state()
+        except Exception:  # noqa: BLE001
+            return
+        if not state.get("ok"):
+            return
+        data = state.get("data") or {}
+        if not data.get("playing") and data.get("ended"):
+            # Track ended: advance to next track, leave a pending review.
+            self._advance_session(data.get("title", ""), data.get("url", ""))
+
+    def _advance_session(self, finished_title: str, finished_url: str) -> None:
+        """Track ended: record history, leave pending review, start next track."""
+        with self._lock:
+            profile = self._load()
+            session = self._session
+            if session is None:
+                return
+            history = profile.get("history", [])
+            if finished_title:
+                history.append({
+                    "title": finished_title[:300],
+                    "url": finished_url,
+                    "played_at": _now(),
+                    "reviewed": False,
+                })
+                profile["history"] = history[-500:]
+            # Pending review lives on the profile (not the session) so it
+            # survives track advances until the user answers or a new track
+            # starts. Silence = keep going in the same order.
+            profile["pending_review"] = {
+                "title": finished_title,
+                "url": finished_url,
+                "asked_at": _now(),
+            }
+            session["track_started_at"] = None
+            session["current_track"] = None
+            self._save(profile)
+
+        # Start the next track outside the lock (play may block).
+        self._play_next_track(profile)
+
+    def _play_next_track(self, profile: dict[str, Any]) -> dict[str, Any]:
+        """Pop the next queue entry and play it; return the tool result dict."""
+        with self._lock:
+            session = self._session
+            if session is None:
+                return {"active": False, "message": "No music session active."}
+            if self._queue_index >= len(self._queue):
+                session["active"] = False
+                session["current_track"] = None
+                self._save(profile)
+                return {
+                    "active": False,
+                    "message": "The music queue is done. Ask me to play music for a new session.",
+                }
+            entry = self._queue[self._queue_index]
+            self._queue_index += 1
+            session["current_track"] = entry
+            session["track_started_at"] = _now()
+            session["plays"] = session.get("plays", 0) + 1
+            # A new track starts: the previous track's review window closes
+            # (silence already meant "keep going").
+            profile["pending_review"] = None
+            self._save(profile)
+
+        if self.browser is None:
+            with self._lock:
+                session["active"] = False
+                session["current_track"] = None
+                self._save(profile)
+            raise RuntimeError(
+                "automatic music playback needs Alan's browser sidecar. "
+                "Start it with scripts\\browser-serve.ps1 -MusicPlayback."
+            )
+
+        query = entry["query"]
+        dislikes = list(
+            dict.fromkeys(
+                d for d in profile.get("dislikes", []) if d.strip()
+            )
+        )[:4]
+        try:
+            playback = self.browser.play_music(query, dislikes=dislikes)
+        except Exception as exc:  # noqa: BLE001
+            with self._lock:
+                session["current_track"] = None
+                self._save(profile)
+            return {"active": False, "error": f"playback failed: {exc}"}
+
+        if not playback.ok or not playback.data.get("playing"):
+            with self._lock:
+                session["current_track"] = None
+                self._save(profile)
+            return {"active": False, "error": playback.error or "YouTube Music did not confirm playback"}
+
+        title = str(playback.title or entry["title"])
+        url = str(playback.url or "")
+        with self._lock:
+            session["current_track"] = {
+                "title": title,
+                "url": url,
+                "query": query,
+                "started_at": _now(),
+            }
+            session["pending_review"] = None  # new track, no review yet
+            history = profile.get("history", [])
+            history.append({
+                "title": title[:300],
+                "url": url,
+                "query": query[:240],
+                "played_at": _now(),
+                "reviewed": False,
+            })
+            profile["history"] = history[-500:]
+            profile["awaiting_feedback"] = True
+            self._save(profile)
+
+        return {
+            "active": True,
+            "playing": True,
+            "track": title,
+            "url": url,
+            "query": query,
+            "service": "youtube_music",
+            "follow_up": (
+                "When this one ends I'll play the next in the queue. Tell me "
+                "what you thought of it -- or say nothing and I'll keep going."
+            ),
+        }
 
     def _taste(self) -> ToolSpec:
         return ToolSpec(name="music.taste", description="Run or update the guided local music taste test.",
@@ -262,26 +602,86 @@ class MusicTools(ToolProvider):
 
     def _do_rate(self, item: str, rating: int) -> str:
         item = item.strip()
-        if not item or not 1 <= int(rating) <= 5: raise ValueError("rating needs an item and a number from 1 to 5")
+        if not item or not 1 <= int(rating) <= 5:
+            raise ValueError("rating needs an item and a number from 1 to 5")
         profile = self._load()
+        rating = int(rating)
+
+        # A pending review (track that just ended) takes precedence for
+        # "this song / that song / last".
+        pending = profile.get("pending_review") or {}
         if item.lower() in ("last", "this song", "that song", "this track", "that track"):
-            item = str(profile.get("last_query", "")).strip() or item
-        profile["ratings"][item] = int(rating)
+            if pending.get("title"):
+                item = str(pending["title"])
+            else:
+                item = str(profile.get("last_query", "")).strip() or item
+
+        profile["ratings"][item] = rating
         profile["awaiting_feedback"] = False
-        if int(rating) <= 2 and item not in profile["dislikes"]: profile["dislikes"].append(item)
+        profile["pending_review"] = None  # review window closed either way
+
+        if rating <= 2:
+            # Soft-avoid: disliked for now, not forever. Re-enter the pool
+            # after _SOFT_AVOID_DAYS; only repeated rejections on separate
+            # days promote to permanent dislikes.
+            soft = profile.setdefault("soft_avoid", {})
+            now = _now()
+            entry = soft.get(item, {})
+            entry["count"] = int(entry.get("count", 0)) + 1
+            entry["last_rejected"] = now
+            if entry["count"] >= 3 and _days_since(entry.get("first_rejected")) >= _SOFT_AVOID_DAYS:
+                # Promote to permanent dislikes after 3 rejections across days.
+                if item not in profile["dislikes"]:
+                    profile["dislikes"].append(item)
+            else:
+                entry.setdefault("first_rejected", now)
+            soft[item] = entry
+            profile["dislikes"] = [d for d in profile["dislikes"] if d != item]
+        elif rating >= 4:
+            # Liked: remove from soft-avoid and dislikes.
+            soft = profile.setdefault("soft_avoid", {})
+            soft.pop(item, None)
+            profile["dislikes"] = [d for d in profile["dislikes"] if d != item]
+
         self._save(profile)
-        return f"Saved {int(rating)}/5 for {item} in your local music profile."
+        return f"Saved {rating}/5 for {item} in your local music profile."
 
     def _status(self) -> ToolSpec:
         return ToolSpec(name="music.status", description="Show the local music taste profile and discovery schedule.", input_schema={"type": "object", "properties": {}, "required": []}, output_schema={"type": "string"}, risk=RiskLevel.SAFE, permissions=("music.profile.read",), timeout=15.0, executor=self._do_status, tags=("music", "local"))
 
     def _do_status(self) -> str:
         p = self._load()
-        return (f"Music profile: service={p['preferred_service']}; artists={', '.join(p['artists']) or 'none'}; "
-                f"genres={', '.join(p['genres']) or 'none'}; moods={', '.join(p['moods']) or 'none'}; "
-                f"dislikes={', '.join(p['dislikes']) or 'none'}; ratings={len(p['ratings'])}; "
-                f"played tracks={len(p['history'])}. "
-                f"Taste test {'complete' if p['taste_test_step'] >= len(_QUESTIONS) else 'in progress'}.")
+        state = self.session_state()
+        parts = [
+            f"Music profile: service={p['preferred_service']}",
+            f"artists={', '.join(p['artists']) or 'none'}",
+            f"genres={', '.join(p['genres']) or 'none'}",
+            f"moods={', '.join(p['moods']) or 'none'}",
+            f"dislikes={', '.join(p['dislikes']) or 'none'}",
+            f"ratings={len(p['ratings'])}",
+            f"played tracks={len(p['history'])}",
+            f"Taste test {'complete' if p['taste_test_step'] >= len(_QUESTIONS) else 'in progress'}",
+        ]
+        if state.get("active"):
+            ct = state.get("current_track") or {}
+            parts.append(
+                f"Session: active, playing {ct.get('title', 'a track')} "
+                f"({state.get('queue_remaining', 0)} more queued)"
+            )
+        pr = p.get("pending_review") or {}
+        if pr.get("title"):
+            parts.append(
+                f"Pending review: \"{pr['title']}\" (rate it with /rate this song 1-5, "
+                f"or say nothing to keep playing)"
+            )
+        soft = p.get("soft_avoid", {})
+        active_avoid = [
+            item for item, meta in soft.items()
+            if isinstance(meta, dict) and _days_since(meta.get("last_rejected")) < _SOFT_AVOID_DAYS
+        ]
+        if active_avoid:
+            parts.append(f"Soft-avoided this session: {', '.join(active_avoid[:5])}")
+        return ". ".join(parts) + "."
 
     def _history_tool(self) -> ToolSpec:
         return ToolSpec(
@@ -420,86 +820,75 @@ class MusicTools(ToolProvider):
         return ToolSpec(name="music.play", description="Choose and start a track matching the local taste profile on YouTube Music.", input_schema={"type": "object", "properties": {"query": {"type": "string"}, "service": {"type": "string", "description": "youtube_music or spotify"}}, "required": []}, output_schema={"type": "object"}, risk=RiskLevel.SAFE, permissions=("music.play",), timeout=60.0, executor=self._do_play, tags=("music", "playback"))
 
     def _do_play(self, query: str = "", service: str = "") -> dict[str, Any]:
-        p = self._load()
-        query = query.strip()
-        negative_note = ""
-        generic = _is_personalized_request(query)
-        if generic and int(p["taste_test_step"]) < len(_QUESTIONS):
-            return {"onboarding": True, "message": self._do_taste()}
+        """Start or advance a music session.
 
-        if generic:
-            preferences = p["artists"][:3] + [
-                genre for genre in p["genres"][:3]
-                if genre.strip().lower() not in {"hey", "hi", "hello", "ok", "okay"}
-            ] + p["moods"][:2]
-            notes = p["taste_notes"][-3:]
-            if notes and _looks_like_dislike(notes[-1]):
-                negative_note = notes.pop()
-            preferences.extend(note[:100] for note in notes)
-            preferences.extend(
-                item for item, rating in sorted(
-                    p["ratings"].items(), key=lambda entry: entry[1], reverse=True
-                )
-                if rating >= 4
-            )
-            query = ", ".join(list(dict.fromkeys(preferences))[:8]) or (
-                "genre sampler: pop rock hip-hop R&B jazz classical electronic country"
-            )
-            query = query[:240]
-        chosen = service.strip().lower() or p["preferred_service"]
-        if chosen not in ("youtube_music", "spotify"): chosen = p["preferred_service"]
-        if chosen == "youtube_music":
+        First call with a generic query ("play music") begins a session and
+        plays track 1. While a session is active the background poller watches
+        /music_state and advances automatically when a track ends. Passing a
+        specific query starts a fresh session for that query.
+
+        An explicit ``service="spotify"`` is a one-shot fallback: it opens a
+        Spotify search URL and does not start a session.
+        """
+        profile = self._load()
+        profile, migrated = self._migrate_profile(profile)
+        query = query.strip()
+        chosen = service.strip().lower() or profile["preferred_service"]
+        if chosen not in ("youtube_music", "spotify"):
+            chosen = profile["preferred_service"]
+
+        # Explicit Spotify: one-shot search URL, no session.
+        if chosen == "spotify":
+            url = _search_url("spotify", query)
+            result = opening.launch(url)
+            if result.get("launched"):
+                p = profile
+                p["last_query"] = query
+                self._save(p)
+            return {
+                "service": "spotify",
+                "query": query,
+                "playing": bool(result.get("launched")),
+                "url": url,
+                "track": "",
+                "follow_up": "",
+            }
+
+        # YouTube Music: session loop.
+        # A specific (non-generic) query always starts a fresh session.
+        if query and not _is_personalized_request(query):
+            self._stop_session()
             if self.browser is None:
                 raise RuntimeError(
                     "automatic music playback needs Alan's browser sidecar. "
                     "Start it with scripts\\browser-serve.ps1 -MusicPlayback."
                 )
-            dislikes = list(p["dislikes"])
-            if negative_note and negative_note not in dislikes:
-                dislikes.append(negative_note)
-            playback = self.browser.play_music(query, dislikes=dislikes)
-            if not playback.ok or not playback.data.get("playing"):
-                raise RuntimeError(playback.error or "YouTube Music did not confirm playback")
-            result = {
-                "launched": True,
-                "track": playback.title,
-                "url": playback.url,
-            }
-            url = playback.url
-        else:
-            url = _search_url(chosen, query)
-            result = opening.launch(url)
-        if result.get("launched"):
-            p["last_query"] = query
-            if result.get("track"):
-                p["last_track"] = result["track"]
-            if (
-                chosen == "youtube_music"
-                and result.get("track")
-                and _is_youtube_track_url(str(result.get("url") or ""))
-            ):
-                history = p["history"]
-                history.append({
-                    "title": str(result["track"])[:300],
-                    "url": str(result["url"]),
-                    "query": query[:240],
-                    "played_at": _now(),
-                })
-                p["history"] = history[-500:]
-            p["awaiting_feedback"] = True
-            self._save(p)
-        return {
-            "service": chosen,
-            "query": query,
-            "track": result.get("track", ""),
-            "playing": chosen == "youtube_music" and bool(result.get("launched")),
-            "url": url,
-            "launch": result,
-            "follow_up": (
-                "After listening, tell me what you liked or disliked so I can "
-                "personalize your next pick."
-            ) if result.get("launched") else "",
-        }
+            result = self._start_session(query, profile)
+            result["migrated"] = migrated
+            return result
+
+        # Generic request: resume an active session, or start a new one.
+        with self._lock:
+            if self._session is not None:
+                state = self._session_state()
+                state["message"] = (
+                    "A music session is already playing. "
+                    f"Current: {state.get('current_track', {}).get('title', 'a track')}."
+                )
+                return state
+
+        if int(profile.get("taste_test_step", 0)) < len(_QUESTIONS):
+            return {"onboarding": True, "message": self._do_taste()}
+
+        # Playback needs the browser sidecar; fail fast here so the error is
+        # clear even when the queue is empty.
+        if self.browser is None:
+            raise RuntimeError(
+                "automatic music playback needs Alan's browser sidecar. "
+                "Start it with scripts\\browser-serve.ps1 -MusicPlayback."
+            )
+
+        return self._start_session("", profile)
 
 
 def _is_personalized_request(query: str) -> bool:
@@ -547,3 +936,14 @@ def _is_youtube_track_url(url: str) -> bool:
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _days_since(iso: str | None) -> float:
+    """Days since an ISO timestamp; infinite when never recorded."""
+    if not iso:
+        return float("inf")
+    try:
+        then = datetime.fromisoformat(str(iso))
+    except ValueError:
+        return float("inf")
+    return (datetime.now(timezone.utc) - then).total_seconds() / 86400.0
