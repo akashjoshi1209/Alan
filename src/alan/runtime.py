@@ -176,6 +176,27 @@ class AlanRuntime:
             ),
             "ecc": self.ecc_note or "not registered",
             "voice": voice_module.describe(self.settings.voice),
+            "cua": (
+                {
+                    "enabled": self.settings.cua.enabled,
+                    "observe": self.settings.cua.observe,
+                    "act": self.settings.cua.act,
+                    "vision": (
+                        {
+                            "enabled": self.settings.vision.enabled,
+                            "configured": bool(
+                                self.settings.vision.api_key
+                                and self.settings.vision.base_url
+                                and self.settings.vision.model
+                            ),
+                        }
+                        if self.settings.vision
+                        else {"enabled": False, "configured": False}
+                    ),
+                }
+                if self.settings.cua
+                else {"enabled": False}
+            ),
             # Reported separately from the microphone: two switches, two costs,
             # and doctor has to be able to say "hearing works, speech is off"
             # rather than collapsing both into one row's verdict.

@@ -281,6 +281,17 @@ enabled = true
 observe = true
 act = false
 
+[vision]
+# Vision grounding for CUA desktop automation.
+# Enables cua.click and cua.type_text to locate UI elements by natural language
+# description before acting, instead of using raw screen coordinates.
+# Requires VISION_API_KEY, VISION_BASE_URL and VISION_MODEL set (env or below).
+enabled = false
+api_key = ""
+base_url = ""
+model = ""
+timeout = 30.0
+
 # Voice (input via whisper-flow on 8181, output via a TTS sidecar on 8182).
 # TTS output is enabled for the desktop app: completed assistant replies are
 # spoken through the Piper sidecar at tts_base_url. The microphone input half

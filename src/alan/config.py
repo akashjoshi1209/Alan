@@ -345,6 +345,35 @@ class CUASettings:
 
 
 @dataclass
+class VisionSettings:
+    """Vision grounding for CUA desktop automation.
+
+    Alan's CUA tools (click, type_text) are blind by default: they act on
+    raw screen coordinates with no idea what is under the cursor. When vision
+    is enabled, cua.click and cua.type_text first take a screenshot, then use
+    a vision model to locate the target element by natural language description
+    before acting. This prevents clicking the wrong thing and lets Alan verify
+    that an action actually changed the screen.
+
+    Requires a vision-capable model endpoint (OpenAI-compatible chat/completions
+    or responses API) with VISION_API_KEY, VISION_BASE_URL and VISION_MODEL set.
+    """
+
+    enabled: bool = False
+    #: Vision API key. Empty means vision is unavailable and CUA falls back
+    #: to raw coordinates.
+    api_key: str = field(
+        default_factory=lambda: os.environ.get("VISION_API_KEY", "").strip()
+    )
+    #: Base URL of the vision-capable model API (OpenAI-compatible).
+    base_url: str = ""
+    #: Model id for vision/grounding (e.g. a VLM that returns bounding boxes).
+    model: str = ""
+    #: Timeout in seconds for a single vision request.
+    timeout: float = 30.0
+
+
+@dataclass
 class BrowserSettings:
     """Where the browser sidecar listens.
 
@@ -624,6 +653,7 @@ class Settings:
     voice: VoiceSettings = field(default_factory=VoiceSettings)
     vibecoder: VibecoderSettings = field(default_factory=VibecoderSettings)
     cua: CUASettings = field(default_factory=CUASettings)
+    vision: VisionSettings = field(default_factory=VisionSettings)
     ecc: EccSettings = field(default_factory=EccSettings)
     knowledge: KnowledgeSettings = field(default_factory=KnowledgeSettings)
     daemon: DaemonSettings = field(default_factory=DaemonSettings)

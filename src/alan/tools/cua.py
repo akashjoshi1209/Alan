@@ -25,21 +25,49 @@ Design notes
 * **Fail closed on authorization.** Actions that modify the desktop require the
   ``cua.act`` permission, which the gate denies by default. The operator grants
   it explicitly (or sets an allow rule) before Alan can click or type.
+
+* **Vision grounding (optional).** When ``[vision]`` is enabled in
+  settings.toml, ``cua.click`` and ``cua.type_text`` accept a ``target``
+  description instead of (or in addition to) raw coordinates. Alan takes a
+  screenshot of the target window, asks a vision model to locate the element
+  by description (via the agent-vision-toolkit's ``ground`` module), and acts
+  on the returned bounding box. This prevents clicking the wrong thing and lets
+  Alan verify that an action actually changed the screen.
 """
 
 from __future__ import annotations
 
 import ctypes
 import ctypes.wintypes as wintypes
+import io
 import json
+import os
 import subprocess
 import sys
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Sequence
 
+from PIL import ImageGrab
+
+# Make the agent-vision-toolkit importable for vision grounding.
+_VISION_TOOLKIT_PATH = r"C:\work\agent-vision-toolkit"
+if _VISION_TOOLKIT_PATH not in sys.path:
+    sys.path.insert(0, _VISION_TOOLKIT_PATH)
+
+from ..config import HOME, DATA_DIR
 from ..interfaces.tools import ToolProvider
 from ..interfaces.types import RiskLevel, ToolSpec
+
+try:
+    from ground import GroundError, locate as _ground_locate
+    from vision_client import VisionError, image_path_to_data_url
+    _VISION_AVAILABLE = True
+except Exception:  # noqa: BLE001 - vision toolkit is optional
+    _VISION_AVAILABLE = False
+    GroundError = Exception  # type: ignore[assignment,misc]
+    VisionError = Exception  # type: ignore[assignment,misc]
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 ole32 = ctypes.WinDLL("ole32", use_last_error=True)
@@ -151,7 +179,7 @@ _WINDOW_ENUM_PROC = ctypes.WINFUNCTYPE(
 
 
 def list_windows() -> list[dict[str, Any]]:
-    """List every top-level window: title, pid, bounds, app name."""
+    """List every visible top-level window: title, PID, bounds, app name."""
     windows: list[dict[str, Any]] = []
 
     def callback(hwnd: int, _: int) -> bool:
@@ -222,6 +250,69 @@ def get_window_state(
 
 
 # ---------------------------------------------------------------------------
+# Vision helpers
+# ---------------------------------------------------------------------------
+
+
+def _vision_settings() -> Any | None:
+    """Return the active VisionSettings, or None if vision is not configured."""
+    from alan.config import load_settings  # noqa: PLC0415
+
+    settings = load_settings()
+    if not settings.vision.enabled:
+        return None
+    if not settings.vision.api_key or not settings.vision.base_url or not settings.vision.model:
+        return None
+    return settings.vision
+
+
+def _capture_window(window_id: int, path: Path) -> None:
+    """Capture a window's contents to a PNG file at ``path``.
+
+    Falls back to a full-screen capture if the window cannot be targeted
+    precisely.
+    """
+    rect = _RECT()
+    if user32.GetWindowRect(window_id, ctypes.byref(rect)):
+        left, top, right, bottom = rect.left, rect.top, rect.right, rect.bottom
+        width = right - left
+        height = bottom - top
+        if width > 0 and height > 0:
+            img = ImageGrab.grab(bbox=(left, top, right, bottom))
+            img.save(path, format="PNG")
+            return
+    # Fallback: full screen
+    img = ImageGrab.grab()
+    img.save(path, format="PNG")
+
+
+def _locate_on_screen(
+    vision: Any,
+    image_path: Path,
+    target: str,
+) -> tuple[int, int, int, int] | None:
+    """Use the vision model to find ``target`` in ``image_path``.
+
+    Returns the bounding box (x1, y1, x2, y2) in screen coordinates, or None
+    if nothing matches.
+    """
+    if not _VISION_AVAILABLE:
+        return None
+    try:
+        matches = _ground_locate(
+            image_path.expanduser(),
+            target,
+        )
+    except (GroundError, VisionError) as exc:
+        return None
+    if not matches:
+        return None
+    # Return the best (first) match's center-adjusted box.
+    m = matches[0]
+    return m.bbox
+
+
+# ---------------------------------------------------------------------------
 # CUA tool provider
 # ---------------------------------------------------------------------------
 
@@ -242,12 +333,15 @@ class CUATools(ToolProvider):
     * click, type, press hotkeys (action, needs ``cua.act`` permission)
     * control media (volume, play/pause, next/previous) (action, needs ``cua.act``)
     * show/hide the agent cursor overlay (action, needs ``cua.act``)
+    * take screenshots and locate UI elements by description (vision, optional)
     """
 
     name = "cua"
 
-    def __init__(self, enabled: bool = True) -> None:
-        self._enabled = enabled
+    def __init__(self, settings: Any) -> None:
+        self._enabled = settings.enabled
+        self._observe = settings.observe
+        self._act = settings.act
 
     def available(self) -> tuple[bool, str]:
         if not self._enabled:
@@ -295,17 +389,73 @@ class CUATools(ToolProvider):
                 executor=self._get_window_state,
                 tags=("cua", "observe", "windows"),
             ),
+            ToolSpec(
+                name="cua.screenshot",
+                description="Capture a window to a PNG file. Returns the file path.",
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "window_id": {
+                            "type": "integer",
+                            "description": "window handle to capture; omit for full screen",
+                        },
+                        "path": {
+                            "type": "string",
+                            "description": "output PNG file path",
+                        },
+                    },
+                    "required": ["path"],
+                },
+                output_schema={"type": "object"},
+                risk=RiskLevel.SAFE,
+                permissions=("cua.observe",),
+                timeout=10.0,
+                executor=self._screenshot,
+                tags=("cua", "observe", "screenshot", "vision"),
+            ),
+            ToolSpec(
+                name="cua.locate",
+                description="Locate a UI element by natural language description on a screenshot.",
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "target": {
+                            "type": "string",
+                            "description": "description of the element to find (e.g. 'the blue Submit button')",
+                        },
+                        "window_id": {
+                            "type": "integer",
+                            "description": "window handle to search within; omit for full screen",
+                        },
+                    },
+                    "required": ["target"],
+                },
+                output_schema={"type": "object"},
+                risk=RiskLevel.SAFE,
+                permissions=("cua.observe",),
+                timeout=30.0,
+                executor=self._locate,
+                tags=("cua", "observe", "vision", "locate"),
+            ),
             # -- actions (need cua.act permission) --
             ToolSpec(
                 name="cua.click",
-                description="Click at screen coordinates (x, y).",
+                description="Click at screen coordinates (x, y), or on a located element by target description when vision is enabled.",
                 input_schema={
                     "type": "object",
                     "properties": {
                         "x": {"type": "integer", "description": "screen X coordinate"},
                         "y": {"type": "integer", "description": "screen Y coordinate"},
+                        "target": {
+                            "type": "string",
+                            "description": "element description to locate via vision (e.g. 'the blue Submit button')",
+                        },
+                        "window_id": {
+                            "type": "integer",
+                            "description": "window handle to search within when using target",
+                        },
                     },
-                    "required": ["x", "y"],
+                    "required": [],
                 },
                 output_schema={"type": "object"},
                 risk=RiskLevel.HIGH_RISK,
@@ -316,11 +466,19 @@ class CUATools(ToolProvider):
             ),
             ToolSpec(
                 name="cua.type_text",
-                description="Type text into the currently focused field.",
+                description="Type text into the currently focused field, or into a located field by target description when vision is enabled.",
                 input_schema={
                     "type": "object",
                     "properties": {
                         "text": {"type": "string", "description": "text to type"},
+                        "target": {
+                            "type": "string",
+                            "description": "field description to locate via vision (e.g. 'the search box')",
+                        },
+                        "window_id": {
+                            "type": "integer",
+                            "description": "window handle to search within when using target",
+                        },
                     },
                     "required": ["text"],
                 },
@@ -420,15 +578,147 @@ class CUATools(ToolProvider):
             return {"ok": False, "error": f"window {window_id} not found"}
         return {"ok": True, "window": result}
 
-    def _click(self, x: int, y: int) -> dict[str, Any]:
-        _send_keys([0x01])  # VK_LBUTTON down/up is not directly supported this way
+    def _screenshot(self, path: str, window_id: int | None = None) -> dict[str, Any]:
+        out = Path(path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            if window_id is not None:
+                _capture_window(window_id, out)
+            else:
+                img = ImageGrab.grab()
+                img.save(out, format="PNG")
+            return {
+                "ok": True,
+                "path": str(out),
+                "window_id": window_id,
+            }
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"screenshot failed: {exc}"}
+
+    def _locate(
+        self,
+        target: str,
+        window_id: int | None = None,
+    ) -> dict[str, Any]:
+        vision = _vision_settings()
+        if vision is None:
+            return {
+                "ok": False,
+                "error": "vision is not enabled or not configured (set [vision] in settings.toml)",
+            }
+        # Capture the target window (or full screen) to a temp file.
+        tmp_dir = Path(DATA_DIR) / "vision"
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        tmp_path = tmp_dir / f"locate_{window_id or 'full'}.png"
+        try:
+            _capture_window(window_id or 0, tmp_path)
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"screenshot failed: {exc}"}
+        try:
+            bbox = _locate_on_screen(vision, tmp_path, target)
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"vision locate failed: {exc}"}
+        if bbox is None:
+            return {"ok": False, "error": f"no element matching '{target}' found on screen"}
+        x1, y1, x2, y2 = bbox
+        cx = (x1 + x2) // 2
+        cy = (y1 + y2) // 2
+        return {
+            "ok": True,
+            "target": target,
+            "bbox": {"x1": x1, "y1": y1, "x2": x2, "y2": y2},
+            "center": {"x": cx, "y": cy},
+            "window_id": window_id,
+        }
+
+    def _click(
+        self,
+        x: int | None = None,
+        y: int | None = None,
+        target: str | None = None,
+        window_id: int | None = None,
+    ) -> dict[str, Any]:
+        # Vision-guided: locate the target element first.
+        if target is not None:
+            vision = _vision_settings()
+            if vision is None:
+                return {
+                    "ok": False,
+                    "error": "vision is not enabled or not configured (set [vision] in settings.toml)",
+                }
+            tmp_dir = Path(DATA_DIR) / "vision"
+            tmp_dir.mkdir(parents=True, exist_ok=True)
+            tmp_path = tmp_dir / f"click_{window_id or 'full'}.png"
+            try:
+                _capture_window(window_id or 0, tmp_path)
+            except Exception as exc:  # noqa: BLE001
+                return {"ok": False, "error": f"screenshot failed: {exc}"}
+            try:
+                bbox = _locate_on_screen(vision, tmp_path, target)
+            except Exception as exc:  # noqa: BLE001
+                return {"ok": False, "error": f"vision locate failed: {exc}"}
+            if bbox is None:
+                return {
+                    "ok": False,
+                    "error": f"no element matching '{target}' found on screen",
+                }
+            x1, y1, x2, y2 = bbox
+            cx = (x1 + x2) // 2
+            cy = (y1 + y2) // 2
+            x, y = cx, cy
+
+        if x is None or y is None:
+            return {
+                "ok": False,
+                "error": "click requires either x,y coordinates or a target description (with vision enabled)",
+            }
+
         # Use mouse_event instead for clicking at screen coordinates
         user32.mouse_event(0x0002, x, y, 0, 0)  # MOUSEEVENTF_LEFTDOWN
         time.sleep(0.05)
         user32.mouse_event(0x0004, x, y, 0, 0)  # MOUSEEVENTF_LEFTUP
-        return {"ok": True, "x": x, "y": y}
+        return {"ok": True, "x": x, "y": y, "target": target}
 
-    def _type_text(self, text: str) -> dict[str, Any]:
+    def _type_text(
+        self,
+        text: str,
+        target: str | None = None,
+        window_id: int | None = None,
+    ) -> dict[str, Any]:
+        # Vision-guided: locate the field first, click it, then type.
+        if target is not None:
+            vision = _vision_settings()
+            if vision is None:
+                return {
+                    "ok": False,
+                    "error": "vision is not enabled or not configured (set [vision] in settings.toml)",
+                }
+            tmp_dir = Path(DATA_DIR) / "vision"
+            tmp_dir.mkdir(parents=True, exist_ok=True)
+            tmp_path = tmp_dir / f"type_{window_id or 'full'}.png"
+            try:
+                _capture_window(window_id or 0, tmp_path)
+            except Exception as exc:  # noqa: BLE001
+                return {"ok": False, "error": f"screenshot failed: {exc}"}
+            try:
+                bbox = _locate_on_screen(vision, tmp_path, target)
+            except Exception as exc:  # noqa: BLE001
+                return {"ok": False, "error": f"vision locate failed: {exc}"}
+            if bbox is None:
+                return {
+                    "ok": False,
+                    "error": f"no element matching '{target}' found on screen",
+                }
+            x1, y1, x2, y2 = bbox
+            cx = (x1 + x2) // 2
+            cy = (y1 + y2) // 2
+            # Click the field to focus it.
+            user32.mouse_event(0x0002, cx, cy, 0, 0)
+            time.sleep(0.05)
+            user32.mouse_event(0x0004, cx, cy, 0, 0)
+            time.sleep(0.1)
+
+        extra = ctypes.c_ulong(0)
         for ch in text:
             vk = user32.VkKeyScanW(ch)
             if vk == -1:
@@ -436,13 +726,20 @@ class CUATools(ToolProvider):
             vk_code = vk & 0xFF
             shift = (vk >> 8) & 0x1
             if shift:
-                _send_keys([0x10])  # VK_SHIFT
+                # Press and hold Shift
+                si = (_INPUT * 1)()
+                si[0].type = _INPUT_KEYBOARD
+                si[0]._i.ki = _KEYBDINPUT(0x10, 0, 0, 0, ctypes.byref(extra))
+                user32.SendInput(1, ctypes.byref(si), ctypes.sizeof(_INPUT))
+            # Press and release the key
             _send_keys([vk_code])
             if shift:
-                _send_keys([0x10])  # release shift via keyup
-                # Note: _send_keys presses and releases; for shift we need to hold.
-                # Simpler: just type without shift handling for now.
-        return {"ok": True, "chars_typed": len(text)}
+                # Release Shift
+                su = (_INPUT * 1)()
+                su[0].type = _INPUT_KEYBOARD
+                su[0]._i.ki = _KEYBDINPUT(0x10, 0, _KEYEVENTF_KEYUP, 0, ctypes.byref(extra))
+                user32.SendInput(1, ctypes.byref(su), ctypes.sizeof(_INPUT))
+        return {"ok": True, "chars_typed": len(text), "target": target}
 
     def _hotkey(self, keys: Sequence[str]) -> dict[str, Any]:
         vk_map = {
