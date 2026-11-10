@@ -272,12 +272,24 @@ base_url = "http://127.0.0.1:8022"
 # Ceiling for a single browser request, in seconds. Enforced on both sides.
 timeout = 60.0
 
-# Voice (input via whisper-flow on 8181, output via a TTS sidecar on 8182) is
-# deliberately NOT configured here: this install is text-only. Removing the
-# [voice] section is the supported "off" state -- config.py only applies a
-# [voice] table when one is present, and VoiceSettings defaults both `enabled`
-# and `tts_enabled` to False. The sidecar environments and models are left on
-# disk; re-enabling is a matter of restoring this block.
+[cua]
+# Computer-use automation: window inspection, input, media, cursor.
+# Every action goes through the permission gate and needs the operator's
+# explicit "cua.act" grant. Observation (list_windows, get_window_state) is
+# safe and needs only "cua.observe".
+enabled = true
+observe = true
+act = false
+
+# Voice (input via whisper-flow on 8181, output via a TTS sidecar on 8182).
+# TTS output is enabled for the desktop app: completed assistant replies are
+# spoken through the Piper sidecar at tts_base_url. The microphone input half
+# (voice.enabled) is intentionally left off.
+[voice]
+tts_enabled = true
+tts_play = true
+tts_base_url = "http://127.0.0.1:8182"
+tts_timeout = 300.0
 
 [scheduler]
 # Always-on background tasks (Phase 1).

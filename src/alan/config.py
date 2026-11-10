@@ -330,6 +330,21 @@ class ToolSettings:
 
 
 @dataclass
+class CUASettings:
+    """Computer-use automation: window inspection, input, media, cursor.
+
+    CUA lets Alan act on the desktop -- click buttons, type into fields,
+    list windows, read the accessibility tree, control media -- whenever a
+    task needs it. Every action goes through the permission gate and needs
+    the operator's explicit ``cua.act`` grant.
+    """
+
+    enabled: bool = True
+    observe: bool = True
+    act: bool = False
+
+
+@dataclass
 class BrowserSettings:
     """Where the browser sidecar listens.
 
@@ -608,6 +623,7 @@ class Settings:
     browser: BrowserSettings = field(default_factory=BrowserSettings)
     voice: VoiceSettings = field(default_factory=VoiceSettings)
     vibecoder: VibecoderSettings = field(default_factory=VibecoderSettings)
+    cua: CUASettings = field(default_factory=CUASettings)
     ecc: EccSettings = field(default_factory=EccSettings)
     knowledge: KnowledgeSettings = field(default_factory=KnowledgeSettings)
     daemon: DaemonSettings = field(default_factory=DaemonSettings)

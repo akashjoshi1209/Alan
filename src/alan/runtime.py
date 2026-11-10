@@ -41,6 +41,7 @@ from .permissions.rules import parse_rules
 from .telegram import TelegramBridge
 from .tools.browser import SidecarBrowser
 from .tools.coding import LocalCoding
+from .tools.cua import CUATools
 from .tools.execution import LocalExecution
 from .tools.internet import Internet
 from .tools.knowledge import KnowledgeTools
@@ -71,6 +72,8 @@ class AlanRuntime:
     execution: LocalExecution | None = None
     coding: LocalCoding | None = None
     browser: BrowserProvider | None = None
+    #: Computer-use automation: window inspection, input, media, cursor.
+    cua: CUATools | None = None
     #: Zero-config web backends (Exa + Jina Reader) behind the web.* tools.
     internet: Internet | None = None
     #: The second brain: a local, citable knowledge store. ``None`` when
@@ -617,6 +620,12 @@ def build_runtime(
         else None
     )
 
+    cua_tools = (
+        CUATools(settings.cua)
+        if register_tools and settings.cua.enabled
+        else None
+    )
+
     if register_tools:
         registry.register_provider(
             StandardTools(
@@ -627,6 +636,8 @@ def build_runtime(
                 internet=internet,
             )
         )
+        if cua_tools is not None:
+            registry.register_provider(cua_tools)
         if coding is not None:
             _register_coding_tools(registry, coding)
         vibecoder_note = _register_vibecoder_tools(registry, settings)
