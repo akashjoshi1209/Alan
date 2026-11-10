@@ -26,28 +26,57 @@ class _Response:
         return self._body
 
 
+class _StubRequests(mock.Mock):
+    """The transport `_http()` returns: a Mock with a real RequestException.
+
+    With youtube_api's transport lazy (module attribute reads ``None`` until
+    first use), tests that used ``mock.patch("...youtube_api.requests.request")``
+    would patch a ``None``. Swapping ``module.requests`` is the house pattern
+    (see test_browser's ``_StubbedTransportCase``). RequestException is real so
+    the ``except http.RequestException`` clauses catch what they expect.
+    """
+
+    def __init__(self, **calls) -> None:
+        import requests as real
+
+        super().__init__()
+        self.RequestException = real.RequestException
+        for name, value in calls.items():
+            setattr(self, name, value)
+
+    def __repr__(self) -> str:  # Mock repr says "<YouTubeDataAPITests.test...>"
+        return "<_StubRequests>"
+
+
 class YouTubeDataAPITests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
         self.token_path = Path(self.temp.name) / "oauth.json"
         self.api = YouTubeDataAPI("client-id", "client-secret", self.token_path)
 
+    def use_transport(self, **calls) -> _StubRequests:
+        import alan.tools.youtube_api as module
+
+        stub = _StubRequests(**calls)
+        original = module.requests
+        module.requests = stub
+        self.addCleanup(setattr, module, "requests", original)
+        return stub
+
     def tearDown(self) -> None:
         self.temp.cleanup()
 
     def test_create_playlist_is_private_and_adds_each_track(self) -> None:
         self.api._access_token = mock.Mock(return_value="access-token")
-        with mock.patch(
-            "alan.tools.youtube_api.requests.request",
-            side_effect=[
-                _Response({"id": "playlist-1", "snippet": {"title": "Alan mix"}}),
-                _Response({"id": "item-1"}),
-                _Response({"id": "item-2"}),
-            ],
-        ) as request:
-            result = self.api.create_private_playlist(
-                "Alan mix", ["video-1", "video-2", "video-1"]
-            )
+        request = self.use_transport().request
+        request.side_effect = [
+            _Response({"id": "playlist-1", "snippet": {"title": "Alan mix"}}),
+            _Response({"id": "item-1"}),
+            _Response({"id": "item-2"}),
+        ]
+        result = self.api.create_private_playlist(
+            "Alan mix", ["video-1", "video-2", "video-1"]
+        )
 
         self.assertEqual(result["tracks_added"], 2)
         self.assertEqual(
@@ -65,17 +94,14 @@ class YouTubeDataAPITests(unittest.TestCase):
 
     def test_partial_api_failure_reports_created_playlist_and_progress(self) -> None:
         self.api._access_token = mock.Mock(return_value="access-token")
-        with mock.patch(
-            "alan.tools.youtube_api.requests.request",
-            side_effect=[
-                _Response({"id": "playlist-1", "snippet": {"title": "Alan mix"}}),
-                _Response({"error": {"message": "quota exceeded"}}, status=403),
-            ],
+        self.use_transport().request.side_effect = [
+            _Response({"id": "playlist-1", "snippet": {"title": "Alan mix"}}),
+            _Response({"error": {"message": "quota exceeded"}}, status=403),
+        ]
+        with self.assertRaisesRegex(
+            RuntimeError, "playlist-1 was created, but only 0 of 1 tracks"
         ):
-            with self.assertRaisesRegex(
-                RuntimeError, "playlist-1 was created, but only 0 of 1 tracks"
-            ):
-                self.api.create_private_playlist("Alan mix", ["video-1"])
+            self.api.create_private_playlist("Alan mix", ["video-1"])
 
     def test_expired_access_token_refreshes_and_persists_existing_refresh_token(self) -> None:
         self.token_path.write_text(
@@ -86,11 +112,9 @@ class YouTubeDataAPITests(unittest.TestCase):
             }),
             encoding="utf-8",
         )
-        with mock.patch(
-            "alan.tools.youtube_api.requests.post",
-            return_value=_Response({"access_token": "fresh", "expires_in": 3600}),
-        ) as post:
-            self.assertEqual(self.api._access_token(), "fresh")
+        post = self.use_transport().post
+        post.return_value = _Response({"access_token": "fresh", "expires_in": 3600})
+        self.assertEqual(self.api._access_token(), "fresh")
 
         self.assertEqual(post.call_args.kwargs["data"]["refresh_token"], "long-lived")
         saved = json.loads(self.token_path.read_text(encoding="utf-8"))
@@ -121,15 +145,13 @@ class YouTubeDataAPITests(unittest.TestCase):
         api = YouTubeDataAPI(
             "client-id", "client-secret", self.token_path, open_browser=approve
         )
-        with mock.patch(
-            "alan.tools.youtube_api.requests.post",
-            return_value=_Response({
-                "access_token": "fresh",
-                "refresh_token": "refresh",
-                "expires_in": 3600,
-            }),
-        ) as post:
-            token = api._authorize()
+        post = self.use_transport().post
+        post.return_value = _Response({
+            "access_token": "fresh",
+            "refresh_token": "refresh",
+            "expires_in": 3600,
+        })
+        token = api._authorize()
 
         self.assertEqual(token["access_token"], "fresh")
         callback_threads[0].join(timeout=5)

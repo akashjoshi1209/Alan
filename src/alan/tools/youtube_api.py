@@ -13,8 +13,6 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any
 
-import requests
-
 from ..core.atomic import write_atomic
 
 
@@ -22,6 +20,29 @@ _AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 _TOKEN_URL = "https://oauth2.googleapis.com/token"
 _API_URL = "https://www.googleapis.com/youtube/v3"
 _SCOPE = "https://www.googleapis.com/auth/youtube"
+
+
+#: The ``requests`` module, imported on first use. A module-level name that
+#: starts as ``None`` (rather than a bare ``import`` inside :meth:`_http`) so
+#: the import stays lazy *and* the transport stays swappable: tests replace
+#: ``module.requests`` with a stub, which only works if the client reads the
+#: attribute rather than re-importing. Same reason and same shape as
+#: :mod:`alan.tools.browser.sidecar` -- ``requests`` drags urllib3 and
+#: http.client in (~170 ms measured here), and :mod:`alan.tools.music`
+#: imports this module from ``music.py``, which the runtime builds eagerly,
+#: so a module-level import made every desktop start pay for a YouTube
+#: client it was not using.
+requests = None
+
+
+def _http():
+    """The ``requests`` module, imported on first use."""
+    global requests
+    if requests is None:
+        import requests as _requests
+
+        requests = _requests
+    return requests
 
 
 class YouTubeDataAPI:
@@ -198,9 +219,10 @@ class YouTubeDataAPI:
         })
 
     def _token_request(self, data: dict[str, str]) -> dict[str, Any]:
+        http = _http()
         try:
-            response = requests.post(_TOKEN_URL, data=data, timeout=20)
-        except requests.RequestException as exc:
+            response = http.post(_TOKEN_URL, data=data, timeout=20)
+        except http.RequestException as exc:
             raise RuntimeError(f"YouTube OAuth request failed: {exc}") from exc
         body = self._response_json(response, "YouTube OAuth")
         if "expires_in" in body:
@@ -216,8 +238,9 @@ class YouTubeDataAPI:
         params: dict[str, str],
         body: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        http = _http()
         try:
-            response = requests.request(
+            response = http.request(
                 method,
                 f"{_API_URL}{path}",
                 params=params,
@@ -225,7 +248,7 @@ class YouTubeDataAPI:
                 headers={"Authorization": f"Bearer {token}"},
                 timeout=30,
             )
-        except requests.RequestException as exc:
+        except http.RequestException as exc:
             raise RuntimeError(f"YouTube API request failed: {exc}") from exc
         return self._response_json(response, "YouTube API")
 

@@ -42,16 +42,22 @@ OLLAMA_PORT = 11435
 _START_FLAG_SECONDS = 300
 
 
-def listening_on(host: str, port: int, timeout: float = 0.25) -> bool:
+def listening_on(host: str, port: int, timeout: float = 0.1) -> bool:
     """Is something accepting connections on ``host:port``?
 
     A connect, not a request: the question "is it up" is answered by the
     handshake, and a hung sidecar that is not completing one is not up. The
-    timeout is the point as much as the connect is: a *closed* loopback port is
-    silently dropped by the Windows firewall, so the OS only reports the
-    refusal after a ~2 s SYN retransmit -- and a full HTTP request against that
-    port waits it out before it can fail. Capping the connect at a quarter
-    second turns "nothing is listening" into a sub-second answer.
+    timeout is the point as much as the connect is: a *closed* loopback port
+    is silently dropped by the Windows firewall, so the OS only reports the
+    refusal after a ~2 s SYN retransmit -- and a full HTTP request against
+    that port waits it out before it can fail. Capping the connect turns
+    "nothing is listening" into a bounded answer.
+
+    The cap is 0.1 s: a sidecar that is listening answers a loopback connect
+    in well under 10 ms -- the timeout is only what a *quiet* port costs --
+    so this was 0.25 s, and that quarter second sat on every startup with a
+    down Ollama (the router probes it before every first token). 0.1 s is
+    still ten times what a live loopback sidecar needs to answer.
     """
     try:
         with socket.create_connection((host, port), timeout=timeout):
