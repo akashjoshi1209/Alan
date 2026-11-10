@@ -2254,5 +2254,45 @@ def _task_detail(task: Any) -> str:
     return "\n".join(lines)
 
 
+@app.command()
+def supervisor(
+    start: bool = typer.Option(False, "--start", help="start the alan runtime under supervision"),
+    stop: bool = typer.Option(False, "--stop", help="stop the supervised alan runtime"),
+    status: bool = typer.Option(False, "--status", help="report supervisor + runtime status"),
+) -> None:
+    """Supervise the Alan Desktop Runtime: start, stop, and auto-restart on crash.
+
+    The supervisor watches the Alan child process and restarts it with
+    exponential backoff if it exits unexpectedly. Only one supervisor may
+    run at a time (PID-file guarded). Status is persisted to
+    ``.alan-supervisor-state.json`` next to the repo root.
+    """
+    from .supervisor import ProcessManager
+
+    mgr = ProcessManager()
+    if not mgr._acquire_lock():
+        console.print("[red]another supervisor instance is already running[/red]")
+        raise typer.Exit(code=1)
+
+    try:
+        if status or not (start or stop):
+            s = mgr.status()
+            console.print(json.dumps(s, indent=2))
+            return
+
+        if stop:
+            mgr.stop_runtime(graceful=True)
+            return
+
+        if start:
+            started = mgr.start_runtime()
+            s = mgr.status()
+            console.print(json.dumps(s, indent=2))
+            raise typer.Exit(code=0 if started else 1)
+
+    finally:
+        mgr._release_lock()
+
+
 if __name__ == "__main__":
     main()
