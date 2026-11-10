@@ -374,6 +374,22 @@ class VisionSettings:
 
 
 @dataclass
+class MulticaSettings:
+    """Multica agent management: delegate tasks to multica-managed agents.
+
+    Multica (github.com/multica-ai/multica) is a workspace where AI coding
+    agents work as teammates. It provides a CLI, an agent daemon, and skill
+    bundles. Alan wraps the multica CLI so you can delegate coding tasks to
+    multica-managed agents from within Alan.
+
+    Requires the multica CLI to be installed:
+        irm https://raw.githubusercontent.com/multica-ai/multica/main/scripts/install.ps1 | iex
+    """
+
+    enabled: bool = True
+
+
+@dataclass
 class BrowserSettings:
     """Where the browser sidecar listens.
 
@@ -653,6 +669,7 @@ class Settings:
     voice: VoiceSettings = field(default_factory=VoiceSettings)
     vibecoder: VibecoderSettings = field(default_factory=VibecoderSettings)
     cua: CUASettings = field(default_factory=CUASettings)
+    multica: MulticaSettings = field(default_factory=MulticaSettings)
     vision: VisionSettings = field(default_factory=VisionSettings)
     ecc: EccSettings = field(default_factory=EccSettings)
     knowledge: KnowledgeSettings = field(default_factory=KnowledgeSettings)

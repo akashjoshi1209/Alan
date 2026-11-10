@@ -43,6 +43,7 @@ from .tools.browser import SidecarBrowser
 from .tools.coding import LocalCoding
 from .tools.cua import CUATools
 from .tools.execution import LocalExecution
+from .tools.multica import MulticaTools
 from .tools.internet import Internet
 from .tools.knowledge import KnowledgeTools
 from .tools.music import MusicTools
@@ -74,6 +75,8 @@ class AlanRuntime:
     browser: BrowserProvider | None = None
     #: Computer-use automation: window inspection, input, media, cursor.
     cua: CUATools | None = None
+    #: Multica agent management: delegate tasks to multica-managed agents.
+    multica: MulticaTools | None = None
     #: Zero-config web backends (Exa + Jina Reader) behind the web.* tools.
     internet: Internet | None = None
     #: The second brain: a local, citable knowledge store. ``None`` when
@@ -647,6 +650,12 @@ def build_runtime(
         else None
     )
 
+    multica_tools = (
+        MulticaTools(settings.multica)
+        if register_tools and settings.multica.enabled
+        else None
+    )
+
     if register_tools:
         registry.register_provider(
             StandardTools(
@@ -659,6 +668,8 @@ def build_runtime(
         )
         if cua_tools is not None:
             registry.register_provider(cua_tools)
+        if multica_tools is not None:
+            registry.register_provider(multica_tools)
         if coding is not None:
             _register_coding_tools(registry, coding)
         vibecoder_note = _register_vibecoder_tools(registry, settings)

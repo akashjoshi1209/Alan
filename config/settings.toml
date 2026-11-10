@@ -281,6 +281,16 @@ enabled = true
 observe = true
 act = false
 
+[multica]
+# Multica agent management: delegate tasks to multica-managed agents.
+# Multica (github.com/multica-ai/multica) is a workspace where AI coding
+# agents work as teammates. Alan wraps the multica CLI so you can delegate
+# coding tasks to multica-managed agents from within Alan.
+#
+# Requires the multica CLI to be installed:
+#   irm https://raw.githubusercontent.com/multica-ai/multica/main/scripts/install.ps1 | iex
+enabled = true
+
 [vision]
 # Vision grounding for CUA desktop automation.
 # Enables cua.click and cua.type_text to locate UI elements by natural language
