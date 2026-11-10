@@ -138,6 +138,32 @@ Write-Host "Installing the Piper CPU engine ..." -ForegroundColor Cyan
 & $py -m pip install piper-tts 2>&1 | Select-Object -Last 4
 if ($LASTEXITCODE -ne 0) { Write-Error "piper-tts install failed."; exit 1 }
 
+# Qwen3-TTS is optional: a 0.6B / 1.7B LLM-based TTS with voice design and
+# cloning, heavier than Piper but far lighter than OmniVoice. Needs torch +
+# transformers + librosa + soundfile in the sidecar interpreter. Torch may
+# already be present if OmniVoice was set up; the CPU index keeps the download
+# to the CPU-only build (~200 MB) on this Intel-HD box.
+$haveTorch = (& $py -c "import torch" 2>$null)
+if (-not $haveTorch) {
+    Write-Host "Installing CPU-only PyTorch for Qwen3-TTS (large; several minutes) ..." -ForegroundColor Cyan
+    & $py -m pip install torch --index-url https://download.pytorch.org/whl/cpu 2>&1 | Select-Object -Last 5
+    if ($LASTEXITCODE -ne 0) { Write-Error "PyTorch install failed."; exit 1 }
+}
+Write-Host "Installing Qwen3-TTS inference dependencies ..." -ForegroundColor Cyan
+& $py -m pip install transformers librosa soundfile 2>&1 | Select-Object -Last 4
+if ($LASTEXITCODE -ne 0) { Write-Error "Qwen3-TTS dependency install failed."; exit 1 }
+
+# Make the local Qwen3-TTS clone importable from the sidecar interpreter by
+# adding it to the ._pth path file (same trick as vendor\OmniVoice).
+$qwenSrc = Join-Path $root 'vendor\Qwen3-TTS'
+if (Test-Path $qwenSrc) {
+    Add-Content -Path $pth -Value $qwenSrc
+    Write-Host "Added vendor\Qwen3-TTS to the sidecar ._pth path." -ForegroundColor Cyan
+} else {
+    Write-Host "vendor\Qwen3-TTS not found; the qwen3 engine will be skipped until it is cloned." -ForegroundColor Yellow
+    Write-Host "  git clone https://github.com/QwenLM/Qwen3-TTS.git vendor\Qwen3-TTS" -ForegroundColor DarkGray
+}
+
 # Prove the inference path imports before declaring success. A missing
 # dependency otherwise surfaces at the operator's first spoken answer, as a
 # sidecar that never becomes ready.
@@ -170,6 +196,21 @@ print("torch     ", torch.__version__)
 print("cuda      ", torch.cuda.is_available())
 '@
 }
+
+# Qwen3-TTS probe: torch + transformers + librosa + soundfile + the local clone.
+if (Test-Path $qwenSrc) {
+    $probe += @'
+
+import torch
+import transformers
+import librosa
+import soundfile
+from qwen_tts.inference.qwen3_tts_model import Qwen3TTSModel
+
+print("qwen3-tts", "importable")
+print("torch     ", torch.__version__)
+'@
+}
 $probe | Set-Content -Path $probeFile -Encoding ascii
 & $py $probeFile
 if ($LASTEXITCODE -ne 0) { Write-Error "The sidecar failed to import; see the output above."; exit 1 }
@@ -179,4 +220,8 @@ Write-Host "Sidecar environment ready." -ForegroundColor Green
 Write-Host "Piper (default): scripts\pull-tts-voice.ps1, then scripts\tts-serve.ps1" -ForegroundColor Green
 if ($haveOmni) {
     Write-Host "OmniVoice (GPU): scripts\pull-tts-model.ps1, then scripts\tts-serve.ps1 -Engine omnivoice" -ForegroundColor Green
+}
+if (Test-Path $qwenSrc) {
+    Write-Host "Qwen3-TTS (CPU/GPU): scripts\tts-serve.ps1 -Engine qwen3" -ForegroundColor Green
+    Write-Host "  Model: $env:TTS_MODEL  (set TTS_MODEL to a different repo id before serving)" -ForegroundColor DarkGray
 }

@@ -17,6 +17,12 @@
 #                      ceiling, but measured RTF > 356 here: ~18 minutes for a
 #                      3-second sentence. Kept for a machine with a GPU; it is
 #                      not usable on this one. See docs\integrations\tts.md.
+#   -Engine qwen3      Qwen3-TTS (0.6B / 1.7B): voice design ("speak like a
+#                      tired librarian") and voice cloning from a reference
+#                      sample. Slower than real time on CPU and several GB of
+#                      RAM; opt-in on a 4 GB box. Requires scripts\setup-tts.ps1
+#                      to have installed torch + transformers + librosa +
+#                      soundfile, and vendor\Qwen3-TTS to be cloned.
 #
 # This is the outbound half of voice. The inbound half is whisper-flow on
 # 8181 -- ADR-003's rule (separate process, separate environment, loopback
@@ -34,7 +40,7 @@
 #   scripts\tts-serve.ps1 -Stop                    -> stop
 #   scripts\tts-serve.ps1 -Status                  -> report health
 param(
-    [ValidateSet('piper', 'omnivoice')]
+    [ValidateSet('piper', 'omnivoice', 'qwen3')]
     [string]$Engine = 'piper',
     #: Piper voice name; empty uses the server's own default (en_US-ryan-medium).
     [string]$Voice = '',
@@ -138,8 +144,24 @@ if ($Engine -eq 'omnivoice') {
     # at the top of src\tts_server.py: CPU fp16 is emulated (so it buys no
     # speed), but it halves the working set, which on 3.9 GB of RAM decides
     # whether the ~1.5 GB of weights stays resident or pages against the disk.
-    if (-not $env:TTS_DTYPE) { $env:TTS_DTYPE = 'float16' }
-    $describe = "model=$($env:TTS_MODEL) dtype=$($env:TTS_DTYPE)"
+    if (-not $env:TTS_DTYPE) { $env:TTS_DTYPE = 'bf16' }
+    $describe = "model=$($env:TTS_MODEL) dtype=$($env:TTS_DTYPE) device=$($env:TTS_DEVICE)"
+} elseif ($Engine -eq 'qwen3') {
+    $server = Join-Path $root 'src\tts_server_qwen3.py'
+    if (-not (Test-Path $server)) {
+        Write-Error "Sidecar server not found at $server."
+        exit 1
+    }
+
+    New-Item -ItemType Directory -Force -Path $stateDir | Out-Null
+
+    $env:TTS_HOST = '127.0.0.1'
+    $env:TTS_PORT = "$port"
+    $env:TTS_MODEL = 'Qwen/Qwen3-TTS-0.6B'
+    $env:TTS_DEVICE = 'cpu'
+    $env:TTS_DTYPE = 'bf16'
+    if (-not $env:TTS_VOICE_DESIGN) { $env:TTS_VOICE_DESIGN = '' }
+    $describe = "model=$($env:TTS_MODEL) dtype=$($env:TTS_DTYPE) device=$($env:TTS_DEVICE)"
 } else {
     $server = Join-Path $root 'src\tts_server_piper.py'
     if (-not (Test-Path $server)) {
