@@ -38,6 +38,9 @@ class JsonMemory(MemoryProvider):
     """JSONL-backed memory, one file per level under ``data/memory``."""
 
     name = "json"
+    #: ``search`` applies this store's own scorer and the shared session
+    #: bonus, so callers must not re-gate (see ``MemoryProvider``).
+    applies_relevance_gate = True
 
     def __init__(self, root: Path | str | None = None) -> None:
         self.root = Path(root) if root else DATA_DIR / "memory"

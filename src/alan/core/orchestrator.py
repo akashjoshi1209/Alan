@@ -145,6 +145,10 @@ _DELEGATE_MARKERS = ("[vibecoder_delegate] ", "[vibecoder_inspect] ")
 class OrchestratorConfig:
     """Tunables for one orchestrator."""
 
+    # Fallback for a hand-built orchestrator only: :meth:`alan.runtime.build_runtime`
+    # and :class:`alan.config.Settings.system_prompt` carry the operating
+    # persona the operator actually configures. Do not grow this default into
+    # a second persona; anything added here must be added there first.
     system_prompt: str = (
         "You are Alan, a helpful, concise AI assistant. Answer clearly and get to the point. If you do not know something, say so plainly."
     )
@@ -604,23 +608,42 @@ class Orchestrator(AgentRuntime):
         then ``context_block``, which searched again -- two round trips per
         turn against cognee, on a store where a search is slow enough to be
         felt.
+
+        ``session_id`` rides along to the search: a ranking hint, never a
+        filter, so "what did we just run?" is answered from this conversation
+        while older items keep competing on their own merits.
         """
         if self.memory is None or not self.config.top_k:
             return "", 0
         if not self.config.auto_recall:
             return "", 0
         try:
-            candidates = self.memory.search(request, top_k=self.config.top_k)
+            candidates = self.memory.search(
+                request, top_k=self.config.top_k, session_id=session_id
+            )
+        except TypeError:
+            # A provider that predates session-aware search. Losing the
+            # ranking hint must never lose the recall itself.
+            try:
+                candidates = self.memory.search(request, top_k=self.config.top_k)
+            except Exception:
+                return "", 0
         except Exception:
             return "", 0
         if not candidates:
             return "", 0
 
         # The backend proposes; this decides. A backend that returns passages
-        # with no overlap with the question must not get to assert them.
-        from ..memory.relevance import gate
+        # with no overlap with the question must not get to assert them --
+        # unless that backend already applies the gate itself, in which case
+        # re-gating would only re-sort its blended ordering away (the trap
+        # ``MemoryProvider.applies_relevance_gate`` documents).
+        if getattr(self.memory, "applies_relevance_gate", False):
+            hits = candidates
+        else:
+            from ..memory.relevance import gate
 
-        hits = gate(request, candidates)
+            hits = gate(request, candidates)
         if not hits:
             self.bus.emit(
                 Events.MEMORY_RETRIEVED,

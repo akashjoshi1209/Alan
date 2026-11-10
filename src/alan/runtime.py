@@ -670,6 +670,11 @@ def build_runtime(
         config=OrchestratorConfig(
             system_prompt=system_prompt,
             top_k=settings.memory.top_k,
+            # The operator's budget is in tokens (an LLM unit); the block is
+            # built in characters, and Lydia prose is roughly 4 chars/token.
+            # The streaming path uses the same conversion, so both Alan
+            # surfaces honor one knob.
+            max_context_chars=settings.memory.max_context_tokens * 4,
             auto_recall=settings.memory.auto_recall,
             auto_remember=settings.memory.auto_remember,
             local_only=settings.permissions.local_only,

@@ -343,6 +343,27 @@ class BackendFallbackNoteTest(unittest.TestCase):
         self.assertIn("local unavailable", note)
         self.assertIn("read-only", note)
 
+    def test_the_operator_context_budget_reaches_the_orchestrator(self) -> None:
+        """``[memory] max_context_tokens`` is the one budget knob; both Alan
+        recall paths must honor it, not fall back to a hard-coded default."""
+        settings = load_settings()
+        settings.memory.backend = "json"
+        settings.memory.max_context_tokens = 300
+        with mock.patch(
+            "alan.runtime.build_memory_provider",
+            return_value=(JsonMemory(None), "ready"),
+        ):
+            runtime = build_runtime(settings, register_tools=False)
+        try:
+            config = runtime.orchestrator.config
+        finally:
+            runtime.close()
+        self.assertEqual(
+            config.max_context_chars,
+            300 * 4,
+            "the token budget converts to characters (~4 chars/token)",
+        )
+
     def test_runtime_names_the_command_to_start_cognee(self) -> None:
         settings = load_settings()
         settings.memory.backend = "cognee"

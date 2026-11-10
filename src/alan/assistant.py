@@ -245,8 +245,24 @@ class Alan:
         if self.memory is not None and self.settings.memory.auto_recall:
             try:
                 context = self.memory.context_block(
-                    text, max_chars=self.settings.memory.max_context_tokens * 4
+                    text,
+                    # Streaming mirrors the orchestrator's recall: the
+                    # operator's top_k, the operator's budget, and the session
+                    # so a just-run tool outranks an older near-duplicate.
+                    top_k=self.settings.memory.top_k,
+                    max_chars=self.settings.memory.max_context_tokens * 4,
+                    session_id=self.session_id,
                 )
+            except TypeError:
+                # The provider predates session-aware recall. Degrade to the
+                # unranked call rather than to no memory at all.
+                try:
+                    context = self.memory.context_block(
+                        text,
+                        max_chars=self.settings.memory.max_context_tokens * 4,
+                    )
+                except Exception:
+                    context = ""
             except Exception:
                 context = ""
 

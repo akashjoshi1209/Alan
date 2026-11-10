@@ -56,6 +56,9 @@ class CogneeProvider(MemoryProvider):
     """Alan's default memory backend (ADR-002)."""
 
     name = "cognee"
+    #: Its ``search`` runs the shared gate and ``rank_sessions`` itself, so a
+    #: caller that re-gated would only re-sort (see ``MemoryProvider``).
+    applies_relevance_gate = True
 
     def __init__(
         self,

@@ -209,6 +209,10 @@ class LocalMemory(MemoryProvider):
     """
 
     name = "local"
+    #: ``search`` blends lexical score, session bonus and vector weight into
+    #: one total and filters zero-overlap candidates itself, so callers must
+    #: not re-gate (see ``MemoryProvider`` and ``context_block`` below).
+    applies_relevance_gate = True
 
     def __init__(
         self,

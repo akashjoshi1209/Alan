@@ -18,6 +18,7 @@ from __future__ import annotations
 import unittest
 
 from alan.interfaces.types import MemoryItem, MemoryLevel
+from alan.interfaces.memory import MemoryProvider, render_block
 from alan.memory.relevance import gate, score, terms
 
 
@@ -165,6 +166,40 @@ class ContextBlockIsGatedTest(unittest.TestCase):
         self.assertEqual(calls["n"], 1, "without hits, exactly one search")
 
 
+class RenderBlockTest(unittest.TestCase):
+    """What reaches the prompt under "Relevant memory".
+
+    ``render_block`` renders once through every recall call site, so this is
+    also where duplicates are dropped: episode stores keep one copy of a fact
+    per session that touched it, and near-identical hits score nearly
+    identically, so what crowd out otherwise-matched facts are exact twins.
+    """
+
+    def test_the_same_fact_renders_once(self):
+        block = render_block([
+            _item("Alan uses the Atlantic timezone"),
+            _item("Alan uses the Atlantic timezone."),   # punctuation differs
+            _item("alan uses the atlantic   timezone"),  # casing and spacing
+        ])
+        self.assertEqual(block.count("Atlantic"), 1)
+
+    def test_dropping_a_duplicate_keeps_the_facts_behind_it(self):
+        three = render_block([
+            _item("uses the Atlantic timezone"),
+            _item("uses the Atlantic timezone"),
+            _item("prefers dark mode"),
+        ])
+        self.assertIn("dark mode", three, "a duplicate must not spend an item slot")
+        self.assertEqual(len(three.splitlines()), 3, "header + two distinct items")
+
+    def test_distinct_items_are_not_deduped(self):
+        block = render_block([
+            _item("Alan uses the Atlantic timezone"),
+            _item("Sam prefers the Atlantic timezone"),
+        ])
+        self.assertEqual(len(block.splitlines()), 3)
+
+
 class _Registry:
     """The minimum surface the orchestrator reads off its registry."""
 
@@ -252,6 +287,114 @@ class OrchestratorRecallTest(unittest.TestCase):
         orch = self._orchestrator([_item("a note about gardening")])
         block, count = orch._recall("what is the capital of France", "tr", None)
         self.assertEqual((block, count), ("", 0))
+
+    def test_the_session_hint_reaches_the_backend(self):
+        """``session_id`` must ride to the search, not stop at the bus event.
+
+        The ranked hint is what makes "what did we just run?" answer from this
+        conversation; a recall that dropped it permanently outranked nothing
+        by session, whatever the store was built to do with it.
+        """
+        seen: dict[str, str | None] = {"sid": "sentinel-never-matches"}
+
+        from alan.core.orchestrator import Orchestrator, OrchestratorConfig
+        from alan.models.router import ModelRouter
+
+        class _M:
+            name = "stub"
+            applies_relevance_gate = False
+
+            def search(self, query, *, top_k=5, levels=None,
+                       min_confidence=0.0, session_id=None):
+                seen["sid"] = session_id
+                return [_item("Paris is the capital of France")]
+
+            def context_block(self, query, *, top_k=5, max_chars=2000, hits=None):
+                return "Paris is the capital of France"
+
+        memory = _M()
+        Orchestrator(
+            ModelRouter(), _Registry(memory), memory=memory,
+            gate=_AllowedGate(), config=OrchestratorConfig(top_k=5),
+        )._recall("what is the capital of France", "tr", "sess-42")
+        self.assertEqual(seen["sid"], "sess-42")
+
+        # A session-unaware backend (TypeError on the extra keyword) must
+        # lose the hint, not the recall.
+        class _Old:
+            name = "old"
+            applies_relevance_gate = False
+
+            def search(self, query, *, top_k=5, levels=None, min_confidence=0.0):
+                return [_item("Paris is the capital of France")]
+
+            def context_block(self, query, *, top_k=5, max_chars=2000, hits=None):
+                return "Paris is the capital of France"
+
+        old = _Old()
+        Orchestrator(
+            ModelRouter(), _Registry(old), memory=old,
+            gate=_AllowedGate(), config=OrchestratorConfig(top_k=5),
+        )._recall("what is the capital of France", "tr", "sess-42")
+
+    def test_a_self_gated_backend_keeps_its_own_ordering(self):
+        """A backend that applies the gate itself must not be re-gated.
+
+        The store blends lexical score, session bonus and vector weight into
+        one number; ``gate`` re-sorts by the lexical score alone, so the pair
+        below would silently swap and the conversation would read last week's
+        episode before the thing done seconds ago. Same shape as the store's
+        own ``context_block`` regression test, one frame up.
+        """
+        from alan.core.orchestrator import Orchestrator, OrchestratorConfig
+        from alan.models.router import ModelRouter
+
+        first = _item("now run the build on stage b")
+        second = _item("run the build now")
+        # Precondition: pure lexical gating would put the durable note first
+        # (the phrase bonus), while the store's blended score kept the
+        # session item ahead of it.
+        from alan.memory.relevance import gate
+
+        self.assertEqual(
+            [i.content for i in gate("run the build now", [first, second])],
+            [second.content, first.content],
+        )
+
+        class _M:
+            name = "stub"
+            applies_relevance_gate = True
+
+            def search(self, query, *, top_k=5, levels=None, min_confidence=0.0):
+                return [first, second]
+
+            def context_block(self, query, *, top_k=5, max_chars=2000, hits=None):
+                return "\n".join(i.content for i in hits)
+
+        memory = _M()
+        orch = Orchestrator(
+            ModelRouter(), _Registry(memory), memory=memory,
+            gate=_AllowedGate(), config=OrchestratorConfig(top_k=2),
+        )
+        block, _count = orch._recall("run the build now", "tr", "s1")
+        self.assertLess(
+            block.index("stage"),
+            block.index("run the build now"),
+            "the store's blended order must survive to the prompt",
+        )
+
+    def test_the_flag_defaults_to_false_so_unknown_backends_still_gated(self):
+        """A backend that says nothing declares itself un-gated -- safe default."""
+        self.assertFalse(
+            MemoryProvider.applies_relevance_gate,
+            "the safe default is 'gate it', not 'trust it'",
+        )
+        orch = self._orchestrator([
+            _item("Paris is the capital of France"),
+            _item("cognee latency probe: browser sidecar on port 8022"),
+        ])
+        block, count = orch._recall("what is the capital of France", "tr", None)
+        self.assertEqual(count, 1, "the un-gated backend must still be gated")
 
 
 if __name__ == "__main__":

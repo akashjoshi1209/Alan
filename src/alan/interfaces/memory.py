@@ -12,6 +12,7 @@ orchestrator. A provider stores and retrieves; it does not promote.
 
 from __future__ import annotations
 
+import re
 from abc import ABC, abstractmethod
 from typing import Sequence
 
@@ -30,6 +31,17 @@ class MemoryProvider(ABC):
     """Persistent, retrievable memory for Alan."""
 
     name: str = "memory"
+
+    #: Whether ``search`` already filters and orders its own results against
+    #: the query (the relevance gate, the session bonus, a vector weight).
+    #: Callers that were going to re-apply :func:`alan.memory.relevance.gate`
+    #: must skip it for such a backend: re-sorting a blended ordering by the
+    #: gate's pure lexical score silently discards everything else the backend
+    #: measured. See :meth:`LocalStore.context_block` for that bug worked at
+    #: the store level -- this attribute is the switch that keeps it from
+    #: being reintroduced by every caller up the line. ``False`` is the safe
+    #: default: an unknown provider is still gated before it reaches a prompt.
+    applies_relevance_gate: bool = False
 
     # -- lifecycle -----------------------------------------------------
     def available(self) -> tuple[bool, str]:
@@ -128,13 +140,14 @@ class MemoryProvider(ABC):
         every turn against a graph store -- two round trips per question.
 
         Whatever the backend returns is put through the relevance gate before
-        being rendered. A semantic backend is good at choosing candidates and
+        being rendered -- unless the backend declares that it already did
+        that (:attr:`applies_relevance_gate`), in which case re-gating would
+        only re-sort. A semantic backend is good at choosing candidates and
         was measured returning the same items for unrelated questions, so the
         gate -- not the backend's ordering -- decides what is asserted as
-        memory. See :mod:`alan.memory.relevance`.
+        memory; backends that disagree implement the gate themselves.
+        See :mod:`alan.memory.relevance`.
         """
-        from ..memory.relevance import gate
-
         if hits is None:
             try:
                 hits = self.search(query, top_k=top_k, session_id=session_id)
@@ -149,19 +162,48 @@ class MemoryProvider(ABC):
                 return ""
             except Exception:
                 return ""
+        if self.applies_relevance_gate:
+            return render_block(hits, max_chars=max_chars)
+        from ..memory.relevance import gate
+
         return render_block(gate(query, hits), max_chars=max_chars)
 
 
+_TOKEN = re.compile(r"[a-z0-9]+")
+
+
+def _normalized(text: str) -> str:
+    """Insensitive to casing, spacing and punctuation: the token stream only.
+
+    Token-based rather than ``.lower().split()`` because "same fact, one has
+    a trailing period" is the common case -- the token rule matches what
+    :mod:`alan.memory.relevance` considers meaningful anyway.
+    """
+    return " ".join(_TOKEN.findall(text.lower()))
+
+
 def render_block(items: Sequence[MemoryItem], *, max_chars: int = 2000) -> str:
-    """Render recalled items as a compact, labelled prompt block."""
+    """Render recalled items as a compact, labelled prompt block.
+
+    Duplicate content is rendered once. Episode stores accumulate the same
+    fact under every session that touched it, and near-identical hits score
+    nearly identically, so without this the block spends most of its budget
+    repeating one memory -- the model then cites it five times in one reply
+    and the distinct facts that also matched never make it in.
+    """
     if not items:
         return ""
     lines: list[str] = []
+    seen: set[str] = set()
     used = 0
     for item in items:
         text = item.content.strip()
         if not text:
             continue
+        key = _normalized(text)
+        if key in seen:
+            continue
+        seen.add(key)
         line = f"- ({item.level}) {text}"
         if used + len(line) > max_chars:
             break
