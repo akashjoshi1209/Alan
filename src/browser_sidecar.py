@@ -720,6 +720,21 @@ async def _get_session() -> Any:
             # this whole block, so the browser is never even retried.
             _SESSION = None
             raise
+        # In music mode the visible Chrome window should open on YouTube
+        # Music, not about:blank. Navigate once the session is up; the page
+        # is retained across restarts so the operator's sign-in persists.
+        if _music_playback_enabled():
+            try:
+                page = await _SESSION.get_current_page()
+                if page is not None:
+                    await asyncio.wait_for(
+                        page.goto("https://music.youtube.com"), timeout=20.0
+                    )
+            except Exception as exc:  # noqa: BLE001 - nav failure is not fatal
+                print(
+                    f"[sidecar] could not navigate to YouTube Music on "
+                    f"session start: {exc}", flush=True
+                )
         print(f"[sidecar] browser session started (profile {profile})", flush=True)
     return _SESSION
 
