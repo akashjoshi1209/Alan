@@ -153,9 +153,31 @@ class TestMusicTools(unittest.TestCase):
             "play music which suits my persona without me choosing any"
         )
         self.assertTrue(result["playing"])
+        # Top-rated favorite plays first; taste notes come as later tracks.
         self.assertIn("anuv jain", result["query"])
-        self.assertIn("energetic", result["query"])
         self.browser.play_music.assert_called_once()
+
+    def test_disliked_items_are_excluded_from_queue_seeds(self) -> None:
+        """Disliked artists/genres never appear as queue search queries."""
+        profile = self.tools._load()
+        profile["taste_test_step"] = 4
+        profile["artists"] = ["anuv jain", "disliked artist"]
+        profile["genres"] = ["jazz", "disliked genre"]
+        profile["ratings"] = {"anuv jain": 5, "disliked artist": 1}
+        profile["dislikes"] = ["disliked artist", "disliked genre"]
+        self.tools._save(profile)
+
+        with mock.patch.object(self.browser, "play_music", return_value=BrowserResult(
+            ok=True, title="A good track",
+            url="https://music.youtube.com/watch?v=abc123",
+            data={"playing": True},
+        )) as play_music:
+            result = self.tools._do_play("play music")
+
+        self.assertTrue(result["playing"])
+        query = play_music.call_args.args[0]
+        self.assertNotIn("disliked artist", query)
+        self.assertNotIn("disliked genre", query)
 
     def test_autoplay_fails_clearly_without_browser_sidecar(self) -> None:
         tools = MusicTools(MusicSettings(profile_path=str(self.profile)))

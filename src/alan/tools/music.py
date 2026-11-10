@@ -196,45 +196,68 @@ class MusicTools(ToolProvider):
             return self._session_state(profile)
 
     def _build_queue(self, profile: dict[str, Any]) -> list[dict[str, str]]:
-        """Build a rotating queue of taste-matched candidates.
+        """Build a queue that plays what the user likes first.
 
-        Each entry is {title, url, artist, genre, mood}. We rotate through the
-        user's artists/genres so a session never fixates on a single corner;
-        the session mood (set once at session start) biases the order.
-        Taste notes (free-form examples from the taste test) are folded into
-        the first few seeds so a personalized pick actually reflects them.
+        Seeds are ordered by rating: highly-rated artists/genres lead the
+        queue so the first tracks played are known favorites. Permanently
+        disliked items are excluded entirely. Taste notes are used as their
+        own targeted seeds instead of being mashed into one broad query.
         """
-        artists = [a for a in profile.get("artists", []) if a.strip()]
-        genres = [g for g in profile.get("genres", []) if g.strip()]
+        ratings = profile.get("ratings", {}) or {}
+        dislikes = [
+            d.strip().lower() for d in profile.get("dislikes", []) if d.strip()
+        ]
+
+        def _score(item: str) -> int:
+            """Higher rating sorts first; disliked items sort last (dropped)."""
+            key = item.strip().lower()
+            if key in dislikes:
+                return -1
+            return int(ratings.get(item, 0) or 0)
+
+        artists = [
+            a for a in profile.get("artists", [])
+            if a.strip() and a.strip().lower() not in dislikes
+        ]
+        genres = [
+            g for g in profile.get("genres", [])
+            if g.strip() and g.strip().lower() not in dislikes
+        ]
         moods = [m for m in profile.get("moods", []) if m.strip()]
         taste_notes = [
             n for n in profile.get("taste_notes", []) if n.strip()
         ]
         session_mood = profile.get("session_mood") or (moods[0] if moods else "")
 
+        # Sort by rating so known favorites play first.
+        artists.sort(key=_score, reverse=True)
+        genres.sort(key=_score, reverse=True)
+
         seeds: list[str] = []
-        # The first seed combines artists + genres + moods + taste notes so a
-        # personalized start leans on everything the profile knows at once;
-        # later seeds rotate through single corners so the session never
-        # fixates.
-        if artists or genres or moods or taste_notes:
+        # First seed: top-rated artists + genres + mood only -- no mashing of
+        # everything into one broad query that returns random results.
+        if artists or genres or moods:
             first = " ".join(
                 x
                 for x in (
-                    ", ".join(artists[:3]),
-                    ", ".join(genres[:3]),
-                    ", ".join(taste_notes[:2]),
+                    ", ".join(artists[:2]),
+                    ", ".join(genres[:2]),
                     session_mood,
                 )
                 if x
             )
-            seeds.insert(0, first)
-        # Additional taste notes as their own seeds (they carry the user's
-        # own words about what they like, e.g. "energetic && relaxed").
-        for note in taste_notes[:3]:
+            seeds.append(first)
+        # Each remaining artist and genre gets its own targeted seed, in
+        # rating order, so the queue plays one favorite at a time.
+        for a in artists[2:]:
+            seeds.append(a)
+        for g in genres[2:]:
+            seeds.append(g)
+        # Taste notes as individual seeds (the user's own words).
+        for note in taste_notes[:4]:
             if note not in seeds:
                 seeds.append(note)
-        # Rotate: one artist, one genre, one mood per round, repeating.
+        # Rotating combos for discovery after the favorites are exhausted.
         rounds = max(len(artists), len(genres), len(moods), 1)
         for i in range(rounds):
             a = artists[i % len(artists)] if artists else ""
@@ -247,12 +270,12 @@ class MusicTools(ToolProvider):
             seeds = ["personalized music"]
 
         soft_avoid = profile.get("soft_avoid", {})
-        now = datetime.now(timezone.utc)
         queue: list[dict[str, str]] = []
         for seed in seeds[:12]:
             query = seed
+            # Apply soft-avoided terms as negative search terms so they don't
+            # come up within the window.
             if soft_avoid:
-                # Skip items soft-avoided within the window.
                 avoid_terms = [
                     item for item, meta in soft_avoid.items()
                     if isinstance(meta, dict)
