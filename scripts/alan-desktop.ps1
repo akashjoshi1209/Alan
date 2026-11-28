@@ -167,6 +167,10 @@ function Test-AlanAudioIdentity {
     return ($exeOk -and $cmdOk)
 }
 
+# Both TTS engines share the 8182 wire protocol and run under env\tts\python.
+# The launcher starts Piper, but an already-running OmniVoice server is just as
+# much Alan's service. Rejecting it used to abort the desktop launch with
+# "unsafe service ownership" even though /ready reported a loaded model.
 function Test-AlanPiperIdentity {
     param(
         [AllowNull()][object]$Identity,
@@ -176,14 +180,22 @@ function Test-AlanPiperIdentity {
         return $false
     }
     $expectedExe = ConvertTo-AlanAbsolutePath (Join-Path $Root 'env\tts\python\python.exe')
-    $expectedScript = ConvertTo-AlanAbsolutePath (Join-Path $Root 'src\tts_server_piper.py')
+    $expectedScripts = @(
+        (ConvertTo-AlanAbsolutePath (Join-Path $Root 'src\tts_server_piper.py')),
+        (ConvertTo-AlanAbsolutePath (Join-Path $Root 'src\tts_server.py'))
+    )
     $exeOk = [string]::Equals(
         [string]$Identity.ExecutablePath, $expectedExe, [StringComparison]::OrdinalIgnoreCase
     )
-    $cmdOk = (-not [string]::IsNullOrWhiteSpace([string]$Identity.CommandLine)) -and
-        ([string]$Identity.CommandLine).IndexOf(
-            $expectedScript, [StringComparison]::OrdinalIgnoreCase
-        ) -ge 0
+    $command = [string]$Identity.CommandLine
+    $cmdOk = -not [string]::IsNullOrWhiteSpace($command)
+    if ($cmdOk) {
+        $cmdOk = @(
+            $expectedScripts | Where-Object {
+                $command.IndexOf([string]$_, [StringComparison]::OrdinalIgnoreCase) -ge 0
+            }
+        ).Count -gt 0
+    }
     return ($exeOk -and $cmdOk)
 }
 
@@ -342,6 +354,34 @@ function Close-AlanLauncherJob {
 function Get-AlanAudioTokenPath {
     param([string]$Root = (Get-AlanLauncherRoot))
     return Join-Path $Root 'data\audio-sidecar.token'
+}
+
+function Test-AlanAudioTokenFile {
+    param([string]$Root = (Get-AlanLauncherRoot))
+    $tokenPath = Get-AlanAudioTokenPath -Root $Root
+    if (-not (Test-Path -LiteralPath $tokenPath)) { return $false }
+    try {
+        $token = [System.IO.File]::ReadAllText($tokenPath, [System.Text.Encoding]::UTF8).Trim()
+    } catch {
+        return $false
+    }
+    return -not [string]::IsNullOrWhiteSpace($token)
+}
+
+# A verified Alan sidecar can still be unusable if its token file was deleted
+# or written under a different ALAN_HOME. In that case no client can complete
+# the mandatory hello handshake, so the launcher must replace that sidecar
+# instead of waiting for a handshake that can never succeed.
+function Get-AlanAudioReuseDecision {
+    param(
+        [AllowNull()][object]$Identity,
+        [Parameter(Mandatory = $true)][bool]$TokenPresent,
+        [string]$Root = (Get-AlanLauncherRoot)
+    )
+    if ($null -eq $Identity) { return 'start' }
+    if (-not (Test-AlanAudioIdentity -Identity $Identity -Root $Root)) { return 'unrelated' }
+    if (-not $TokenPresent) { return 'restart' }
+    return 'reuse'
 }
 
 function Test-AlanWebSocketResponse {
@@ -683,6 +723,29 @@ function Stop-AlanManagedProcess {
     }
 }
 
+function Stop-AlanStaleAudioService {
+    param(
+        [Parameter(Mandatory = $true)][object]$Identity,
+        [Parameter(Mandatory = $true)][int]$Port,
+        [string]$Root = (Get-AlanLauncherRoot)
+    )
+    # Recheck the port owner immediately before stopping it. A PID alone is
+    # never sufficient authority to terminate a process.
+    $current = Get-AlanServiceIdentityForPort -Port $Port -Root $Root
+    if (-not (Test-AlanProcessIdentityMatch -Expected $Identity -Actual $current)) {
+        throw 'stale audio sidecar identity changed before replacement'
+    }
+    if (-not (Test-AlanAudioIdentity -Identity $current -Root $Root)) {
+        throw 'refusing to replace audio port owner that is no longer a verified sidecar'
+    }
+    $record = New-AlanManagedRecord -Kind 'audio-sidecar-stale' -CleanupOrder 3 -Process $null -Identity $current
+    Stop-AlanManagedProcess -Record $record -Root $Root
+    $after = Get-AlanServiceIdentityForPort -Port $Port -Root $Root
+    if ($null -ne $after) {
+        throw ("stale audio sidecar still owns port {0} after replacement stop" -f $Port)
+    }
+}
+
 function Stop-AlanManagedRecords {
     param(
         [Parameter(Mandatory = $true)][object[]]$Records,
@@ -803,7 +866,16 @@ function Invoke-AlanDesktopLauncher {
         Write-AlanLauncherLog -Message ("port plan: {0}" -f $plan.Reason) -Root $root
         if (-not $plan.Safe) { throw ("unsafe service ownership: " + $plan.Reason) }
 
-        if ($plan.Audio -eq 'start') {
+        $audioDecision = Get-AlanAudioReuseDecision `
+            -Identity $audioIdentity `
+            -TokenPresent (Test-AlanAudioTokenFile -Root $root) `
+            -Root $root
+        if ($audioDecision -eq 'restart') {
+            Write-AlanLauncherLog -Message ("replacing unusable Audio I/O sidecar pid={0}: auth token file missing or empty" -f $audioIdentity.ProcessId) -Root $root
+            Stop-AlanStaleAudioService -Identity $audioIdentity -Port $AudioPort -Root $root
+        }
+
+        if ($audioDecision -ne 'reuse') {
             Write-AlanLauncherLog -Message 'starting Audio I/O sidecar' -Root $root
             $wrapper = Start-AlanAudioService -Port $AudioPort -Job $job -Root $root
             $managed += $wrapper

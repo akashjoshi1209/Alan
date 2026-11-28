@@ -24,6 +24,7 @@ $script:AlanPolls = 0
 $script:AlanExitAfter = 2
 $script:AudioReady = $true
 $script:PiperReady = $true
+$script:AudioTokenPresent = $true
 $script:Scenario = $Scenario
 
 function New-FakeIdentity {
@@ -63,6 +64,14 @@ function Get-FakePiperIdentity {
         -Cmd ('"{0}" -u {1}' -f (Join-Path $root 'env\tts\python\python.exe'), (Join-Path $root 'src\tts_server_piper.py'))
 }
 
+function Get-FakeOmniVoiceIdentity {
+    param([int]$ProcId = 9211, [string]$Creation = '2026-01-01T00:00:00Z')
+    $root = Get-AlanLauncherRoot
+    return New-FakeIdentity -ProcId $ProcId -Creation $Creation `
+        -Exe (Join-Path $root 'env\tts\python\python.exe') `
+        -Cmd ('"{0}" {1}' -f (Join-Path $root 'env\tts\python\python.exe'), (Join-Path $root 'src\tts_server.py'))
+}
+
 function Get-FakeUnrelatedIdentity {
     param([int]$ProcId = 9999)
     return New-FakeIdentity -ProcId $ProcId -Exe 'C:\Windows\System32\notepad.exe' -Cmd 'notepad.exe'
@@ -71,15 +80,21 @@ function Get-FakeUnrelatedIdentity {
 if ($Scenario -eq 'decision') {
     $audio = Get-FakeAudioIdentity
     $piper = Get-FakePiperIdentity
+    $omnivoice = Get-FakeOmniVoiceIdentity
     $unrelated = Get-FakeUnrelatedIdentity
     $ambiguous = New-FakeIdentity -ProcId 9998 -Exe '' -Cmd '' -AmbiguousValue $true -Reason 'two listeners'
     $root = Get-AlanLauncherRoot
 
     $planNone = Get-AlanLauncherPlan -AudioIdentity $null -PiperIdentity $null -Root $root
     $planReuse = Get-AlanLauncherPlan -AudioIdentity $audio -PiperIdentity $piper -Root $root
+    $planReuseOmniVoice = Get-AlanLauncherPlan -AudioIdentity $audio -PiperIdentity $omnivoice -Root $root
     $planBadAudio = Get-AlanLauncherPlan -AudioIdentity $unrelated -PiperIdentity $null -Root $root
     $planBadPiper = Get-AlanLauncherPlan -AudioIdentity $null -PiperIdentity $unrelated -Root $root
     $planAmbiguous = Get-AlanLauncherPlan -AudioIdentity $ambiguous -PiperIdentity $null -Root $root
+
+    $audioReuse = Get-AlanAudioReuseDecision -Identity $audio -TokenPresent $true -Root $root
+    $audioRestart = Get-AlanAudioReuseDecision -Identity $audio -TokenPresent $false -Root $root
+    $audioUnrelated = Get-AlanAudioReuseDecision -Identity $unrelated -TokenPresent $true -Root $root
 
     $reusedPid = Test-AlanProcessIdentityMatch -Expected $audio `
         -Actual (Get-FakeAudioIdentity -ProcId $audio.ProcessId -Creation '1999-01-01T00:00:00Z')
@@ -89,9 +104,13 @@ if ($Scenario -eq 'decision') {
     [pscustomobject]@{
         plan_none       = '{0}/{1}/{2}' -f $planNone.Audio, $planNone.Piper, $planNone.Safe
         plan_reuse      = '{0}/{1}/{2}' -f $planReuse.Audio, $planReuse.Piper, $planReuse.Safe
+        plan_reuse_omnivoice = '{0}/{1}/{2}' -f $planReuseOmniVoice.Audio, $planReuseOmniVoice.Piper, $planReuseOmniVoice.Safe
         plan_bad_audio  = '{0}/{1}/{2}' -f $planBadAudio.Audio, $planBadAudio.Piper, $planBadAudio.Safe
         plan_bad_piper  = '{0}/{1}/{2}' -f $planBadPiper.Audio, $planBadPiper.Piper, $planBadPiper.Safe
         plan_ambiguous  = '{0}/{1}/{2}' -f $planAmbiguous.Audio, $planAmbiguous.Piper, $planAmbiguous.Safe
+        audio_reuse     = $audioReuse
+        audio_restart   = $audioRestart
+        audio_unrelated = $audioUnrelated
         reused_pid      = $reusedPid
         same_identity   = $sameIdentity
         shutdown_owned  = Get-AlanShutdownDecision -Owned $true
@@ -130,6 +149,12 @@ function Test-AlanCancelRequested {
     return $false
 }
 function Start-Sleep { param([int]$Milliseconds = 0, [int]$Seconds = 0) }
+
+function Test-AlanAudioTokenFile {
+    param([string]$Root = '')
+    $script:Calls.Add('token:audio:' + $script:AudioTokenPresent)
+    return $script:AudioTokenPresent
+}
 
 function Test-AlanAudioReady {
     param([int]$Port, [int]$TimeoutSeconds, [string]$Root = '')
@@ -202,7 +227,7 @@ function Stop-AlanManagedProcess {
     $script:Stops.Add([string]$Record.Kind)
     $script:Running[$procId] = $false
     if ($Record.Kind -eq 'piper') { $script:PortState[8182] = $null }
-    if ($Record.Kind -eq 'audio-sidecar') { $script:PortState[8183] = $null }
+    if ($Record.Kind -like 'audio-sidecar*') { $script:PortState[8183] = $null }
 }
 
 function Send-AlanWebSocketJson {
@@ -269,6 +294,14 @@ switch ($Scenario) {
     'reuse-both' {
         $script:PortState[8183] = Get-FakeAudioIdentity
         $script:PortState[8182] = Get-FakePiperIdentity
+    }
+    'reuse-omnivoice' {
+        $script:PortState[8183] = Get-FakeAudioIdentity
+        $script:PortState[8182] = Get-FakeOmniVoiceIdentity
+    }
+    'stale-audio' {
+        $script:PortState[8183] = Get-FakeAudioIdentity
+        $script:AudioTokenPresent = $false
     }
     'only-piper' { $script:PortState[8182] = Get-FakePiperIdentity }
     'only-audio' { $script:PortState[8183] = Get-FakeAudioIdentity }

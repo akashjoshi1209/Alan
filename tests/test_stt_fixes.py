@@ -340,5 +340,29 @@ class ExistingScriptReferenceTests(unittest.TestCase):
                 self.assertIn(name, scripts, f"{path.name} references {reference}")
 
 
+class WhisperServeModelTests(unittest.TestCase):
+    """The sidecar's preloaded model must follow config\\settings.toml."""
+
+    def test_whisper_serve_exports_configured_model_before_start(self):
+        root = Path(__file__).resolve().parents[1]
+        text = (root / "scripts" / "whisper-serve.ps1").read_text(
+            encoding="utf-8", errors="replace"
+        )
+        assignment = "$env:WF_MODEL ="
+        start = "$proc = [System.Diagnostics.Process]::Start($startInfo)"
+        self.assertIn("settings.toml", text)
+        self.assertIn(assignment, text)
+        self.assertLess(text.index(assignment), text.index(start))
+
+    def test_whisper_serve_waits_for_its_own_listener(self):
+        root = Path(__file__).resolve().parents[1]
+        text = (root / "scripts" / "whisper-serve.ps1").read_text(
+            encoding="utf-8", errors="replace"
+        )
+        self.assertIn("function Get-ListeningPids", text)
+        self.assertIn("[int]::TryParse", text)
+        self.assertIn("currentPids[0] -eq [int]$proc.Id", text)
+
+
 if __name__ == "__main__":
     unittest.main()

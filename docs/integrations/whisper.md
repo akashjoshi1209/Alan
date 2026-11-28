@@ -70,13 +70,14 @@ that one at startup. Both measured on this machine (4 GB RAM, CPU-only):
 | `tiny.en.pt` | 72 MB | English only | ~150 MB | 3.3 s |
 | `small.pt` | 461 MB | 99 (auto-detects) | ~930 MB | 12.8 s |
 
-`tiny.en.pt` is what `config\settings.toml` selects — fast on this box.
-`small.pt` is noticeably better on names and noise, at about 4× the
-transcription time and a **70 s one-time load when the sidecar starts** (this
-box has 3.9 GB of RAM total; expect ~380 MB left after both are loaded). To
-change models, place another `*.pt` in
-`vendor\whisper-flow\whisperflow\models`, set `[voice] model`, and restart
-the sidecar; `base.pt` is the middle ground.
+`small.pt` is what `config\settings.toml` selects. It is noticeably better on
+names and noise, at about 4× the transcription time and a **70 s one-time load
+when the sidecar starts** (this box has 3.9 GB of RAM total; expect ~380 MB left
+after both are loaded). The recorder's model-aware final drain waits for the
+slower finalisation, so the result is not cut off. `tiny.en.pt` is the faster
+English-only alternative; `base.pt` is the middle ground. To change models,
+place another `*.pt` in `vendor\whisper-flow\whisperflow\models`, set
+`[voice] model`, and restart the sidecar.
 
 ## Settings
 
@@ -84,7 +85,7 @@ the sidecar; `base.pt` is the middle ground.
 |---|---|---|
 | `enabled` | `false` in code, `true` here | `alan voice` refuses without it |
 | `base_url` | `http://127.0.0.1:8181` | loopback only |
-| `model` | `tiny.en.pt` | must be in `GET /ready`'s `models`; the sidecar preloads this one at startup |
+| `model` | `small.pt` | must be in `GET /ready`'s `models`; the sidecar preloads this one at startup |
 | `language` | empty | empty = auto-detect (needs a multilingual model); set `en`, `hi`, ... to force |
 | `prompt` | empty | vocabulary hint (Whisper's `initial_prompt`) |
 | `silence_ms` | `1200` | end of a turn, once speech has been heard (clamped 200–10000) |

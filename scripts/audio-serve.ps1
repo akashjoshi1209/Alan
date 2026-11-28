@@ -149,6 +149,10 @@ $startInfo.RedirectStandardError = $false
 $startInfo.CreateNoWindow = $true
 $env:AUDIO_PORT = $Port
 $env:AUDIO_HOST = "127.0.0.1"
+# audio_sidecar.py writes its auth token under ALAN_HOME (falling back to the
+# process working directory). Pin it to this repository so the token always
+# lands where alan-desktop.ps1 and the desktop client look for it.
+$env:ALAN_HOME = $alanHome
 
 $proc = [System.Diagnostics.Process]::Start($startInfo)
 if ($null -eq $proc) {

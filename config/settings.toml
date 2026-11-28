@@ -344,12 +344,15 @@ enabled = true
 
 # Voice (input via whisper-flow on 8181, output via a TTS sidecar on 8182).
 # Both halves are enabled: push-to-talk capture reaches the whisper sidecar on
-# 8181, and completed assistant replies are spoken through OmniVoice on 8182.
+# 8181, and completed assistant replies are spoken through the TTS sidecar on
+# 8182 (Piper by default; an already-running OmniVoice server is reused).
 [voice]
 # Voice input via whisper-flow sidecar on port 8181. Enabled so Alan can hear you.
 enabled = true
 # Whisper model shipped in vendor\whisper-flow\whisperflow\models.
-model = "tiny.en.pt"
+# small.pt is slower to finalise than tiny.en.pt but materially more accurate;
+# the recorder's model-aware final drain already waits long enough for it.
+model = "small.pt"
 # Where the sidecar answers (loopback only).
 base_url = "http://127.0.0.1:8181"
 timeout = 3.0

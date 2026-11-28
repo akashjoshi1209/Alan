@@ -51,6 +51,7 @@ def test_decision_matrix_and_pid_reuse_guard() -> None:
 
     assert data["plan_none"] == "start/start/True"
     assert data["plan_reuse"] == "reuse/reuse/True"
+    assert data["plan_reuse_omnivoice"] == "reuse/reuse/True"
     assert data["plan_bad_audio"] == "unrelated/start/False"
     assert data["plan_bad_piper"] == "start/unrelated/False"
     assert data["plan_ambiguous"] == "unrelated/start/False"
@@ -60,6 +61,9 @@ def test_decision_matrix_and_pid_reuse_guard() -> None:
     assert data["shutdown_other"] == "skip"
     assert data["cleanup_failed"] == "True/True/True"
     assert data["cleanup_normal"] == "False/True/True"
+    assert data["audio_reuse"] == "reuse"
+    assert data["audio_restart"] == "restart"
+    assert data["audio_unrelated"] == "unrelated"
 
 
 @pytest.mark.parametrize(
@@ -76,6 +80,18 @@ def test_decision_matrix_and_pid_reuse_guard() -> None:
             True,
             ["alan"],
             ["alan"],
+        ),
+        (
+            "reuse-omnivoice",
+            True,
+            ["alan"],
+            ["alan"],
+        ),
+        (
+            "stale-audio",
+            True,
+            ["audio-wrapper", "piper", "alan"],
+            ["audio-sidecar-stale", "alan", "audio-sidecar", "piper", "audio-wrapper"],
         ),
         (
             "only-piper",
@@ -150,6 +166,17 @@ def test_lifecycle_scenarios(
         assert "assert:8182" in data["calls"]
     # No test may fall through to a real process-termination cmdlet.
     assert not any("Stop-Process" in call for call in data["calls"])
+
+
+def test_audio_serve_pins_alan_home_before_start() -> None:
+    """The audio sidecar token path must not depend on an inherited ALAN_HOME."""
+    script = Path(__file__).parents[1] / "scripts" / "audio-serve.ps1"
+    text = script.read_text(encoding="utf-8")
+
+    assignment = "$env:ALAN_HOME = $alanHome"
+    start = "$proc = [System.Diagnostics.Process]::Start($startInfo)"
+    assert assignment in text
+    assert text.index(assignment) < text.index(start)
 
 
 def test_unrelated_owner_is_never_started_or_stopped() -> None:
