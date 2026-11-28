@@ -24,12 +24,12 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-# Piper voice chosen for live talkback: the high-quality Lessac model sounds
-# markedly less flat than ryan-medium while still synthesising in ~0.5s here.
-# The launcher owns this choice so both a fresh start and a relaunch after a
-# voice change end up on the same voice.
-$script:AlanTtsVoice = 'en_US-lessac-high'
-$script:AlanTtsLengthScale = '1.0'
+# Piper voice chosen for live talkback: Joe is a clean, unmistakably male
+# narrator with a steadier delivery than the high-tier voices, which matters
+# when Alan reads replies for hours. The launcher owns this choice so both a
+# fresh start and a relaunch after a voice change end up on the same voice.
+$script:AlanTtsVoice = 'en_US-joe-medium'
+$script:AlanTtsLengthScale = '1.05'
 $script:AlanTtsNoiseScale = '0.667'
 $script:AlanTtsNoiseWidth = '0.8'
 

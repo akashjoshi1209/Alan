@@ -45,7 +45,7 @@ Piper, the default:
 
 ```powershell
 scripts\setup-tts.ps1           # builds env\tts\python, installs piper-tts
-scripts\pull-tts-voice.ps1      # downloads en_US-ryan-medium (~60 MB)
+scripts\pull-tts-voice.ps1      # downloads en_US-joe-medium (~60 MB)
 scripts\tts-serve.ps1           # load it and listen on 8182
 ```
 
@@ -241,18 +241,27 @@ One ~7-second utterance (~115 characters), per voice, load once then warm:
 
 | Voice | Generation | Audio | RTF |
 |---|---|---|---|
-| `en_US-ryan-medium` (default) | 1.41 s | 6.54 s | **0.22** |
-| `en_US-joe-medium` | 1.43 s | 7.05 s | 0.20 |
+| `en_US-joe-medium` (default) | 1.43 s | 7.05 s | 0.20 |
+| `en_US-ryan-medium` | 1.41 s | 6.54 s | **0.22** |
 | `en_US-hfc_female-medium` | 1.42 s | 7.27 s | 0.20 |
 | `en_US-lessac-medium` | 1.39 s | 7.17 s | 0.19 |
 | `en_US-amy-medium` | 1.68 s | 8.93 s | 0.19 |
 | `en_GB-alba-medium` | 1.69 s | 7.96 s | 0.21 |
 
 Roughly **5× faster than real time**, so a reply is *shorter* arriving than it
-is to listen to. The `-high` voices (`en_US-ryan-high`, `en_US-lessac-high`) are
-more expressive at RTF ≈ 1.1–1.2 — still usable, just slightly behind real time
-— and are the ones to try if `-medium` sounds too plain. `data\tts\piper` is
-git-ignored, so trying a voice costs a download and nothing else.
+is to listen to. The desktop uses `en_US-joe-medium`: a clean male narrator with
+a steadier delivery than the `-high` voices, which matters when Alan reads
+replies for hours. Its length scale is pinned to 1.05 (a touch slower than the
+Piper default) so long sessions do not feel rushed; synthesis stays far below
+the duration of the speech. The `-high` voices (`en_US-ryan-high`,
+`en_US-lessac-high`) are more expressive at RTF ≈ 1.1–1.2 — still usable, just
+slightly behind real time — and are the ones to try if you want a different
+male timbre. `data\tts\piper` is git-ignored, so trying a voice costs a download
+and nothing else.
+
+The desktop launcher pins `TTS_LENGTH_SCALE=1.05`, `TTS_NOISE_SCALE=0.667` and
+`TTS_NOISE_W_SCALE=0.8`. `scripts\tts-serve.ps1 -Voice en_US-joe-medium` changes
+the voice without changing that pacing.
 
 ### OmniVoice: RTF > 356, the reason it is not the default
 
@@ -315,7 +324,7 @@ cold cache; Piper is resident in well under a second and simply returns early.
 `alan doctor` reports it:
 
 ```text
-✔    speech      ready on http://127.0.0.1:8182/ready (model en_US-ryan-medium, onnx, resident, protocol v1)
+✔    speech      ready on http://127.0.0.1:8182/ready (model en_US-joe-medium, onnx, resident, protocol v1)
 ```
 
 ## Troubleshooting
