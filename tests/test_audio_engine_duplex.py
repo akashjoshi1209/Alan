@@ -172,15 +172,29 @@ class TestMockedStreamLifecycle(unittest.TestCase):
         self.engine = AudioEngine(coordinator=AudioCoordinator())
         self.engine.start(mode="exclusive")
 
-    @patch.object(AudioEngine, "_ensure_pa", return_value=False)
-    def test_open_mic_stream_when_pyaudio_unavailable(self, _mock_ensure_pa):
+    @patch.object(AudioEngine, "_ensure_sidecar", return_value=False)
+    def test_open_mic_stream_when_sidecar_unavailable(self, _mock_ensure_sidecar):
+        self.engine.reserve_mic(threading.get_ident())
         result = self.engine.open_mic_stream(lambda *a: None)
         self.assertFalse(result)
 
-    @patch.object(AudioEngine, "_ensure_pa", return_value=False)
-    def test_open_output_stream_when_pyaudio_unavailable(self, _mock_ensure_pa):
+    @patch.object(AudioEngine, "_ensure_sidecar", return_value=False)
+    def test_open_output_stream_when_sidecar_unavailable(self, _mock_ensure_sidecar):
+        self.engine.reserve_tts(threading.get_ident())
         result = self.engine.open_output_stream(lambda *a: None)
         self.assertFalse(result)
+
+    @patch.object(AudioEngine, "_ensure_sidecar", return_value=True)
+    def test_open_streams_when_reserved_and_sidecar_available(
+        self, _mock_ensure_sidecar
+    ):
+        # Exclusive mode forbids holding both reservations at once.
+        engine = AudioEngine(coordinator=AudioCoordinator())
+        engine.start(mode=SessionMode.FULL_DUPLEX)
+        self.assertTrue(engine.reserve_mic(threading.get_ident()))
+        self.assertTrue(engine.reserve_tts(threading.get_ident()))
+        self.assertTrue(engine.open_mic_stream(lambda *a: None))
+        self.assertTrue(engine.open_output_stream(lambda *a: None))
 
     def test_close_streams_when_none_open(self):
         # Should not raise when no streams are open.

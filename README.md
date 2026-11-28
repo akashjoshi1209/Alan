@@ -126,8 +126,8 @@ alan-agent doctor             # is everything wired up?
 
 `Alan.cmd` with no arguments opens the desktop; `Alan.cmd chat` starts the
 console chat. After `scripts\install-command.ps1`, type `alan` to open the
-desktop or `alan chat` for console chat. `scripts\run.ps1` remains the full
-console launcher with sidecar lifecycle visible.
+desktop or `alan chat` for console chat. `Alan.cmd voice` runs the same Python
+CLI as every other command; start `scripts\whisper-serve.ps1` first.
 
 First launch starts the bundled Ollama server and uses the local model in
 `models\`. Add a cloud key later if you want a bigger brain.
@@ -189,9 +189,8 @@ knowing:
 | `scripts\install-command.ps1` | Make `alan` runnable from any prompt |
 | `scripts\cognee-serve.ps1` | Start/stop the optional cognee memory backend (not used by default) |
 | `scripts\browser-serve.ps1` | Start/stop the browser sidecar |
-| `scripts\whisper-serve.ps1` | Start/stop the speech sidecar |
-| `scripts\setup-whisper.ps1` | Build the speech sidecar environment (once) |
-| `scripts\pull-stt-model.ps1` | Download an STT model for the sidecar (`-List` to see installed) |
+| `scripts\whisper-serve.ps1` | Start the speech sidecar in the foreground (only `-Port`) |
+| `.\Alan.cmd voice` | Listen once through the running sidecar, then ask |
 | `scripts\tts-serve.ps1` | Start/stop the speech-*output* sidecar (Alan's voice) |
 | `scripts\setup-tts.ps1` | Build the speech-output sidecar environment (once) |
 | `scripts\pull-tts-model.ps1` | Download the text-to-speech model (~3 GB, resumable) |
@@ -365,11 +364,12 @@ disable it.
 
 ## Voice
 
-Ask by ear: `scripts\run.ps1 voice`, speak, pause — the answer comes back
-through the same pipeline a typed question uses.
+Ask by ear: start `scripts\whisper-serve.ps1` in one terminal, run
+`.\Alan.cmd voice` in another, speak, pause — the answer comes back through the
+same pipeline a typed question uses.
 
 ```text
-you> scripts\run.ps1 voice
+you> .\Alan.cmd voice
 speak now - the turn ends when you pause
   what time is it in tokyo
 you> what time is it in tokyo
@@ -377,8 +377,8 @@ you> what time is it in tokyo
 
 The transcriber is [whisper-flow](https://github.com/dimastatz/whisper-flow),
 pinned in `vendor\whisper-flow` and running locally on `127.0.0.1:8181` with
-the multilingual Whisper `small` model (461 MB, 99 languages, auto-detected;
-the bundled 72 MB `tiny.en` stays as the fast fallback). **No audio leaves the
+the Whisper model named by `[voice] model` (`tiny.en.pt` by default; `small.pt`
+and other installed models are listed by `GET /ready`). **No audio leaves the
 machine** — no cloud API, no key, nothing to sign up for.
 
 - **Push-to-talk in one breath.** Partials appear as you speak; the turn ends
@@ -392,10 +392,10 @@ machine** — no cloud API, no key, nothing to sign up for.
 - **`--transcribe-only`** stops after the transcript (handy for piping);
   `--prompt "getUserById"` biases Whisper's spelling of your names and jargon
   for that turn.
-- **`alan doctor`** reports it, and `run.ps1 voice` starts the sidecar for that
-  command only. The sidecar preloads your model at startup, so
-  the first question isn't the one that waits. Details:
-  [docs/integrations/whisper.md](docs/integrations/whisper.md).
+- **`alan doctor`** reports it. The desktop starts the sidecar lazily on the
+  first mic press; the CLI needs `scripts\whisper-serve.ps1` running first. The
+  sidecar preloads your model at startup, so the first question isn't the one
+  that waits. Details: [docs/integrations/whisper.md](docs/integrations/whisper.md).
 
 ### Talking back
 
@@ -433,9 +433,9 @@ full measurement and what that swap would take — the short version is
   ~150 MB resident) and `tts_enabled` (~1.5 GB) do not imply each other, and
   `alan doctor` reports them as separate rows — it can say *hearing works,
   speech is off*.
-- **Not auto-started.** `run.ps1` starts whisper for `voice` but not this: a
-  command whose point is immediacy should not open with a three-minute model
-  load. `scripts\tts-serve.ps1` starts it once, and it stays up.
+- **Not auto-started with the CLI.** `.\Alan.cmd voice` needs the whisper
+  sidecar already running; speech output is separate and is started once with
+  `scripts\tts-serve.ps1`.
 
 Inside chat, `/voicemode` joins the two halves into a hands-free loop: it
 switches the prompt from the keyboard to the microphone and speaks each reply,
@@ -762,7 +762,7 @@ scripts\install-command.ps1 -Uninstall  # restore PATH exactly as it was
 | `code.test` takes a minute, or "collects 0 tests" | Fixed by `pytest.ini`, which pins `testpaths = tests`. Without it `pytest` walked `env\python` and `env\browser\python`, burned 73 s collecting, and collected none of Alan's own tests |
 | `alan` is not recognised | Open a **new** command prompt — PATH is only read when a window starts. Check with `scripts\install-command.ps1 -Status` |
 | `alan: cannot find Alan at "..."` | `ALAN_HOME` points somewhere without `Alan.cmd`. Run `scripts\install-command.ps1` from Alan's real folder. A stray trailing space or backslash also causes this |
-| PowerShell blocks scripts | Chat doesn't go near PowerShell anymore: use `Alan.cmd` (or `alan`). The paths that still do -- `voice`, `scripts\run.ps1` -- pass `-ExecutionPolicy Bypass` themselves |
+| PowerShell blocks scripts | `Alan.cmd` (or `alan`) keeps chat and voice in cmd/Python. The desktop starts the whisper sidecar with `-ExecutionPolicy Bypass` when the mic is first pressed; the CLI expects it started already |
 | `browser-serve.ps1 > out.txt` leaves the file locked | Expected: `Start-Process` inherits handles, so the sidecar holds a copy until it exits |
 
 ---

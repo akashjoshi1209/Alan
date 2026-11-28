@@ -24,7 +24,7 @@ import socket
 import struct
 import threading
 import time
-from typing import Callable, Optional
+from typing import Callable, Optional, Sequence
 
 logger = logging.getLogger("audio_ws_client")
 
@@ -57,6 +57,9 @@ class WebSocketClient:
         Callback invoked when the connection closes.
     timeout:
         Socket timeout in seconds for connect and recv.
+    headers:
+        Additional HTTP handshake header lines, e.g. ``X-Api-Key: ...``.
+        Values are validated so a malicious header cannot inject a request.
     """
 
     def __init__(
@@ -67,6 +70,7 @@ class WebSocketClient:
         on_open: Optional[Callable[[], None]] = None,
         on_close: Optional[Callable[[], None]] = None,
         timeout: float = 10.0,
+        headers: Optional[Sequence[str]] = None,
     ) -> None:
         if not url.startswith("ws://"):
             raise WebSocketError(f"only ws:// URLs supported, got {url!r}")
@@ -75,7 +79,14 @@ class WebSocketClient:
         self._on_open = on_open
         self._on_close = on_close
         self._timeout = timeout
+        self._headers: list[str] = []
+        for line in headers or ():
+            text = str(line)
+            if "\r" in text or "\n" in text or ":" not in text:
+                raise WebSocketError("invalid handshake header")
+            self._headers.append(text)
 
+        self._rx_buffer = bytearray()
         self._sock: Optional[socket.socket] = None
         self._reader_thread: Optional[threading.Thread] = None
         self._send_lock = threading.Lock()
@@ -106,6 +117,7 @@ class WebSocketClient:
         self._sock.settimeout(self._timeout)
 
         key = self._base64(self._nonce())
+        extra = "".join(f"{line}\r\n" for line in self._headers)
         request = (
             f"GET {self._path} HTTP/1.1\r\n"
             f"Host: {self._host}:{self._port}\r\n"
@@ -113,7 +125,7 @@ class WebSocketClient:
             f"Connection: Upgrade\r\n"
             f"Sec-WebSocket-Key: {key}\r\n"
             f"Sec-WebSocket-Version: 13\r\n"
-            f"\r\n"
+            f"{extra}\r\n"
         )
         self._sock.sendall(request.encode("utf-8"))
 
@@ -125,7 +137,10 @@ class WebSocketClient:
                 raise WebSocketError("connection closed during handshake")
             response += chunk
 
-        head, _ = response.split(b"\r\n\r\n", 1)
+        head, tail = response.split(b"\r\n\r\n", 1)
+        # A server may send its first WebSocket frame in the same TCP segment
+        # as the upgrade response. Discarding the tail lost that result.
+        self._rx_buffer.extend(tail)
         headers = head.decode("utf-8", errors="replace").split("\r\n")
         status_line = headers[0]
         if " 101 " not in status_line:
@@ -165,9 +180,11 @@ class WebSocketClient:
 
         return base64.b64encode(data).decode("ascii")
 
-    def _send_frame(self, opcode: int, payload: bytes) -> None:
+    def _send_frame(
+        self, opcode: int, payload: bytes, *, allow_closed: bool = False
+    ) -> None:
         """Send one WebSocket frame (client-to-server, masked)."""
-        if self._closed.is_set() or self._sock is None:
+        if not allow_closed and (self._closed.is_set() or self._sock is None):
             raise WebSocketError("connection is closed")
 
         fin = 0x80
@@ -185,6 +202,8 @@ class WebSocketClient:
         masked_payload = bytes(b ^ mask_key[i % 4] for i, b in enumerate(payload))
 
         with self._send_lock:
+            if self._sock is None:
+                raise WebSocketError("connection is closed")
             self._sock.sendall(header + mask_key + masked_payload)
 
     def _read_frame(self) -> tuple[int, bytes]:
@@ -233,6 +252,13 @@ class WebSocketClient:
         chunks: list[bytes] = []
         remaining = n
         while remaining > 0:
+            if self._rx_buffer:
+                take = min(remaining, len(self._rx_buffer))
+                chunks.append(bytes(self._rx_buffer[:take]))
+                del self._rx_buffer[:take]
+                remaining -= take
+                if remaining == 0:
+                    break
             if self._closed.is_set() or self._sock is None:
                 raise WebSocketError("connection closed")
             sock = self._sock
@@ -289,22 +315,34 @@ class WebSocketClient:
         self._send_frame(OPCODE_BINARY, data)
 
     def close(self, code: int = STATUS_NORMAL) -> None:
-        """Close the WebSocket connection."""
+        """Close the WebSocket connection with a proper close handshake.
+
+        The close frame must go out *before* ``_closed`` is set: setting it
+        first makes ``_send_frame`` refuse the frame, so peers never received
+        one. The socket is also cleared under ``_send_lock`` so a send cannot
+        race teardown and hit ``None``.
+        """
         if self._closed.is_set():
             return
-        self._closed.set()
         try:
             if self._sock is not None:
                 try:
-                    self._send_frame(OPCODE_CLOSE, struct.pack(">H", code))
+                    self._send_frame(
+                        OPCODE_CLOSE, struct.pack(">H", code), allow_closed=True
+                    )
                 except Exception:
                     pass
-                self._sock.close()
-        except Exception:
-            pass
         finally:
-            self._sock = None
+            self._closed.set()
+            with self._send_lock:
+                sock = self._sock
+                self._sock = None
             self._connected.clear()
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
         if self._on_close:
             try:
                 self._on_close()

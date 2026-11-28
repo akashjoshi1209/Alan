@@ -150,6 +150,12 @@ class PcmFrame:
     capture_time_monotonic: float
     sequence: int
 
+    @property
+    def duration_seconds(self) -> float:
+        """Audio duration represented by this frame's PCM payload."""
+        divisor = self.sample_width * self.channels * self.sample_rate
+        return len(self.data) / divisor if divisor > 0 else 0.0
+
 
 class AudioEngine:
     """Logical audio session and coordination layer.
@@ -191,6 +197,10 @@ class AudioEngine:
         self._mic_owner: Optional[int] = None
         self._tts_owner: Optional[int] = None
         self._cross_process_locked: bool = False
+        try:
+            self._cross_mutex: Optional[CrossProcessMutex] = CrossProcessMutex()
+        except Exception:  # pragma: no cover - non-Windows platforms
+            self._cross_mutex = None
         self._session_mode: str = SessionMode.EXCLUSIVE
 
         # ---- WebSocket client to the audio sidecar -------------------------
@@ -210,11 +220,15 @@ class AudioEngine:
 
         # ---- Capture frame buffer (sidecar -> main process -> whisper) -----
         self._capture_buffer: deque[PcmFrame] = deque()
-        self._capture_buffer_lock = threading.Lock()
+        # One re-entrant lock guards the capture deque AND its accounting.
+        # Using two different locks let a pop race with a duration decrement,
+        # which left stale seconds in _capture_buffer_total_seconds.
+        self._capture_buffer_lock = threading.RLock()
         self._capture_buffer_total_seconds: float = 0.0
-        self._capture_max_buffer_seconds: float = 2.0
         self._max_reference_seconds: float = 10.0
-        self._capture_condition = threading.Condition()
+        # Share the capture lock so wait/notify and buffer mutation cannot
+        # observe half-updated state.
+        self._capture_condition = threading.Condition(self._capture_buffer_lock)
         self._capture_frames_received = 0
         self._capture_frames_dropped = 0
 
@@ -513,11 +527,24 @@ class AudioEngine:
                 logger.info("capture stopped")
             elif mtype == "playback.started":
                 self._playback_session_id = msg.get("session_id")
+                # The sidecar knows when the speaker stream actually opened.
+                # Prefer that observed anchor over the local submission time.
+                started = msg.get("started_monotonic")
+                self.register_playback_start(
+                    float(started) if started is not None else time.monotonic()
+                )
                 logger.info("playback started session=%s", self._playback_session_id)
+            elif mtype == "playback.progress":
+                # Unsolicited event: the physical output callback consumed PCM.
+                delta = int(msg.get("frames_delta") or 0)
+                if delta > 0:
+                    self.register_playback_frames(delta)
             elif mtype == "playback.stopped":
                 self._playback_session_id = None
+                self.clear_playback_timeline()
                 logger.info("playback stopped")
             elif mtype == "playback.done":
+                self.clear_playback_timeline()
                 logger.info("playback done playback_id=%s", msg.get("playback_id"))
             elif mtype == "error":
                 logger.warning("sidecar error: %s", msg.get("message"))
@@ -545,8 +572,7 @@ class AudioEngine:
             )
             self._capture_buffer.append(frame)
             self._capture_buffer_total_seconds += (
-                len(frame.data) / (frame.sample_width * frame.channels)
-                / frame.sample_rate
+                frame.duration_seconds
             )
             while (
                 self._capture_buffer_total_seconds > self._max_reference_seconds
@@ -554,9 +580,7 @@ class AudioEngine:
             ):
                 old = self._capture_buffer.popleft()
                 self._capture_buffer_total_seconds -= (
-                    len(old.data)
-                    / (old.sample_width * old.channels)
-                    / old.sample_rate
+                    old.duration_seconds
                 )
                 self._capture_frames_dropped += 1
         with self._capture_condition:
@@ -598,6 +622,7 @@ class AudioEngine:
             self._shutdown = True
             self._mic_owner = None
             self._tts_owner = None
+            cross_mutex = self._cross_mutex if self._cross_process_locked else None
             self._cross_process_locked = False
             capture_id = self._capture_session_id
             playback_id = self._playback_session_id
@@ -614,6 +639,11 @@ class AudioEngine:
         if playback_id is not None:
             try:
                 self._send_control({"type": "playback.stop"}, timeout=2.0)
+            except Exception:
+                pass
+        if cross_mutex is not None:
+            try:
+                cross_mutex.release()
             except Exception:
                 pass
 
@@ -674,7 +704,12 @@ class AudioEngine:
     # Logical microphone ownership
     # ------------------------------------------------------------------
 
-    def reserve_mic(self, thread_id: Optional[int] = None) -> bool:
+    def reserve_mic(
+        self,
+        thread_id: Optional[int] = None,
+        *,
+        require_sidecar: bool = False,
+    ) -> bool:
         """Reserve the logical microphone session via the audio sidecar.
 
         Sends capture.start to the sidecar, which opens the physical
@@ -714,10 +749,16 @@ class AudioEngine:
             with self._lock:
                 self._capture_session_id = reply.get("session_id")
         elif reply is None:
+            if require_sidecar:
+                logger.warning("audio sidecar unreachable; microphone cannot be opened")
+                return False
             logger.warning(
                 "audio sidecar unreachable; mic reserved logically but physical "
                 "device not opened"
             )
+        elif require_sidecar and reply.get("type") != "capture.started":
+            logger.warning("audio sidecar refused capture.start: %s", reply.get("type"))
+            return False
 
         with self._lock:
             self._mic_owner = thread_id
@@ -836,18 +877,25 @@ class AudioEngine:
         with self._lock:
             if self._cross_process_locked:
                 return True
-            # The sidecar singleton guarantees single ownership; we record the
-            # logical lock locally for API compatibility.
+            mutex = self._cross_mutex
+        if mutex is None or not mutex.acquire(timeout_ms):
+            # Never report a lock we do not actually hold: Neom/CLI would both
+            # believe they own the device and fight over it at the sidecar.
+            return False
+        with self._lock:
             self._cross_process_locked = True
-            return True
+        return True
 
     def release_cross_process_lock(self) -> bool:
-        """Release the cross-process audio ownership lock (logical shim)."""
+        """Release the cross-process audio ownership lock."""
         with self._lock:
             if not self._cross_process_locked:
                 return False
             self._cross_process_locked = False
-            return True
+            mutex = self._cross_mutex
+        if mutex is not None:
+            mutex.release()
+        return True
 
     @property
     def cross_process_locked(self) -> bool:
@@ -869,9 +917,13 @@ class AudioEngine:
         The *callback* parameter is retained for API compatibility; the
         sidecar delivers captured frames over the WebSocket instead.
         """
-        # Mark logical mic ownership; the actual stream is opened by
-        # reserve_mic() via capture.start.  This shim returns True when the
-        # sidecar is reachable.
+        # The physical stream is opened by reserve_mic() via capture.start.
+        # Without a reservation this shim would report success while nobody
+        # owns the device, so reject it rather than lie to the caller.
+        with self._lock:
+            if self._mic_owner != threading.get_ident():
+                logger.warning("microphone stream requested without a reservation")
+                return False
         return self._ensure_sidecar()
 
     def close_mic_stream(self) -> None:
@@ -884,6 +936,10 @@ class AudioEngine:
         The *callback* parameter is retained for API compatibility; the
         sidecar consumes PCM submitted via submit_output_frame().
         """
+        with self._lock:
+            if self._tts_owner != threading.get_ident():
+                logger.warning("output stream requested without a reservation")
+                return False
         return self._ensure_sidecar()
 
     def close_output_stream(self) -> None:
@@ -894,8 +950,13 @@ class AudioEngine:
         """Start background microphone capture (logical shim).
 
         The sidecar owns the physical stream; this records the logical session
-        and returns True when the sidecar is reachable.
+        and returns True only when this thread holds the mic reservation and
+        the sidecar is reachable.
         """
+        with self._lock:
+            if self._mic_owner != threading.get_ident():
+                logger.warning("mic capture requested without a reservation")
+                return False
         return self._ensure_sidecar()
 
     def stop_mic_capture(self) -> None:
@@ -1090,8 +1151,7 @@ class AudioEngine:
             )
             self._capture_buffer.append(frame)
             self._capture_buffer_total_seconds += (
-                len(frame.data) / (frame.sample_width * frame.channels)
-                / frame.sample_rate
+                frame.duration_seconds
             )
             while (
                 self._capture_buffer_total_seconds > self._max_reference_seconds
@@ -1099,9 +1159,7 @@ class AudioEngine:
             ):
                 old = self._capture_buffer.popleft()
                 self._capture_buffer_total_seconds -= (
-                    len(old.data)
-                    / (old.sample_width * old.channels)
-                    / old.sample_rate
+                    old.duration_seconds
                 )
                 self._capture_frames_dropped += 1
         with self._capture_condition:
@@ -1167,7 +1225,13 @@ class AudioEngine:
                 if remaining <= 0:
                     return None
                 self._capture_condition.wait(timeout=remaining)
-            return self._capture_buffer.popleft()
+            frame = self._capture_buffer.popleft()
+            # A pop must give its seconds back, or the bounded buffer thinks it
+            # is full long after the frames have been consumed.
+            self._capture_buffer_total_seconds -= frame.duration_seconds
+            if self._capture_buffer_total_seconds < 0:
+                self._capture_buffer_total_seconds = 0.0
+            return frame
 
     def clear_capture_buffer(self) -> None:
         with self._capture_buffer_lock:
@@ -1182,6 +1246,7 @@ class AudioEngine:
                 "capture_frames_received": self._capture_frames_received,
                 "capture_frames_dropped": self._capture_frames_dropped,
                 "capture_buffer_frames": len(self._capture_buffer),
+                "capture_buffer_seconds": self._capture_buffer_total_seconds,
                 "capture_session_id": self._capture_session_id,
                 "output_frames_submitted": self._output_frames_submitted,
                 "output_frames_dropped": self._output_frames_dropped,
@@ -1199,6 +1264,12 @@ class AudioEngine:
     def register_playback_frames(self, frames_consumed: int) -> None:
         with self._playback_lock:
             self._playback_samples_consumed += frames_consumed
+
+    def clear_playback_timeline(self) -> None:
+        """Forget the old utterance's audible position after playback ends."""
+        with self._playback_lock:
+            self._playback_start_monotonic = None
+            self._playback_samples_consumed = 0
 
     def get_playback_position_monotonic(self) -> Optional[float]:
         with self._playback_lock:

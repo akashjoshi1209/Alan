@@ -1,6 +1,7 @@
 # Voice input (whisper-flow)
 
-Alan can be asked by ear. Say `scripts\run.ps1 voice`, speak a question, and the
+Alan can be asked by ear. Start the speech sidecar with
+`scripts\whisper-serve.ps1`, run `.\Alan.cmd voice`, speak a question, and the
 answer comes back through the same pipeline a typed `ask` would use.
 
 The transcriber is [whisper-flow](https://github.com/dimastatz/whisper-flow) —
@@ -15,8 +16,8 @@ path.
 |---|---|---|
 | Service source | `vendor\whisper-flow` (git-ignored, pinned) | Same rule as `vendor\ECC`: a third-party tree is read, not merged |
 | Environment | `env\whisper\python` | torch + PyAudio + openai-whisper stay out of the main env; the `._pth` has Alan's `src` stripped, so it cannot `import alan` |
-| Server script | `scripts\whisper-serve.ps1` | start / `-Stop` / `-Status`, like `cognee-serve.ps1` |
-| Setup script | `scripts\setup-whisper.ps1` | builds the sidecar env (CPU-only torch, then the pinned source) |
+| Server script | `scripts\whisper-serve.ps1` | foreground launcher on 8181; accepts only `-Port` |
+| Sidecar env | `env\whisper\python` | restored with the install; there is no setup script in `scripts\` |
 | Push-to-talk client | `src\whisper_recorder.py` | standalone, because the *sidecar* interpreter runs it |
 | Alan glue | `src\alan/voice.py`, the `voice` command in `cli.py` | readiness, command shape, transcript handoff |
 
@@ -26,14 +27,15 @@ Ports: **8181** here · cognee 8012 · browser 8022 · Ollama 11435. No overlap.
 
 ```powershell
 git clone https://github.com/dimastatz/whisper-flow.git vendor\whisper-flow
-scripts\setup-whisper.ps1        # builds env\whisper\python (~10 min, CPU torch)
-scripts\pull-stt-model.ps1       # downloads an STT model ('small' by default)
+# Restore env\whisper\python from the install bundle. No setup script ships
+# in scripts\ — scripts\whisper-serve.ps1 fails loudly when it is absent.
+# Place the chosen *.pt model in vendor\whisper-flow\whisperflow\models.
 ```
 
-`pull-stt-model.ps1` uses Whisper's own downloader (hash-verified) and writes
-into `vendor\whisper-flow\whisperflow\models`, which is git-ignored with the
-rest of `vendor\` — models stay on the machine, never in the repo. `tiny.en`
-is already there (it ships inside the package).
+Models live under `vendor\whisper-flow\whisperflow\models`, which is
+git-ignored with the rest of `vendor\` — they stay on the machine, never in
+the repo. `tiny.en` is already there (it ships inside the package). `GET
+/ready` lists the models the running sidecar can actually serve.
 
 Then turn it on in `config\settings.toml` (`[voice] enabled = true` — off in
 code, on in this install, like ECC).
@@ -41,25 +43,21 @@ code, on in this install, like ECC).
 ## Use
 
 ```powershell
-scripts\run.ps1 voice                       # starts the sidecar, then listens
-scripts\run.ps1 voice --transcribe-only     # transcript only; do not ask
-scripts\run.ps1 voice --prompt "getUserById getId"   # bias spelling this turn
+scripts\whisper-serve.ps1                   # terminal 1: start/restart, leave running
+.\Alan.cmd voice                            # terminal 2: listen, then ask
+.\Alan.cmd voice --transcribe-only          # transcript only; do not ask
+.\Alan.cmd voice --prompt "getUserById getId"        # bias spelling this turn
 ```
 
 Recording is push-to-talk in one breath: speak, then pause. Partials appear as
 you go; the turn ends after `[voice] silence_ms` of quiet (default 1.2 s), or
 at `[voice] max_seconds` (default 60 s) no matter what.
 
-Lifecycle, if you want it without a chat:
-
-```powershell
-scripts\whisper-serve.ps1          # start (no-op if already up)
-scripts\whisper-serve.ps1 -Status  # UP / DOWN
-scripts\whisper-serve.ps1 -Stop
-```
-
-`ALAN_NO_VOICE=1` stops `run.ps1` from auto-starting it, the way
-`ALAN_NO_MEMORY=1` stops Alan from building any memory backend at all.
+Lifecycle: `scripts\whisper-serve.ps1` starts (or restarts) the sidecar on port
+8181 and waits in the foreground. It accepts only `-Port`; it has **no**
+`-Status` or `-Stop` modes. Press Ctrl+C in that terminal, or close it, to stop
+the launcher and its sidecar. The desktop starts the sidecar lazily on the first
+mic press; the CLI needs it started explicitly.
 
 ## Models
 
@@ -72,11 +70,13 @@ that one at startup. Both measured on this machine (4 GB RAM, CPU-only):
 | `tiny.en.pt` | 72 MB | English only | ~150 MB | 3.3 s |
 | `small.pt` | 461 MB | 99 (auto-detects) | ~930 MB | 12.8 s |
 
-`small` is what this install uses — noticeably better on names and noise, at
-about 4× the transcription time and a **70 s one-time load when the sidecar
-starts** (this box has 3.9 GB of RAM total; expect ~380 MB left after both are
-loaded). If that is too slow, `scripts\pull-stt-model.ps1 base` is the middle
-ground; `-List` shows what is installed.
+`tiny.en.pt` is what `config\settings.toml` selects — fast on this box.
+`small.pt` is noticeably better on names and noise, at about 4× the
+transcription time and a **70 s one-time load when the sidecar starts** (this
+box has 3.9 GB of RAM total; expect ~380 MB left after both are loaded). To
+change models, place another `*.pt` in
+`vendor\whisper-flow\whisperflow\models`, set `[voice] model`, and restart
+the sidecar; `base.pt` is the middle ground.
 
 ## Settings
 
@@ -84,7 +84,7 @@ ground; `-List` shows what is installed.
 |---|---|---|
 | `enabled` | `false` in code, `true` here | `alan voice` refuses without it |
 | `base_url` | `http://127.0.0.1:8181` | loopback only |
-| `model` | `tiny.en.pt` (code) / `small.pt` (here) | must be in `GET /ready`'s `models`; the sidecar preloads this one at startup |
+| `model` | `tiny.en.pt` | must be in `GET /ready`'s `models`; the sidecar preloads this one at startup |
 | `language` | empty | empty = auto-detect (needs a multilingual model); set `en`, `hi`, ... to force |
 | `prompt` | empty | vocabulary hint (Whisper's `initial_prompt`) |
 | `silence_ms` | `1200` | end of a turn, once speech has been heard (clamped 200–10000) |
@@ -108,13 +108,13 @@ ground; `-List` shows what is installed.
 
 | Symptom | Fix |
 |---|---|
-| `whisper sidecar not reachable` | `scripts\whisper-serve.ps1` — or use `run.ps1 voice`, which starts it |
-| First start is slow | By design: the sidecar preloads `[voice] model` before it reports ready, so the cold load (~70 s for `small` on this box) happens once per start, not on your first question. `-Status` reports honestly rather than guessing |
-| `voice client ... setup-whisper.ps1` | The sidecar env is missing; run the setup script |
+| `whisper sidecar not reachable` | Start `scripts\whisper-serve.ps1` in another terminal, then rerun `.\Alan.cmd voice` |
+| First start is slow | By design: the sidecar preloads `[voice] model` before it reports ready, so the cold load (~70 s for `small` on this box) happens once per start, not on your first question. `GET /ready` reports the real protocol and loaded models |
+| `the sidecar interpreter is missing` | Restore `env\whisper\python` from the install bundle, then run `scripts\whisper-serve.ps1` |
 | `no microphone` | Windows has no default input device, or the app lacks microphone permission |
 | Records but hears nothing | The mic is not picking up the room. Raise/lower `[voice] threshold`, or check the Windows input level for the device |
 | Slow or laggy partials | `small` is ~4× slower than `tiny.en` on this machine (measured: 12.8 s to transcribe 4 s of speech vs 3.3 s). Trade accuracy for speed with `base`, or accept the delay — push-to-talk records first, so it costs wait, not words |
-| Gibberish or half sentences | Pull a larger model (`scripts\pull-stt-model.ps1 medium`), point `[voice] model` at it and restart the sidecar; a `[voice] prompt` with your names and jargon also helps |
+| Gibberish or half sentences | Place a larger `*.pt` (e.g. `medium.pt`) in `vendor\whisper-flow\whisperflow\models`, point `[voice] model` at it and restart the sidecar; a `[voice] prompt` with your names and jargon also helps |
 | Wrong language | Auto-detect chose badly on a short phrase: set `[voice] language` (`en`, `hi`, ...) and restart. A `.en` model ignores language entirely — it cannot do other languages at all |
 
 ## Verified
@@ -131,8 +131,8 @@ On this machine (2026-10-10), against the running sidecar:
 - **The microphone path runs.** The client opened the default input device,
   streamed for the configured window, endpointed and exited cleanly; a silent
   room yields an empty transcript and `heard nothing`, never a hang.
-- **The pipeline runs.** `alan voice --transcribe-only` went from settings to
-  readiness probe to recording to exit 0 with no side effects.
+- **The pipeline runs.** `.\Alan.cmd voice --transcribe-only` went from settings
+  to readiness probe to recording to exit 0 with no side effects.
 
 What has *not* been verified here is a human voice in this room: played-back
 speech was not audible to this machine's microphone (idle noise measured at
@@ -140,8 +140,7 @@ peak 2488 / rms 16, so the capture chain is live — the capsule simply does not
 hear the speakers). Speak into it once and watch the partials; that is the
 test that matters.
 
-## Not built (yet)
+## Speech output
 
-Speech *out* — `alan.voice.say()` is a deliberate `NotImplementedError` in
-`src\alan/voice.py`, marking the one obvious extension: an answer channel that
-only half works is worse than none.
+Speech *out* is a separate sidecar and is documented in
+`docs/integrations/tts.md`; voice input does not depend on it.

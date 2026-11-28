@@ -904,8 +904,7 @@ def voice(
     if not ready_ok:
         console.print(f"[red]whisper sidecar {note}[/red]")
         console.print(
-            "[dim]start it with scripts\\whisper-serve.ps1 "
-            "(scripts\\run.ps1 voice starts it for you)[/dim]"
+            "[dim]start it with scripts\\whisper-serve.ps1, then rerun voice[/dim]"
         )
         raise typer.Exit(code=1)
 

@@ -167,7 +167,8 @@ def recorder_available() -> tuple[bool, str]:
     if not RECORDER_PY.is_file():
         return False, (
             f"the sidecar interpreter is missing ({RECORDER_PY}) - "
-            "run scripts\\setup-whisper.ps1"
+            "restore env\\whisper\\python before running "
+            "scripts\\whisper-serve.ps1"
         )
     if not RECORDER.is_file():
         return False, f"the recorder is missing ({RECORDER})"
@@ -219,8 +220,8 @@ def recorder_command(
         command += ["--language", settings.language]
     if settings.prompt:
         command += ["--prompt", settings.prompt]
-    if settings.api_key:
-        command += ["--api-key", settings.api_key]
+    # The API key is deliberately NOT in argv: every process on this machine
+    # can read a command line. listen_via_recorder passes it via WF_API_KEY.
     return command
 
 
@@ -264,6 +265,7 @@ _DIAGNOSTIC_PREFIXES = (
     "heard nothing:",
     "that is room noise",
     "check Windows Sound settings",
+    "configured input device",
 )
 _BELOW_THRESHOLD_RE = re.compile(
     r"loudest frame reached\s+\d+.*threshold is\s+\d+", re.IGNORECASE | re.DOTALL
@@ -449,12 +451,16 @@ def listen_via_recorder(
         no_speech_seconds=no_speech_seconds,
         control_path=control_path,
     )
+    child_env = os.environ.copy()
+    if settings.api_key:
+        child_env["WF_API_KEY"] = settings.api_key
     try:
         process = popen(
             command,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            env=child_env,
         )
     except OSError as exc:
         return {
@@ -525,6 +531,35 @@ def listen_via_recorder(
     }
 
 
+def stt_final_text(messages: Sequence[dict]) -> str:
+    """Assemble a transcript from final Whisper results only.
+
+    Partials are non-monotonic: each replaces the previous one and carries the
+    committed prefix, so appending them duplicates words. Finals are disjoint
+    segments and are the only safe source for the returned transcript.
+    """
+    finals: list[str] = []
+    for message in messages:
+        if not isinstance(message, dict) or message.get("is_partial"):
+            continue
+        text = str((message.get("data") or {}).get("text", "")).strip()
+        if text:
+            finals.append(text)
+    return " ".join(finals)
+
+
+def stt_drain_timeout(model: str) -> float:
+    """Final-result deadline for the configured Whisper model.
+
+    ``small.pt`` was measured at ~12.8 s to finalise 4 s of speech. A single
+    five-second deadline silently threw that result away.
+    """
+    name = str(model).lower()
+    if any(tag in name for tag in ("small", "medium", "large", "distil")):
+        return 25.0
+    return 10.0
+
+
 def _whisper_transport(
     settings: VoiceSettings,
     engine: AudioEngine,
@@ -553,13 +588,12 @@ def _whisper_transport(
     url = ws_url(settings)
     header = [f"X-Api-Key: {settings.api_key}"] if settings.api_key else []
 
-    finals: list[str] = []
     last_partial = ""
     stop_evt = threading.Event()
-    transcript_lock = threading.Lock()
+    finals: list[dict] = []
 
     results_lock = threading.Lock()
-    results: list[str] = []
+    results: list[dict] = []
 
     def on_message(data: bytes, is_binary: bool) -> None:
         nonlocal last_partial
@@ -574,10 +608,10 @@ def _whisper_transport(
                     last_partial = text
                     print(f"\r  {text:<60}", end="", file=sys.stderr, flush=True)
             else:
-                text = str((payload.get("data") or {}).get("text", "")).strip()
-                if text:
-                    with results_lock:
-                        results.append(text)
+                # Keep the result object: stt_final_text() is the single place
+                # that decides what counts as a committed word.
+                with results_lock:
+                    results.append(payload)
 
     def on_close() -> None:
         stop_evt.set()
@@ -587,6 +621,7 @@ def _whisper_transport(
         on_message=on_message,
         on_close=on_close,
         timeout=10.0,
+        headers=header,
     )
 
     try:
@@ -595,40 +630,47 @@ def _whisper_transport(
         raise RuntimeError(f"whisper WebSocket failed to connect: {exc}")
 
     try:
-        # Send the start frame.
-        ws.send_text(
-            json.dumps(
-                {
-                    "type": "start",
-                    "model": settings.model,
-                    **({"language": settings.language} if settings.language else {}),
-                }
-            )
-        )
+        # Send the start frame. Auto-detect is the *absence* of language and
+        # the vocabulary hint is optional; empty strings are rejected by the
+        # sidecar, so neither is sent when blank.
+        start: dict = {"type": "start", "model": settings.model}
+        if settings.language:
+            start["language"] = settings.language
+        if getattr(settings, "prompt", ""):
+            start["prompt"] = settings.prompt
+        ws.send_text(json.dumps(start))
 
         # Capture and forward mic frames until silence or max seconds.
         frame_ms = 1000.0 * engine._frames_per_buffer / engine._sample_rate
         silent_ms = 0.0
         speech_seen = False
+        loudest = 0
         started = time.monotonic()
         max_s = max_seconds if max_seconds is not None else settings.max_seconds
+        no_speech_s = float(getattr(settings, "no_speech_seconds", 0.0) or 0.0)
 
         while not stop_evt.is_set() and (time.monotonic() - started) < max_s:
             frame = engine.get_mic_capture_frame(timeout=0.1)
             if frame is None:
+                if no_speech_s and not speech_seen and (time.monotonic() - started) >= no_speech_s:
+                    break
                 continue
 
-            # Voice activity detection: simple peak threshold.
-            peak = 0
-            if frame.data:
-                import array as _array
+            # The wire format is fixed: 16 kHz mono int16 PCM. Sending anything
+            # else produces garbage transcription rather than a clear error.
+            if (
+                frame.sample_rate != 16000
+                or frame.channels != 1
+                or frame.sample_width != 2
+                or not frame.data
+                or len(frame.data) % 2
+            ):
+                continue
 
-                samples = _array.array("h")
-                samples.frombytes(
-                    frame.data[: len(frame.data) - (len(frame.data) % 2)]
-                )
-                if samples:
-                    peak = max(abs(v) for v in samples)
+            samples = array("h")
+            samples.frombytes(frame.data)
+            peak = max((abs(v) for v in samples), default=0)
+            loudest = max(loudest, peak)
 
             if peak >= settings.threshold:
                 speech_seen = True
@@ -637,6 +679,8 @@ def _whisper_transport(
                 silent_ms += frame_ms
 
             if speech_seen and silent_ms >= settings.silence_ms:
+                break
+            if no_speech_s and not speech_seen and (time.monotonic() - started) >= no_speech_s:
                 break
 
             try:
@@ -651,17 +695,26 @@ def _whisper_transport(
         except (OSError, WebSocketError):
             pass
 
-        # Drain final results.
-        deadline = time.monotonic() + 5.0
+        # Drain final results. Deadline scales with the model: small.pt needed
+        # ~12.8 s in this installation, so a fixed 5 s budget lost the answer.
+        deadline = time.monotonic() + stt_drain_timeout(settings.model)
         while time.monotonic() < deadline and not stop_evt.is_set():
             with results_lock:
                 pending = list(results)
                 results.clear()
-            if pending:
-                pass
-            time.sleep(0.1)
-            if stop_evt.is_set():
+            finals.extend(pending)
+            if finals:
+                # A final can land after the last one; give the server a short
+                # grace period, but do not wait the whole model budget again.
+                grace_deadline = time.monotonic() + 1.0
+                while time.monotonic() < grace_deadline and not stop_evt.is_set():
+                    with results_lock:
+                        more = list(results)
+                        results.clear()
+                    finals.extend(more)
+                    time.sleep(0.05)
                 break
+            time.sleep(0.1)
 
     finally:
         stop_evt.set()
@@ -670,12 +723,12 @@ def _whisper_transport(
         except (OSError, WebSocketError):
             pass
 
-    transcript = " ".join(t for t in results if t)
+    transcript = stt_final_text(finals)
     if transcript:
         print(transcript)
     elif not speech_seen:
         print(
-            f"heard nothing: the loudest frame reached {0}, "
+            f"heard nothing: the loudest frame reached {loudest}, "
             f"and the threshold is {settings.threshold}",
             file=sys.stderr,
         )
@@ -701,7 +754,7 @@ def listen_via_engine(
     """
     try:
         # Reserve the mic through the engine.
-        if not engine.reserve_mic(threading.get_ident()):
+        if not engine.reserve_mic(threading.get_ident(), require_sidecar=True):
             print("microphone is in use — try again", file=sys.stderr)
             return ""
 
@@ -1088,22 +1141,40 @@ def _play(wav: bytes, engine: Optional[AudioEngine] = None) -> None:
             pcm_data[i : i + frame_bytes]
             for i in range(0, len(pcm_data), frame_bytes)
         ]
-        for chunk in chunks:
+        # Anchor the AEC reference timeline once, at the start of this
+        # utterance, instead of inventing a new timestamp for every chunk at
+        # submission time (which describes queueing, not audible playback).
+        playback_started = time.monotonic()
+        engine.register_playback_start(playback_started)
+        frame_seconds = (
+            engine._frames_per_buffer / sample_rate if sample_rate > 0 else 0.0
+        )
+        for index, chunk in enumerate(chunks):
+            observed = engine.get_playback_position_monotonic()
+            submit_at = (
+                observed
+                if observed is not None
+                else playback_started + index * frame_seconds
+            )
             engine.submit_output_frame(
                 chunk,
                 sample_rate=sample_rate,
                 channels=channels,
                 sample_width=sample_width,
-                submit_time_monotonic=time.monotonic(),
+                submit_time_monotonic=submit_at,
             )
 
-        # Also submit to the reference buffer for future AEC use.
+        # Also submit to the reference buffer for future AEC use. Its timeline
+        # must match the audible frames above, not the moment we queued them.
+        reference_time = (
+            engine.get_playback_position_monotonic() or playback_started
+        )
         engine.submit_frame(
             data=pcm_data,
             sample_rate=sample_rate,
             channels=channels,
             sample_width=sample_width,
-            capture_time_monotonic=time.monotonic(),
+            capture_time_monotonic=reference_time,
         )
     except Exception as exc:
         # Never let playback submission failure affect the turn, but keep a

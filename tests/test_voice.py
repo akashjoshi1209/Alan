@@ -180,13 +180,14 @@ class EndpointTest(unittest.TestCase):
 
 
 class RecorderAvailabilityTest(unittest.TestCase):
-    def test_missing_sidecar_environment_names_the_setup_script(self) -> None:
+    def test_missing_sidecar_environment_names_the_supported_recovery(self) -> None:
         with TemporaryDirectory() as tmp:
             fake = Path(tmp)
             with mock.patch.object(voice, "RECORDER_PY", fake / "nope" / "python.exe"):
                 ok, note = voice.recorder_available()
         self.assertFalse(ok)
-        self.assertIn("setup-whisper.ps1", note)
+        self.assertIn("env\\whisper\\python", note)
+        self.assertIn("whisper-serve.ps1", note)
 
     def test_missing_vendor_clone_names_the_clone_command(self) -> None:
         with TemporaryDirectory() as tmp:
@@ -216,11 +217,12 @@ class CommandShapeTest(unittest.TestCase):
         self.assertNotIn("--prompt", command)
         self.assertNotIn("--api-key", command)
 
-    def test_prompt_and_api_key_are_passed_when_set(self) -> None:
+    def test_prompt_is_passed_but_api_key_never_enters_argv(self) -> None:
         settings = VoiceSettings(prompt="getUserById", api_key="secret")
         command = voice.recorder_command(settings)
         self.assertEqual(command[command.index("--prompt") + 1], "getUserById")
-        self.assertEqual(command[command.index("--api-key") + 1], "secret")
+        self.assertNotIn("--api-key", command)
+        self.assertNotIn("secret", command)
 
     def test_language_is_omitted_when_unset_so_the_client_can_auto_detect(self) -> None:
         """Auto-detect is spelled by *absence* of the field on the wire: passing
@@ -592,10 +594,14 @@ class DescribeTest(unittest.TestCase):
     def test_a_missing_client_is_reported_next_to_the_sidecar_state(self) -> None:
         with mock.patch.object(voice, "ready", lambda _s: (True, "ready")), \
                 mock.patch.object(voice, "recorder_available",
-                                  lambda: (False, "run setup-whisper.ps1")):
+                                  lambda: (
+                                      False,
+                                      "restore env\\whisper\\python before "
+                                      "running scripts\\whisper-serve.ps1",
+                                  )):
             described = voice.describe(VoiceSettings(enabled=True))
         self.assertEqual(described["state"], "configured")
-        self.assertIn("setup-whisper.ps1", described["note"])
+        self.assertIn("whisper-serve.ps1", described["note"])
 
 
 class VoiceCommandTest(unittest.TestCase):

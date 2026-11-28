@@ -343,9 +343,8 @@ timeout_seconds = 180.0
 enabled = true
 
 # Voice (input via whisper-flow on 8181, output via a TTS sidecar on 8182).
-# TTS output is enabled for the desktop app: completed assistant replies are
-# spoken through the Piper sidecar at tts_base_url. The microphone input half
-# (voice.enabled) is intentionally left off.
+# Both halves are enabled: push-to-talk capture reaches the whisper sidecar on
+# 8181, and completed assistant replies are spoken through OmniVoice on 8182.
 [voice]
 # Voice input via whisper-flow sidecar on port 8181. Enabled so Alan can hear you.
 enabled = true
@@ -358,7 +357,9 @@ timeout = 3.0
 language = ""
 # Vocabulary hint (initial_prompt). Empty = none.
 prompt = ""
-# API key only if the sidecar runs with WF_API_KEY.
+# API key only if the sidecar runs with WF_API_KEY. It is passed to the
+# recorder through the WF_API_KEY environment variable, never on its command
+# line, so it cannot be read from the local process list.
 api_key = ""
 # End of a turn: this much quiet, once speech has been heard.
 silence_ms = 1200
@@ -366,8 +367,11 @@ silence_ms = 1200
 max_seconds = 60.0
 # Peak PCM amplitude that counts as speech rather than room noise.
 threshold = 500
-# PyAudio input device index; 8 = USB PnP Sound Device (your mic), measured with signal.
-device = 8
+# PyAudio input device index; -1 = Windows default input (currently the USB
+# microphone). A pinned index is validated before opening: output-only devices
+# are rejected, and the recorder falls back to the default input with a warning
+# instead of silently recording silence.
+device = -1
 
 # Speech output: the other direction of the same channel.
 tts_enabled = true

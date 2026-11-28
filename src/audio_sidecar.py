@@ -28,13 +28,16 @@ Sidecar -> client (control, correlated responses):
    "sidecar_id":"...","client_id":"...","request_id":"..."}
   {"type":"capture.started","device_index":8,"session_id":"...","request_id":"..."}
   {"type":"capture.stopped","session_id":"...","request_id":"..."}
-  {"type":"playback.started","playback_id":"...","session_id":"...","request_id":"..."}
-  {"type":"playback.stopped","playback_id":"...","session_id":"...","request_id":"..."}
+  {"type":"playback.started","session_id":"...","started_monotonic":0.0,
+   "request_id":"..."}
+  {"type":"playback.stopped","session_id":"...","request_id":"..."}
   {"type":"shutdown.ack","request_id":"..."}
   {"type":"error","code":"...","message":"...","request_id":"..."}
 
 Sidecar -> client (control, unsolicited events — no request_id):
   {"type":"playback.done","playback_id":"..."}
+  {"type":"playback.progress","session_id":"...","frames_consumed":12,
+   "frames_delta":1,"started_monotonic":0.0}
 
 Binary frames:
   client -> sidecar: playback PCM (raw int16). Accepted only from an
@@ -159,6 +162,8 @@ class AudioSidecar:
         self._playback_buffer_bytes = 0
         self._playback_frames_dropped = 0
         self._playback_frames_consumed = 0
+        self._playback_frames_reported = 0
+        self._playback_start_monotonic: Optional[float] = None
         self._playback_condition = threading.Condition()
 
         # Timing for drift measurement.
@@ -176,6 +181,7 @@ class AudioSidecar:
         # WebSocket server.
         self._server: Optional[asyncio.AbstractServer] = None
         self._clients: dict[str, object] = {}  # client_id -> WebSocketServerProtocol
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
 
     # ------------------------------------------------------------------
     # Device management
@@ -386,6 +392,12 @@ class AudioSidecar:
 
         self.start_pyaudio()
         assert self._pa is not None
+        with self._playback_buffer_lock:
+            # A new utterance gets a fresh audible timeline; counters from a
+            # previous session must not leak into AEC position estimates.
+            self._playback_frames_consumed = 0
+            self._playback_frames_reported = 0
+            self._playback_start_monotonic = time.monotonic()
 
         def _callback(in_data, frame_count, time_info, status):
             import pyaudio as _pa  # local alias
@@ -396,11 +408,13 @@ class AudioSidecar:
                 self._output_callback_times.append(play_time)
 
             frame_bytes = frame_count * SAMPLE_WIDTH * channels
+            consumed = 0
             with self._playback_buffer_lock:
                 if self._playback_buffer:
                     chunk = self._playback_buffer.popleft()
                     self._playback_buffer_bytes -= len(chunk)
                     self._playback_frames_consumed += 1
+                    consumed = self._playback_frames_consumed
                     # Pad or truncate.
                     if len(chunk) < frame_bytes:
                         chunk = chunk + b"\x00" * (frame_bytes - len(chunk))
@@ -408,6 +422,8 @@ class AudioSidecar:
                         chunk = chunk[:frame_bytes]
                 else:
                     chunk = b"\x00" * frame_bytes
+            if consumed:
+                self._emit_playback_progress(self._playback_session_id, consumed)
             return (chunk, _pa.paContinue)
 
         try:
@@ -493,6 +509,38 @@ class AudioSidecar:
                 "buffer_bytes": self._playback_buffer_bytes,
                 "active": self._output_stream is not None,
             }
+
+    def _emit_playback_progress(self, session_id: Optional[str], consumed: int) -> None:
+        """Tell the owning client how many frames the speaker actually played.
+
+        The PyAudio callback runs off the asyncio loop, so the JSON frame is
+        scheduled back onto that loop.  Only the delta since the last event is
+        sent; the engine keeps its own cumulative position.
+        """
+        loop = self._loop
+        websocket = self._clients.get(session_id) if session_id else None
+        if loop is None or websocket is None:
+            return
+        with self._playback_buffer_lock:
+            delta = consumed - self._playback_frames_reported
+            started = self._playback_start_monotonic
+            if delta <= 0:
+                return
+            self._playback_frames_reported = consumed
+        try:
+            asyncio.run_coroutine_threadsafe(
+                self._send(websocket, {
+                    "type": "playback.progress",
+                    "session_id": session_id,
+                    "frames_consumed": consumed,
+                    "frames_delta": delta,
+                    "started_monotonic": started,
+                }),
+                loop,
+            )
+        except Exception:
+            # A progress event is advisory; never let it disturb playback.
+            pass
 
     # ------------------------------------------------------------------
     # Timing / drift
@@ -713,7 +761,9 @@ class AudioSidecar:
                 await self._send_error(websocket, text, msg, "playback_failed", str(exc))
                 return
             await self._respond(websocket, msg, {
-                "type": "playback.started", "session_id": sid,
+                "type": "playback.started",
+                "session_id": sid,
+                "started_monotonic": self._playback_start_monotonic,
             })
         elif mtype == "playback.stop":
             if self._playback_session_id != client_id:
@@ -820,6 +870,7 @@ class AudioSidecar:
     async def run(self) -> None:
         """Run the WebSocket server forever."""
         self._running = True
+        self._loop = asyncio.get_running_loop()
         self._server = await websockets.serve(self._handler, HOST, PORT)
         logger.info(
             "audio sidecar listening on %s:%s (sidecar %s)", HOST, PORT, self.sidecar_id

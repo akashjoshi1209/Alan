@@ -629,8 +629,7 @@ class VoiceSettings:
     #: Where the sidecar answers. Loopback only -- it drives a microphone.
     base_url: str = "http://127.0.0.1:8181"
     #: A model from GET /ready. tiny.en ships inside the package; drop larger
-    #: ones into vendor\whisper-flow\whisperflow\models (see
-    #: scripts\pull-stt-model.ps1) and name them here.
+    #: ones into vendor\whisper-flow\whisperflow\models and name them here.
     model: str = "tiny.en.pt"
     #: Whisper language code (``en``, ``hi``, ...). Empty means auto-detect,
     #: which only works on a multilingual model -- ``.en`` ones ignore it.
@@ -654,7 +653,8 @@ class VoiceSettings:
     #: headsets it is frequently a *silent* one -- measured here at a peak of
     #: 54 against a threshold of 500, so it records the full max_seconds and
     #: reports "heard nothing" while a working device sits unused. Set this to
-    #: a device that reports signal; scripts\voice-levels.ps1 lists them.
+    #: a device that reports signal; Windows Sound settings > Recording shows
+    #: which input is live, and its index goes here.
     device: int = -1
     #: Seconds to wait for GET /ready before reporting the sidecar down.
     timeout: float = 3.0

@@ -186,7 +186,7 @@ class StartBreadcrumbTest(_HomeTest):
 
 
 class LauncherWiringTest(unittest.TestCase):
-    """Both chat surfaces fire the ensure; the .cmd keeps voice on run.ps1."""
+    """Both chat surfaces fire the ensure; the .cmd runs voice through Python."""
 
     ROOT = Path(__file__).resolve().parents[1]
 
@@ -197,7 +197,8 @@ class LauncherWiringTest(unittest.TestCase):
             "chat and ask are the two surfaces run.ps1 used to warm up",
         )
 
-    def test_voice_still_routes_through_the_blocking_launcher(self) -> None:
+    def test_voice_no_longer_routes_through_a_missing_launcher(self) -> None:
         cmd = (self.ROOT / "Alan.cmd").read_text(encoding="utf-8")
-        self.assertIn('"%~1"=="voice"', cmd)
-        self.assertIn("run.ps1", cmd)
+        self.assertNotIn('"%~1"=="voice"', cmd)
+        self.assertNotIn("run.ps1", cmd)
+        self.assertIn('"%ALAN_HOME%\\env\\python\\python.exe" -m alan %*', cmd)

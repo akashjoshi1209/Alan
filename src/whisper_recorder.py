@@ -32,6 +32,7 @@ import argparse
 import array
 import json
 import math
+import os
 import queue
 import sys
 import threading
@@ -67,7 +68,6 @@ def parse_args(argv: Optional[Iterable[str]] = None) -> argparse.Namespace:
     parser.add_argument("--model", default="tiny.en.pt", help="model name from GET /ready")
     parser.add_argument("--language", default="", help="whisper language code (en, hi, ...); empty = auto-detect, which needs a multilingual model")
     parser.add_argument("--prompt", default="", help="vocabulary hint (whisper initial_prompt)")
-    parser.add_argument("--api-key", default="", help="WF_API_KEY, when the sidecar sets one")
     parser.add_argument("--silence-ms", type=int, default=1200, help="stop after this much quiet, once speech started")
     parser.add_argument("--max-seconds", type=float, default=60.0, help="hard stop, whatever the operator does")
     parser.add_argument("--no-speech-seconds", type=float, default=0.0, help="optional Neon-only cap when no speech is ever above the threshold (0 = disabled)")
@@ -75,6 +75,60 @@ def parse_args(argv: Optional[Iterable[str]] = None) -> argparse.Namespace:
     parser.add_argument("--device", type=int, default=-1, help="PyAudio input device index (-1 = default)")
     parser.add_argument("--control-file", default="", help="optional JSON file holding {\"mode\": \"stop\"|\"cancel\"}")
     return parser.parse_args(list(argv) if argv is not None else None)
+
+
+def api_key_from_env() -> str:
+    """Read the sidecar key from the environment, never from the argv.
+
+    Command lines are visible to every process on the machine (and land in
+    crash reports), so the recorder deliberately has no ``--api-key`` flag.
+    """
+    return os.environ.get("WF_API_KEY", "").strip()
+
+
+def control_mode(current: str, observed: str) -> str:
+    """Merge a newly observed control request into the current mode.
+
+    Cancel always wins: the operator pressing Stop and then Cancel must not
+    end up with a transcript they explicitly asked to discard.
+    """
+    observed = str(observed).strip().lower()
+    if observed not in ("stop", "cancel"):
+        return current
+    if current == "cancel":
+        return "cancel"
+    return observed
+
+
+def final_drain_timeout(model: str, override: float | None = None) -> float:
+    """How long to wait for the server's final result after ``stop``.
+
+    Measured on this machine, ``small.pt`` needed ~12.8 s to finalise 4 s of
+    speech. The old fixed 5 s deadline threw that result away. A caller may
+    override the value explicitly; otherwise slower models get a longer
+    budget than the tiny English model.
+    """
+    if override is not None:
+        return max(1.0, float(override))
+    name = str(model).lower()
+    if any(tag in name for tag in ("small", "medium", "large", "distil")):
+        return 25.0
+    return 10.0
+
+
+def is_speech(peak: int, rms: float, dc: float, threshold: int) -> bool:
+    """A sustained signal, not a transient spike or a DC-offset device.
+
+    A full-scale sample in one frame is not speech: a stuck or misbiased input
+    produces exactly that shape while carrying no intelligible audio. RMS is
+    the sustained component; the DC term rejects a device whose signal sits
+    far away from the centre line.
+    """
+    if peak < max(20, threshold // 20):
+        return False
+    if abs(dc) > max(1500.0, threshold * 3):
+        return False
+    return rms >= max(6.0, threshold / 10.0)
 
 
 def ready_url(ws_url: str, explicit: str = "") -> str:
@@ -261,6 +315,38 @@ def check_ready(ready_url_: str, timeout: float = 3.0) -> dict:
 # the parts that need a microphone
 # --------------------------------------------------------------------------
 
+def resolve_input_device(audio, device: int) -> tuple[int, str]:
+    """Validate the configured input index, falling back to Windows' default.
+
+    A device index is machine-local.  A config copied from another PC must not
+    turn the microphone into a silent no-op just because index 8 no longer
+    exists; fall back to the default input and say so out loud.
+    """
+    try:
+        default = int(audio.get_default_input_device_info()["index"])
+    except Exception:
+        default = -1
+    if device < 0:
+        return default, ""
+    try:
+        count = int(audio.get_device_count())
+        if 0 <= device < count:
+            info = audio.get_device_info_by_index(device)
+            channels = (
+                int(info.get("maxInputChannels", 0))
+                if isinstance(info, dict) else 0
+            )
+            if channels > 0:
+                return device, ""
+    except Exception:
+        pass
+    return (
+        default,
+        f"configured input device {device} is unavailable; "
+        f"using default input device {default}",
+    )
+
+
 def _open_stream(device: int):
     """Open the mic: 16 kHz, mono, int16. Raises OSError when there is none."""
     try:
@@ -269,14 +355,16 @@ def _open_stream(device: int):
         raise OSError(f"PyAudio is not installed in this interpreter: {exc}") from exc
 
     audio = pyaudio.PyAudio()
-    index = device if device >= 0 else audio.get_default_input_device_info()["index"]
+    index, warning = resolve_input_device(audio, device)
+    if warning:
+        print(warning, file=sys.stderr)
     try:
         stream = audio.open(
             format=pyaudio.paInt16,
             channels=1,
             rate=SAMPLE_RATE,
             input=True,
-            input_device_index=index,
+            input_device_index=index if index >= 0 else None,
             frames_per_buffer=CHUNK_SIZE,
         )
     except OSError:
@@ -426,7 +514,8 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
     stop = threading.Event()
     requested_mode = ""
 
-    header = [f"X-Api-Key: {args.api_key}"] if args.api_key else []
+    api_key = api_key_from_env()
+    header = [f"X-Api-Key: {api_key}"] if api_key else []
     details = stream_details(audio, stream, device_index)
     suffix = f" {details}" if details else ""
     print(f"listening on device {device_index} ...{suffix}", file=sys.stderr)
@@ -452,8 +541,11 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
         # *different* frame to send would halve what the detector sees, making
         # the silence timeout take twice as long as it says.
         while True:
-            if not requested_mode:
-                requested_mode = stop_request(args.control_file)
+            # Poll on every frame: reading only while no mode was set meant a
+            # Stop could never be upgraded to a Cancel.
+            requested_mode = control_mode(
+                requested_mode, stop_request(args.control_file)
+            )
             if requested_mode == "cancel":
                 break
             data = stream.read(CHUNK_SIZE, exception_on_overflow=False)
@@ -462,11 +554,21 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
             level_peak = max(level_peak, frame_peak)
             level_rms_sum += frame_rms
             level_dc_sum += frame_dc
-            if frame_peak >= args.threshold:
+            speech = is_speech(frame_peak, frame_rms, frame_dc, args.threshold)
+            if speech:
                 level_speech_frames += 1
             if frame_peak >= CLIPPED_FRAME_PEAK:
                 level_clipped_frames += 1
-            if requested_mode == "stop" or detector.feed(frame_peak, frame_ms):
+            if requested_mode == "stop" or detector.feed(
+                args.threshold if speech else 0, frame_ms
+            ):
+                break
+            # A Cancel may have arrived while this frame was being read. Never
+            # put an already-read frame on the wire after that request.
+            requested_mode = control_mode(
+                requested_mode, stop_request(args.control_file)
+            )
+            if requested_mode in ("stop", "cancel"):
                 break
             ws.send(data, opcode=websocket.ABNF.OPCODE_BINARY)
             # Partials are the only feedback the operator gets while speaking;
@@ -495,7 +597,7 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
         if requested_mode != "cancel":
             ws.send(json.dumps({"type": "flush"}))
             ws.send(json.dumps({"type": "stop"}))
-            deadline = time.monotonic() + 5.0
+            deadline = time.monotonic() + final_drain_timeout(args.model)
             while time.monotonic() < deadline:
                 try:
                     message = results.get(timeout=0.2)
@@ -540,6 +642,8 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
     # A stuck ASR loop can emit text from room noise alone. No frame above the
     # threshold means there was no speech to transcribe, so discard that text
     # instead of sending it to the chat pipeline.
+    # The gate now uses a sustained signal (is_speech) rather than a single
+    # peak sample, so real quiet speech survives while room noise does not.
     heard_nothing = level_speech_frames == 0
     if heard_nothing:
         transcript = ""
@@ -559,8 +663,9 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
             print(
                 "  that is room noise, not speech -- the microphone in use is "
                 "likely muted, too quiet, or not the one you are speaking "
-                "into.\n  check Windows Sound settings > Recording, or run "
-                "scripts\\voice-levels.ps1 to see which devices carry signal.",
+                "into.\n  check Windows Sound settings > Recording and set "
+                "[voice] device in config\\settings.toml to the index of the "
+                "input that carries signal.",
                 file=sys.stderr,
             )
     emit_level()

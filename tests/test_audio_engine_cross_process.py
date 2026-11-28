@@ -85,9 +85,10 @@ class TestEngineMicCapture(unittest.TestCase):
         self.engine = AudioEngine(coordinator=AudioCoordinator())
         self.engine.start(mode="exclusive")
 
-    def test_start_mic_capture_without_pyaudio(self):
-        # PyAudio is not available in the main .venv, so _ensure_pa returns
-        # False and start_mic_capture returns False.
+    @patch.object(AudioEngine, "_ensure_sidecar", return_value=False)
+    def test_start_mic_capture_without_sidecar(self, _mock_ensure_sidecar):
+        # The sidecar owns the physical device in the main process, so no
+        # sidecar means no capture even when the logical reservation succeeds.
         self.engine.reserve_mic(threading.get_ident())
         result = self.engine.start_mic_capture(lambda *a: None)
         self.assertFalse(result)
@@ -100,8 +101,14 @@ class TestEngineMicCapture(unittest.TestCase):
         # Should not raise when no capture was started.
         self.engine.stop_mic_capture()
 
-    def test_open_mic_stream_without_pyaudio(self):
+    @patch.object(AudioEngine, "_ensure_sidecar", return_value=False)
+    def test_open_mic_stream_without_sidecar(self, _mock_ensure_sidecar):
         self.engine.reserve_mic(threading.get_ident())
+        result = self.engine.open_mic_stream(lambda *a: None)
+        self.assertFalse(result)
+
+    @patch.object(AudioEngine, "_ensure_sidecar", return_value=True)
+    def test_open_mic_stream_without_reservation(self, _mock_ensure_sidecar):
         result = self.engine.open_mic_stream(lambda *a: None)
         self.assertFalse(result)
 
