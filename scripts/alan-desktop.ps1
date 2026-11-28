@@ -168,35 +168,55 @@ function Test-AlanAudioIdentity {
 }
 
 # Both TTS engines share the 8182 wire protocol and run under env\tts\python.
-# The launcher starts Piper, but an already-running OmniVoice server is just as
-# much Alan's service. Rejecting it used to abort the desktop launch with
-# "unsafe service ownership" even though /ready reported a loaded model.
-function Test-AlanPiperIdentity {
+# Ownership and engine choice are separate checks: OmniVoice is still Alan's
+# service, but on this CPU box it needs minutes to say one sentence. Treating
+# "one of ours" as good enough made the launcher reuse it and left Alan silent
+# for two minutes after every reply, so the launcher replaces it with Piper.
+function Test-AlanTtsIdentityForScript {
     param(
         [AllowNull()][object]$Identity,
+        [Parameter(Mandatory = $true)][string]$ScriptName,
         [string]$Root = (Get-AlanLauncherRoot)
     )
     if ($null -eq $Identity -or -not $Identity.Inspectable -or $Identity.Ambiguous) {
         return $false
     }
     $expectedExe = ConvertTo-AlanAbsolutePath (Join-Path $Root 'env\tts\python\python.exe')
-    $expectedScripts = @(
-        (ConvertTo-AlanAbsolutePath (Join-Path $Root 'src\tts_server_piper.py')),
-        (ConvertTo-AlanAbsolutePath (Join-Path $Root 'src\tts_server.py'))
-    )
+    $expectedScript = ConvertTo-AlanAbsolutePath (Join-Path $Root $ScriptName)
     $exeOk = [string]::Equals(
         [string]$Identity.ExecutablePath, $expectedExe, [StringComparison]::OrdinalIgnoreCase
     )
     $command = [string]$Identity.CommandLine
     $cmdOk = -not [string]::IsNullOrWhiteSpace($command)
     if ($cmdOk) {
-        $cmdOk = @(
-            $expectedScripts | Where-Object {
-                $command.IndexOf([string]$_, [StringComparison]::OrdinalIgnoreCase) -ge 0
-            }
-        ).Count -gt 0
+        $cmdOk = $command.IndexOf($expectedScript, [StringComparison]::OrdinalIgnoreCase) -ge 0
     }
     return ($exeOk -and $cmdOk)
+}
+
+function Test-AlanPiperEngineIdentity {
+    param(
+        [AllowNull()][object]$Identity,
+        [string]$Root = (Get-AlanLauncherRoot)
+    )
+    return Test-AlanTtsIdentityForScript -Identity $Identity -ScriptName 'src\tts_server_piper.py' -Root $Root
+}
+
+function Test-AlanOmniVoiceIdentity {
+    param(
+        [AllowNull()][object]$Identity,
+        [string]$Root = (Get-AlanLauncherRoot)
+    )
+    return Test-AlanTtsIdentityForScript -Identity $Identity -ScriptName 'src\tts_server.py' -Root $Root
+}
+
+function Test-AlanPiperIdentity {
+    param(
+        [AllowNull()][object]$Identity,
+        [string]$Root = (Get-AlanLauncherRoot)
+    )
+    return ((Test-AlanPiperEngineIdentity -Identity $Identity -Root $Root) -or
+            (Test-AlanOmniVoiceIdentity -Identity $Identity -Root $Root))
 }
 
 function Get-AlanIdentityState {
@@ -382,6 +402,20 @@ function Get-AlanAudioReuseDecision {
     if (-not (Test-AlanAudioIdentity -Identity $Identity -Root $Root)) { return 'unrelated' }
     if (-not $TokenPresent) { return 'restart' }
     return 'reuse'
+}
+
+# "Alan owns the port" is not enough for TTS. The OmniVoice sidecar is verified
+# Alan code, but its measured synthesis time on this box is minutes, not
+# seconds; reusing it is what made replies arrive long after they were typed.
+function Get-AlanTtsReuseDecision {
+    param(
+        [AllowNull()][object]$Identity,
+        [string]$Root = (Get-AlanLauncherRoot)
+    )
+    if ($null -eq $Identity) { return 'start' }
+    if (Test-AlanPiperEngineIdentity -Identity $Identity -Root $Root) { return 'reuse' }
+    if (Test-AlanOmniVoiceIdentity -Identity $Identity -Root $Root) { return 'restart' }
+    return 'unrelated'
 }
 
 function Test-AlanWebSocketResponse {
@@ -746,6 +780,29 @@ function Stop-AlanStaleAudioService {
     }
 }
 
+function Stop-AlanStaleTtsService {
+    param(
+        [Parameter(Mandatory = $true)][object]$Identity,
+        [Parameter(Mandatory = $true)][int]$Port,
+        [string]$Root = (Get-AlanLauncherRoot)
+    )
+    # Same rule as the audio sidecar: recheck identity, and stop only the exact
+    # verified OmniVoice process that is too slow to be usable on this box.
+    $current = Get-AlanServiceIdentityForPort -Port $Port -Root $Root
+    if (-not (Test-AlanProcessIdentityMatch -Expected $Identity -Actual $current)) {
+        throw 'stale TTS sidecar identity changed before replacement'
+    }
+    if (-not (Test-AlanOmniVoiceIdentity -Identity $current -Root $Root)) {
+        throw 'refusing to replace TTS port owner that is no longer the verified OmniVoice sidecar'
+    }
+    $record = New-AlanManagedRecord -Kind 'piper-stale' -CleanupOrder 2 -Process $null -Identity $current
+    Stop-AlanManagedProcess -Record $record -Root $Root
+    $after = Get-AlanServiceIdentityForPort -Port $Port -Root $Root
+    if ($null -ne $after) {
+        throw ("stale TTS sidecar still owns port {0} after replacement stop" -f $Port)
+    }
+}
+
 function Stop-AlanManagedRecords {
     param(
         [Parameter(Mandatory = $true)][object[]]$Records,
@@ -896,7 +953,13 @@ function Invoke-AlanDesktopLauncher {
             Write-AlanLauncherLog -Message ("reusing audio pid={0}" -f $audioIdentity.ProcessId) -Root $root
         }
 
-        if ($plan.Piper -eq 'start') {
+        $ttsDecision = Get-AlanTtsReuseDecision -Identity $piperIdentity -Root $root
+        if ($ttsDecision -eq 'restart') {
+            Write-AlanLauncherLog -Message ("replacing slow OmniVoice TTS pid={0} with Piper" -f $piperIdentity.ProcessId) -Root $root
+            Stop-AlanStaleTtsService -Identity $piperIdentity -Port $PiperPort -Root $root
+            $ttsDecision = 'start'
+        }
+        if ($ttsDecision -eq 'start') {
             Write-AlanLauncherLog -Message 'starting Piper TTS' -Root $root
             $piper = Start-AlanPiperService -Port $PiperPort -Job $job -Root $root
             $managed += $piper
@@ -908,11 +971,13 @@ function Invoke-AlanDesktopLauncher {
                 throw 'Piper port is not owned by the process this launcher started'
             }
             Write-AlanLauncherLog -Message ("piper ready pid={0}" -f $piper.Identity.ProcessId) -Root $root
-        } else {
+        } elseif ($ttsDecision -eq 'reuse') {
             if (-not (Test-AlanPiperReady -Port $PiperPort -TimeoutSeconds 30)) {
                 throw 'existing Piper service did not report a loaded model'
             }
             Write-AlanLauncherLog -Message ("reusing piper pid={0}" -f $piperIdentity.ProcessId) -Root $root
+        } else {
+            throw ("unsafe TTS service ownership: {0}" -f $plan.Reason)
         }
 
         Write-AlanLauncherLog -Message 'launching Alan desktop' -Root $root

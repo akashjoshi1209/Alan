@@ -1,9 +1,11 @@
 # Launch Alan's TTS sidecar on loopback port 8182.
 # Mirrors scripts\whisper-serve.ps1 and scripts\audio-serve.ps1: runs under
 # the dedicated TTS interpreter (env\tts\python), killed when the desktop
-# exits via a Windows Job Object.
+# exits via a Windows Job Object. Piper is the default because OmniVoice needs
+# minutes per sentence on this CPU box; it remains available as an opt-in.
 param(
-    [Parameter()][int]$Port = 8182
+    [Parameter()][int]$Port = 8182,
+    [Parameter()][ValidateSet('Piper', 'OmniVoice')][string]$Engine = 'Piper'
 )
 
 $ErrorActionPreference = "Continue"
@@ -16,7 +18,8 @@ if (-not (Test-Path $py)) {
     exit 1
 }
 
-$sidecar = Join-Path $alanHome "src\tts_server.py"
+$sidecarName = if ($Engine -eq 'Piper') { "src\tts_server_piper.py" } else { "src\tts_server.py" }
+$sidecar = Join-Path $alanHome $sidecarName
 if (-not (Test-Path $sidecar)) {
     Write-Error "TTS sidecar not found: $sidecar"
     exit 1
@@ -52,6 +55,10 @@ $startInfo.RedirectStandardError = $false
 $startInfo.CreateNoWindow = $true
 $env:TTS_PORT = $Port
 $env:TTS_HOST = "127.0.0.1"
+if ($Engine -eq 'Piper') {
+    $env:TTS_VOICE = "en_US-ryan-medium"
+    $env:TTS_VOICES_DIR = (Join-Path $alanHome "data\tts\piper")
+}
 
 $proc = [System.Diagnostics.Process]::Start($startInfo)
 if ($null -eq $proc) {
@@ -82,5 +89,5 @@ if (-not $ownsPort) {
     exit 1
 }
 
-Write-Host "TTS sidecar started pid=$($proc.Id) port=$Port"
+Write-Host "TTS sidecar started pid=$($proc.Id) port=$Port engine=$Engine"
 $proc.WaitForExit()

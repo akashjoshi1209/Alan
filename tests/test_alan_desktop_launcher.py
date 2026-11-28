@@ -64,6 +64,10 @@ def test_decision_matrix_and_pid_reuse_guard() -> None:
     assert data["audio_reuse"] == "reuse"
     assert data["audio_restart"] == "restart"
     assert data["audio_unrelated"] == "unrelated"
+    assert data["tts_none"] == "start"
+    assert data["tts_reuse"] == "reuse"
+    assert data["tts_reuse_omnivoice"] == "restart"
+    assert data["tts_unrelated"] == "unrelated"
 
 
 @pytest.mark.parametrize(
@@ -84,8 +88,8 @@ def test_decision_matrix_and_pid_reuse_guard() -> None:
         (
             "reuse-omnivoice",
             True,
-            ["alan"],
-            ["alan"],
+            ["piper", "alan"],
+            ["piper-stale", "alan", "piper"],
         ),
         (
             "stale-audio",
@@ -177,6 +181,16 @@ def test_audio_serve_pins_alan_home_before_start() -> None:
     start = "$proc = [System.Diagnostics.Process]::Start($startInfo)"
     assert assignment in text
     assert text.index(assignment) < text.index(start)
+
+
+def test_tts_serve_defaults_to_fast_piper_engine() -> None:
+    """The standalone sidecar launcher must not default back to slow OmniVoice."""
+    script = Path(__file__).parents[1] / "scripts" / "tts-serve.ps1"
+    text = script.read_text(encoding="utf-8")
+
+    assert "src\\tts_server_piper.py" in text
+    assert '$env:TTS_VOICE = "en_US-ryan-medium"' in text
+    assert '$env:TTS_VOICES_DIR = (Join-Path $alanHome "data\\tts\\piper")' in text
 
 
 def test_unrelated_owner_is_never_started_or_stopped() -> None:

@@ -96,6 +96,11 @@ if ($Scenario -eq 'decision') {
     $audioRestart = Get-AlanAudioReuseDecision -Identity $audio -TokenPresent $false -Root $root
     $audioUnrelated = Get-AlanAudioReuseDecision -Identity $unrelated -TokenPresent $true -Root $root
 
+    $ttsNone = Get-AlanTtsReuseDecision -Identity $null -Root $root
+    $ttsReuse = Get-AlanTtsReuseDecision -Identity $piper -Root $root
+    $ttsReuseOmniVoice = Get-AlanTtsReuseDecision -Identity $omnivoice -Root $root
+    $ttsUnrelated = Get-AlanTtsReuseDecision -Identity $unrelated -Root $root
+
     $reusedPid = Test-AlanProcessIdentityMatch -Expected $audio `
         -Actual (Get-FakeAudioIdentity -ProcId $audio.ProcessId -Creation '1999-01-01T00:00:00Z')
     $sameIdentity = Test-AlanProcessIdentityMatch -Expected $audio `
@@ -111,6 +116,10 @@ if ($Scenario -eq 'decision') {
         audio_reuse     = $audioReuse
         audio_restart   = $audioRestart
         audio_unrelated = $audioUnrelated
+        tts_none        = $ttsNone
+        tts_reuse       = $ttsReuse
+        tts_reuse_omnivoice = $ttsReuseOmniVoice
+        tts_unrelated   = $ttsUnrelated
         reused_pid      = $reusedPid
         same_identity   = $sameIdentity
         shutdown_owned  = Get-AlanShutdownDecision -Owned $true
@@ -226,7 +235,7 @@ function Stop-AlanManagedProcess {
     $script:Calls.Add(('stop:{0}:{1}' -f $Record.Kind, $procId))
     $script:Stops.Add([string]$Record.Kind)
     $script:Running[$procId] = $false
-    if ($Record.Kind -eq 'piper') { $script:PortState[8182] = $null }
+    if ($Record.Kind -in @('piper', 'piper-stale')) { $script:PortState[8182] = $null }
     if ($Record.Kind -like 'audio-sidecar*') { $script:PortState[8183] = $null }
 }
 
