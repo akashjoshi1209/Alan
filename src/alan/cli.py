@@ -16,7 +16,7 @@ from . import __version__
 from . import theme
 from .assistant import Alan, session_path
 from .audio_coordinator import AudioCoordinator
-from .audio_engine import AudioEngine, SessionMode
+from .audio_engine import AudioEngine, PLAYBACK_SAMPLE_RATE, SessionMode
 from .chatfeed import ChatFeed
 from .config import (
     COGNEE_DIR,
@@ -917,7 +917,7 @@ def voice(
     engine = None
     cross_lock_acquired = False
     try:
-        engine = AudioEngine()
+        engine = AudioEngine(playback_sample_rate=PLAYBACK_SAMPLE_RATE)
         engine.start(mode=SessionMode.EXCLUSIVE)
         if engine.acquire_cross_process_lock():
             cross_lock_acquired = True
@@ -1030,7 +1030,7 @@ def chat(
             # Try engine-based capture first; fall back to subprocess recorder.
             cross_lock_acquired = False
             if _cli_audio_engine is None:
-                _cli_audio_engine = AudioEngine()
+                _cli_audio_engine = AudioEngine(playback_sample_rate=PLAYBACK_SAMPLE_RATE)
                 _cli_audio_engine.start(mode=SessionMode.EXCLUSIVE)
             if _cli_audio_engine.acquire_cross_process_lock():
                 cross_lock_acquired = True

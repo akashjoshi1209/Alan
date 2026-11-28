@@ -393,6 +393,12 @@ class AudioSidecar:
         self.start_pyaudio()
         assert self._pa is not None
         with self._playback_buffer_lock:
+            # The byte budget is two *seconds* of audio, not a fixed byte count
+            # borrowed from the 16 kHz capture rate.  At Piper's 22.05 kHz the
+            # same limit in bytes would drop a chunk of every long reply.
+            self._playback_buffer_max_bytes = int(
+                PLAYBACK_BUFFER_SECONDS * SAMPLE_WIDTH * channels * sample_rate
+            )
             # A new utterance gets a fresh audible timeline; counters from a
             # previous session must not leak into AEC position estimates.
             self._playback_frames_consumed = 0

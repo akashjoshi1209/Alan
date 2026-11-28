@@ -24,7 +24,7 @@ $script:AlanPolls = 0
 $script:AlanExitAfter = 2
 $script:AudioReady = $true
 $script:PiperReady = $true
-$script:PiperModel = 'en_US-joe-medium'
+$script:PiperModel = 'en_US-lessac-medium'
 $script:AudioTokenPresent = $true
 $script:Scenario = $Scenario
 

@@ -80,8 +80,10 @@ class FakeAudioEngine:
     """Records the sidecar control frames and PCM frames Neon submits."""
 
     def __init__(self, *, connected: bool = True, connect_ok: bool | None = None,
-                 ack_reserve: bool = True, blocking_sleep: bool = False):
+                 ack_reserve: bool = True, blocking_sleep: bool = False,
+                 playback_sample_rate: int = 16000):
         self._sample_rate = 16000
+        self._playback_sample_rate = playback_sample_rate
         self._frames_per_buffer = 512
         self.connected = connected
         self.connect_ok = connected if connect_ok is None else connect_ok
@@ -113,7 +115,7 @@ class FakeAudioEngine:
         with self._lock:
             self.control_messages.append({
                 "type": "playback.start",
-                "sample_rate": self._sample_rate,
+                "sample_rate": self._playback_sample_rate,
                 "channels": 1,
                 "frames_per_buffer": self._frames_per_buffer,
             })
@@ -232,6 +234,30 @@ class NeonSpeechLifecycleTest(unittest.TestCase):
         self.assertTrue(health["ok"])
         self.assertTrue(health["playback_ok"])
         self.assertFalse(health["audible"])
+
+    def test_native_piper_wav_is_not_resampled_for_speaker(self):
+        engine = FakeAudioEngine(playback_sample_rate=22050)
+        output = NeonSpeechOutput(
+            self.settings,
+            coordinator=self.coordinator,
+            engine=engine,
+            synthesizer=lambda settings, text: _wav_bytes(rate=22050),
+            ready_check=lambda settings: (True, "ready"),
+            sleep=engine.sleep,
+        )
+        self.output = output
+
+        self.assertTrue(output.speak("native rate matters"))
+        self.assertTrue(_wait_for(engine.finished.is_set))
+
+        starts = [
+            message
+            for message in engine.control_messages
+            if message["type"] == "playback.start"
+        ]
+        self.assertEqual(22050, starts[0]["sample_rate"])
+        self.assertEqual(4096 * 2, len(b"".join(engine.output_frames)))
+        self.assertEqual(4096 * 2, len(b"".join(engine.reference_frames)))
 
     def test_stop_cancels_the_real_playback_session(self):
         output = self._make_output(blocking_sleep=True)

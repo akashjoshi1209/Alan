@@ -18,11 +18,11 @@ Piper (rhasspy/piper, MIT) is the CPU-sized engine that doc names as the fix:
 a VITS voice is a few tens of MB of ONNX and synthesizes **faster than real
 time** on this CPU. Measured here for a 7-second utterance, per voice:
 
+    en_US-lessac-medium     1.39 s   RTF 0.19   (current desktop default -- smooth male)
+    en_US-joe-medium        1.43 s   RTF 0.20   (calm male)
     en_US-ryan-medium       1.41 s   RTF 0.22   (old default -- male, reads "Alan")
-    en_US-joe-medium        1.43 s   RTF 0.20   (current desktop default -- clean male)
     en_US-hfc_female-medium 1.42 s   RTF 0.20
     en_US-amy-medium        1.68 s   RTF 0.19
-    en_US-lessac-medium     1.39 s   RTF 0.19
     en_GB-alba-medium       1.69 s   RTF 0.21
 
 i.e. ~1.4 s to say ~7 s, so a reply is *shorter* arriving than it is to hear
@@ -58,7 +58,7 @@ Endpoints
 
 Environment
 -----------
-``TTS_VOICE``        voice name without extension. Default ``en_US-joe-medium``,
+``TTS_VOICE``        voice name without extension. Default ``en_US-lessac-medium``,
                      the clean male voice chosen for long listening sessions.
 ``TTS_VOICES_DIR``   directory holding ``<voice>.onnx`` (+ ``.onnx.json``).
                      Default ``<repo>\\data\\tts\\piper``.
@@ -86,13 +86,26 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse
 
+
+class AlanHTTPServer(ThreadingHTTPServer):
+    """A TTS listener that refuses to share its port with a second process.
+
+    ``HTTPServer`` enables ``SO_REUSEADDR`` by default. On Windows that lets a
+    second Piper bind 8182 too and silently take over later requests, leaving
+    the desktop launcher looking at a listener identity that changes between
+    inspection and replacement. Alan wants one unambiguous owner.
+    """
+
+    allow_reuse_address = False
+
+
 PROTOCOL_VERSION = 1
 
 HOST = os.environ.get("TTS_HOST", "127.0.0.1")
 PORT = int(os.environ.get("TTS_PORT", "8182"))
 #: A voice name, not a path: the file is resolved against VOICES_DIR so the
 #: serve script can name one and the operator can see which.
-VOICE_NAME = os.environ.get("TTS_VOICE", "en_US-joe-medium")
+VOICE_NAME = os.environ.get("TTS_VOICE", "en_US-lessac-medium")
 #: Where the voices live. Defaults to the repo's own data tree -- this file is
 #: ``<repo>\\src\\tts_server_piper.py``, so two parents up is the root. Data is
 #: git-ignored with the rest of the runtime tree: voices stay on this machine.
@@ -341,7 +354,7 @@ def main() -> None:
     if not load_model():
         LOG.warning("voice did not load: %s", _LOAD_ERROR)
 
-    server = ThreadingHTTPServer((HOST, PORT), Handler)
+    server = AlanHTTPServer((HOST, PORT), Handler)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

@@ -249,5 +249,27 @@ class SynthesizeTest(unittest.TestCase):
         self.assertEqual(ctx.exception.code, 404)
 
 
+class SingleOwnerServerTest(unittest.TestCase):
+    """Only one Piper process may own 8182 at a time.
+
+    HTTPServer defaults to SO_REUSEADDR. On Windows that lets a second process
+    bind the same port and silently steal later requests, which made the
+    desktop launcher see the listener identity change mid-restart.
+    """
+
+    def test_server_class_refuses_shared_bind(self) -> None:
+        self.assertIs(piper.AlanHTTPServer.allow_reuse_address, False)
+
+    def test_main_uses_the_single_owner_server(self) -> None:
+        server = mock.MagicMock()
+        with mock.patch.object(piper, "load_model", return_value=True), \
+             mock.patch.object(piper, "AlanHTTPServer", return_value=server) as ctor:
+            piper.main()
+
+        ctor.assert_called_once_with((piper.HOST, piper.PORT), piper.Handler)
+        server.serve_forever.assert_called_once_with()
+        server.server_close.assert_called_once_with()
+
+
 if __name__ == "__main__":
     unittest.main()

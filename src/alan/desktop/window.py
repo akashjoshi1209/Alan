@@ -12,7 +12,7 @@ from PySide6.QtWidgets import QMainWindow
 from alan.assistant import Alan
 from alan.config import HOME, load_settings
 from alan.speech_output import SpeechOutput
-from alan.audio_engine import AudioEngine, SessionMode
+from alan.audio_engine import AudioEngine, PLAYBACK_SAMPLE_RATE, SessionMode
 from alan.audio_coordinator import AudioCoordinator
 from alan.tools.music import MusicTools
 from .bridge import AlanBridge
@@ -133,7 +133,10 @@ class AlanDesktopWindow(QMainWindow):
             # Initialize audio engine + coordinator for voice capture / TTS playback.
             try:
                 self._audio_coordinator = AudioCoordinator()
-                self._audio_engine = AudioEngine(coordinator=self._audio_coordinator)
+                self._audio_engine = AudioEngine(
+                    coordinator=self._audio_coordinator,
+                    playback_sample_rate=PLAYBACK_SAMPLE_RATE,
+                )
                 self._audio_engine.start(SessionMode.EXCLUSIVE)
             except Exception as exc:
                 print(f"[audio] engine init failed: {exc}")

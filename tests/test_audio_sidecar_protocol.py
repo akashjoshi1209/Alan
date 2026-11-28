@@ -648,6 +648,27 @@ class TestBinaryPcm(unittest.TestCase):
         asyncio.run(sidecar._pcm_message(ws, b"mine", owner))
         sidecar.submit_playback_pcm.assert_called_once_with(b"mine")
 
+    def test_playback_buffer_budget_follows_speaker_rate(self):
+        sidecar = sidecar_mod.AudioSidecar()
+        sidecar.start_pyaudio = mock.Mock()  # type: ignore[method-assign]
+        stream = mock.Mock()
+        pa = mock.Mock()
+        pa.open.return_value = stream
+        sidecar._pa = pa
+        try:
+            sidecar.start_playback(
+                "client", sample_rate=22050, channels=1, frames_per_buffer=1024
+            )
+            expected = int(
+                sidecar_mod.PLAYBACK_BUFFER_SECONDS
+                * sidecar_mod.SAMPLE_WIDTH
+                * 1
+                * 22050
+            )
+            self.assertEqual(expected, sidecar._playback_buffer_max_bytes)
+        finally:
+            sidecar.stop_playback()
+
     def test_playback_buffer_bound_does_not_crash_on_drop(self):
         sidecar = sidecar_mod.AudioSidecar()
         sidecar._playback_buffer_max_bytes = 4

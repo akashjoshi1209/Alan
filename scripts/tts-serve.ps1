@@ -6,7 +6,7 @@
 param(
     [Parameter()][int]$Port = 8182,
     [Parameter()][ValidateSet('Piper', 'OmniVoice')][string]$Engine = 'Piper',
-    [Parameter()][string]$Voice = 'en_US-joe-medium'
+    [Parameter()][string]$Voice = 'en_US-lessac-medium'
 )
 
 $ErrorActionPreference = "Continue"

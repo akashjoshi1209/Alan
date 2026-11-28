@@ -628,13 +628,30 @@ class VoiceCommandTest(unittest.TestCase):
         self.assertIn("[voice]", result.output)
 
 
-class PlaybackResamplingTest(unittest.TestCase):
-    """Piper emits 22.05 kHz; the sidecar speaker stream is 16 kHz.
+class PlaybackRateSelectionTest(unittest.TestCase):
+    """Only a real numeric speaker rate may override the capture rate."""
 
-    The sidecar submits playback bytes verbatim, so the conversion has to
-    happen before the bytes reach AudioEngine.  These tests use only the
-    standard library and a mock engine: no physical device, no Piper, no
-    WebSocket connection.
+    def test_loose_mock_without_playback_rate_falls_back(self) -> None:
+        engine = mock.Mock()
+        engine._sample_rate = 16000
+
+        self.assertEqual(16000, voice._playback_rate(engine, 22050))
+
+    def test_numeric_playback_rate_is_used(self) -> None:
+        engine = mock.Mock()
+        engine._sample_rate = 16000
+        engine._playback_sample_rate = 22050
+
+        self.assertEqual(22050, voice._playback_rate(engine, 16000))
+
+
+class PlaybackResamplingTest(unittest.TestCase):
+    """Piper emits 22.05 kHz; the speaker should play it at that rate.
+
+    The sidecar submits playback bytes verbatim, so any genuinely different
+    rate has to be converted before the bytes reach AudioEngine.  These tests
+    use only the standard library and a mock engine: no physical device, no
+    Piper, no WebSocket connection.
     """
 
     def test_22050_hz_pcm_is_converted_to_16000_hz(self) -> None:
@@ -667,6 +684,23 @@ class PlaybackResamplingTest(unittest.TestCase):
         reference = engine.submit_frame.call_args.kwargs
         self.assertEqual(reference["data"], pcm)
         self.assertEqual(reference["sample_rate"], 16000)
+
+    def test_piper_rate_is_preserved_when_speaker_uses_native_rate(self) -> None:
+        """22.05 kHz speech must not be crushed down to the microphone rate."""
+        pcm = _tone_pcm(22050, 440, seconds=0.1)
+        engine = _playback_engine()
+        engine._playback_sample_rate = 22050
+
+        voice._play(_wav_bytes(pcm, rate=22050), engine=engine)
+
+        output_calls = engine.submit_output_frame.call_args_list
+        submitted = b"".join(call.args[0] for call in output_calls)
+        self.assertEqual(submitted, pcm, "Piper PCM was resampled unnecessarily")
+        for call in output_calls:
+            self.assertEqual(call.kwargs["sample_rate"], 22050)
+        reference = engine.submit_frame.call_args.kwargs
+        self.assertEqual(reference["data"], pcm)
+        self.assertEqual(reference["sample_rate"], 22050)
 
     def test_resampled_output_and_aec_reference_are_identical(self) -> None:
         pcm = _tone_pcm(22050, 440, seconds=0.1)

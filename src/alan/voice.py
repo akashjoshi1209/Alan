@@ -994,6 +994,22 @@ def _sinc(x: float) -> float:
     return math.sin(math.pi * x) / (math.pi * x)
 
 
+def _playback_rate(engine: object, default: int) -> int:
+    """Return the speaker rate negotiated for ``engine``.
+
+    Loose mocks and partially built engines can expose an auto-created
+    ``_playback_sample_rate`` attribute that is not a number.  Only a real
+    numeric override wins; otherwise the capture rate (or the WAV's own rate)
+    is the safe fallback.
+    """
+    rate = getattr(engine, "_playback_sample_rate", None)
+    if not isinstance(rate, int) or isinstance(rate, bool):
+        rate = getattr(engine, "_sample_rate", None)
+    if not isinstance(rate, int) or isinstance(rate, bool):
+        return int(default)
+    return rate
+
+
 def _resample_pcm(
     pcm: bytes,
     *,
@@ -1004,9 +1020,10 @@ def _resample_pcm(
 ) -> bytes:
     """Band-limited sample-rate conversion for signed 16-bit PCM.
 
-    The Audio I/O sidecar opens its speaker stream at the engine's rate and
-    plays the bytes it is sent verbatim; it never resamples.  Piper produces
-    22.05 kHz audio, so the mismatch has to be corrected here or speech plays
+    The Audio I/O sidecar opens its speaker stream at the negotiated rate and
+    plays the bytes it is sent verbatim; it never resamples.  Production opens
+    that stream at Piper's native 22.05 kHz, so no conversion is needed there;
+    a genuinely different rate must still be corrected here or speech plays
     slow and low-pitched.
 
     A windowed-sinc (Lanczos) polyphase filter is used: the cutoff is scaled
@@ -1096,9 +1113,9 @@ def _play(wav: bytes, engine: Optional[AudioEngine] = None) -> None:
     """Submit WAV audio to the Audio I/O sidecar for physical playback.
 
     Parses the WAV container, band-limits and resamples the PCM to the
-    engine's sample rate, then submits it to the engine's output buffer, which
-    the sidecar consumes through its PyAudio output stream.  The main process
-    never touches a physical audio device.
+    speaker's negotiated sample rate, then submits it to the engine's output
+    buffer, which the sidecar consumes through its PyAudio output stream.  The
+    main process never touches a physical audio device.
 
     If ``engine`` is provided, the resampled payload is submitted to the
     engine's output buffer for playback through the sidecar, and the same
@@ -1121,10 +1138,10 @@ def _play(wav: bytes, engine: Optional[AudioEngine] = None) -> None:
                 sample_width = w.getsampwidth()
                 pcm_data = w.readframes(w.getnframes())
 
-        # The sidecar plays raw PCM at the engine's rate; Piper normally
-        # synthesises at 22.05 kHz.  Resample first so both playback and the
-        # AEC reference describe the samples that actually reach the speaker.
-        target_rate = int(engine._sample_rate)
+        # The sidecar plays raw PCM at the speaker's negotiated rate.  When that
+        # is Piper's native 22.05 kHz, the bytes pass through unchanged; only a
+        # genuinely different rate (e.g. a 16 kHz voice) is converted.
+        target_rate = _playback_rate(engine, sample_rate)
         pcm_data = _resample_pcm(
             pcm_data,
             source_rate=sample_rate,

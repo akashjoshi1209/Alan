@@ -200,10 +200,10 @@ def test_tts_scripts_use_the_same_calm_male_piper_voice() -> None:
     sidecar = (root / "src" / "tts_server_piper.py").read_text(encoding="utf-8")
 
     assert "src\\tts_server_piper.py" in serve
-    assert "[string]$Voice = 'en_US-joe-medium'" in serve
+    assert "[string]$Voice = 'en_US-lessac-medium'" in serve
     assert "$env:TTS_VOICE = $Voice" in serve
-    assert "'en_US-joe-medium'" in desktop
-    assert 'VOICE_NAME = os.environ.get("TTS_VOICE", "en_US-joe-medium")' in sidecar
+    assert "'en_US-lessac-medium'" in desktop
+    assert 'VOICE_NAME = os.environ.get("TTS_VOICE", "en_US-lessac-medium")' in sidecar
     assert re.search(r"TTS_VOICE\s*=\s*\$script:AlanTtsVoice", desktop)
     assert "[Environment]::SetEnvironmentVariable" in desktop
     # A touch slower than 1.0 so a two-hour listening session stays easy.

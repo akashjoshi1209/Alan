@@ -45,11 +45,15 @@ PROTOCOL_VERSION = 1
 AUDIO_SIDECAR_PORT = int(os.environ.get("AUDIO_PORT", "8183"))
 AUDIO_SIDECAR_HOST = os.environ.get("AUDIO_HOST", "127.0.0.1")
 
-#: Capture/playback format.
+#: Audio format.  Capture is 16 kHz for Whisper; Piper synthesises at 22.05 kHz.
+#: Keeping the speaker at Piper's native rate preserves the upper speech band
+#: instead of band-limiting every reply to the old-telephone 8 kHz ceiling.
 SAMPLE_RATE = 16000
+CAPTURE_SAMPLE_RATE = SAMPLE_RATE
+PLAYBACK_SAMPLE_RATE = 22050
 CHANNELS = 1
 SAMPLE_WIDTH = 2  # int16
-FRAMES_PER_BUFFER = 1024  # 64 ms at 16 kHz
+FRAMES_PER_BUFFER = 1024  # 64 ms at 16 kHz, 46 ms at 22.05 kHz
 
 #: Token file path written by the audio sidecar at startup.  The main process
 #: reads it and presents the token in the ``hello`` frame for authentication.
@@ -181,13 +185,20 @@ class AudioEngine:
     def __init__(
         self,
         coordinator: Optional[AudioCoordinator] = None,
-        sample_rate: int = 16000,
-        frames_per_buffer: int = 1024,
+        sample_rate: int = CAPTURE_SAMPLE_RATE,
+        frames_per_buffer: int = FRAMES_PER_BUFFER,
         sidecar_host: str = AUDIO_SIDECAR_HOST,
         sidecar_port: int = AUDIO_SIDECAR_PORT,
+        playback_sample_rate: Optional[int] = None,
     ) -> None:
         self._coordinator = coordinator
         self._sample_rate = sample_rate
+        #: Physical speaker rate.  Defaults to the capture rate for compatibility
+        #: with existing callers, but production callers pass 22.05 kHz so Piper
+        #: audio is played without a lossy downsample.
+        self._playback_sample_rate = (
+            playback_sample_rate if playback_sample_rate is not None else sample_rate
+        )
         self._frames_per_buffer = frames_per_buffer
         self._sidecar_host = sidecar_host
         self._sidecar_port = sidecar_port
@@ -238,7 +249,10 @@ class AudioEngine:
         self._output_buffer_bytes: int = 0
         self._output_max_buffer_seconds: float = 2.0
         self._output_max_bytes: int = int(
-            self._sample_rate * SAMPLE_WIDTH * CHANNELS * self._output_max_buffer_seconds
+            self._playback_sample_rate
+            * SAMPLE_WIDTH
+            * CHANNELS
+            * self._output_max_buffer_seconds
         )
         self._output_frames_submitted = 0
         self._output_frames_dropped = 0
@@ -817,7 +831,7 @@ class AudioEngine:
         reply = self._send_control(
             {
                 "type": "playback.start",
-                "sample_rate": self._sample_rate,
+                "sample_rate": self._playback_sample_rate,
                 "channels": 1,
                 "frames_per_buffer": self._frames_per_buffer,
             },
@@ -1277,7 +1291,9 @@ class AudioEngine:
                 return None
             frames_consumed = self._playback_samples_consumed
             duration_seconds = (
-                frames_consumed / self._sample_rate if self._sample_rate > 0 else 0.0
+                frames_consumed / self._playback_sample_rate
+                if self._playback_sample_rate > 0
+                else 0.0
             )
             return self._playback_start_monotonic + duration_seconds
 
@@ -1313,6 +1329,7 @@ class AudioEngine:
                 "capture_session_id": self._capture_session_id,
                 "playback_session_id": self._playback_session_id,
                 "sample_rate": self._sample_rate,
+                "playback_sample_rate": self._playback_sample_rate,
                 "frames_per_buffer": self._frames_per_buffer,
             }
 

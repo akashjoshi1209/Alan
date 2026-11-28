@@ -27,6 +27,7 @@ from typing import Callable, Optional
 
 from ..speech_output import SpeechOutput
 from ..voice import (
+    _playback_rate,
     _resample_pcm,
     _synthesize,
     tts_ready,
@@ -412,7 +413,7 @@ class NeonSpeechOutput(SpeechOutput):
                 sample_width = wav_file.getsampwidth()
                 pcm = wav_file.readframes(wav_file.getnframes())
 
-        target_rate = int(getattr(self._engine, "_sample_rate", sample_rate))
+        target_rate = _playback_rate(self._engine, sample_rate)
         pcm = _resample_pcm(
             pcm,
             source_rate=sample_rate,

@@ -246,5 +246,48 @@ class TestEngineStreamStatus(unittest.TestCase):
         self.assertIn("drift_ms_per_s", result)
 
 
+class TestPlaybackSampleRate(unittest.TestCase):
+    """Microphone capture stays at 16 kHz; Piper playback stays at 22.05 kHz.
+
+    Downsampling Piper's 22.05 kHz output to the microphone rate discards
+    everything above 8 kHz and makes the voice sound like a band-limited radio.
+    The two directions must therefore own independent rates.
+    """
+
+    def test_capture_and_playback_rates_are_independent(self):
+        engine = AudioEngine(sample_rate=16000, playback_sample_rate=22050)
+        self.assertEqual(16000, engine._sample_rate)
+        self.assertEqual(22050, engine._playback_sample_rate)
+
+    @patch.object(AudioEngine, "_ensure_sidecar", return_value=True)
+    @patch.object(AudioEngine, "_send_control")
+    def test_reserve_tts_opens_speaker_at_playback_rate(
+        self, send_control, _ensure_sidecar
+    ):
+        send_control.return_value = {
+            "type": "playback.started",
+            "session_id": "playback-1",
+        }
+        engine = AudioEngine(sample_rate=16000, playback_sample_rate=22050)
+        engine.start()
+        self.assertTrue(engine.reserve_tts(threading.get_ident()))
+
+        starts = [
+            call.args[0]
+            for call in send_control.call_args_list
+            if call.args[0].get("type") == "playback.start"
+        ]
+        self.assertEqual(1, len(starts))
+        self.assertEqual(22050, starts[0]["sample_rate"])
+        self.assertEqual(16000, engine._sample_rate)
+
+    def test_playback_timeline_uses_playback_rate(self):
+        engine = AudioEngine(sample_rate=16000, playback_sample_rate=22050)
+        engine.register_playback_start(100.0)
+        engine.register_playback_frames(22050)
+
+        self.assertAlmostEqual(101.0, engine.get_playback_position_monotonic())
+
+
 if __name__ == "__main__":
     unittest.main()

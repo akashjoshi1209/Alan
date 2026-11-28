@@ -20,7 +20,7 @@ from PySide6.QtWebEngineWidgets import QWebEngineView
 
 from alan.assistant import Alan
 from alan.audio_coordinator import AudioCoordinator
-from alan.audio_engine import AudioEngine, SessionMode
+from alan.audio_engine import AudioEngine, PLAYBACK_SAMPLE_RATE, SessionMode
 from alan.config import HOME, LOG_DIR, load_settings
 from alan.core.events import Events
 from alan.voice import tts_ready
@@ -224,7 +224,10 @@ class AlanNeonWindow(QMainWindow):
         # physical playback session instead of only the logical coordinator.
         logger.info("init_alan: initializing audio coordinator and engine")
         self.audio_coordinator = AudioCoordinator()
-        self.audio_engine = AudioEngine(coordinator=self.audio_coordinator)
+        self.audio_engine = AudioEngine(
+            coordinator=self.audio_coordinator,
+            playback_sample_rate=PLAYBACK_SAMPLE_RATE,
+        )
         # The sidecar is optional and best-effort.  A missing, slow or broken
         # sidecar must never prevent the HTTP server from binding and the
         # window from appearing (the original startup regression).  Report the
