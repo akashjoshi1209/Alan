@@ -1,9 +1,21 @@
 # Runtime data and downloaded assets - not source
 data/
-models/
 env/
+# Downloaded ML model binaries (not source code under src/alan/models/)
+**/*.gguf
+**/*.bin
+**/*.pt
+**/*.pth
+**/*.safetensors
+**/*.onnx
 config/.env
 config/custom_providers.json
+config/ami_state.json
+
+# Never commit environment/secret files from any directory
+.env
+.env.*
+*.env
 
 # Third-party content clone (ECC, pinned ef648e01 - see docs/integrations/ecc.md).
 # Only its markdown is read at runtime; a fresh clone restores it with

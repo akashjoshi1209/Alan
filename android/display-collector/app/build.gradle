@@ -1,0 +1,31 @@
+// Phase 3D-D collector app configuration; built with the pinned Gradle 8.7 wrapper.
+plugins {
+    id "com.android.application"
+}
+
+android {
+    namespace "com.alan.phone.displaycollector"
+    compileSdk 34
+
+    defaultConfig {
+        applicationId "com.alan.phone.displaycollector"
+        minSdk 30
+        targetSdk 34
+        versionCode 1
+        versionName "1.0"
+        testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
+    }
+
+    sourceSets {
+        main {
+            // Reuse the existing Phase 3D-B collector source with public-API fixes.
+            java.srcDirs += ["../src/main/java"]
+        }
+    }
+}
+
+dependencies {
+    androidTestImplementation "androidx.test:runner:1.5.2"
+    androidTestImplementation "androidx.test:core:1.5.0"
+    androidTestImplementation "androidx.test.ext:junit:1.1.5"
+}

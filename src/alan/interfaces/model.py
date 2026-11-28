@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from enum import Enum
-from typing import Any, Iterator, Sequence
+from typing import Any, Iterator, Optional, Sequence
 
 from .types import redact
 
@@ -47,8 +47,19 @@ class ModelProvider(ABC):
         return False
 
     @abstractmethod
-    def chat(self, messages: Sequence[dict], system: str | None = None) -> str:
-        """Full reply for the given conversation."""
+    def chat(
+        self,
+        messages: Sequence[dict],
+        system: str | None = None,
+        images: Optional[Sequence[str]] = None,
+    ) -> str:
+        """Full reply for the given conversation.
+
+        ``images`` is an optional list of base64 data URIs (e.g.
+        ``data:image/jpeg;base64,/9j/4AAQ...``) for vision-capable providers.
+        Providers that do not support image input should raise a clear error
+        when images are supplied rather than silently ignoring them.
+        """
 
     def stream(
         self, messages: Sequence[dict], system: str | None = None
@@ -95,9 +106,14 @@ class RoutedModel(ModelProvider):
     def inner(self) -> ModelProvider:
         return self._inner
 
-    def chat(self, messages: Sequence[dict], system: str | None = None) -> str:
+    def chat(
+        self,
+        messages: Sequence[dict],
+        system: str | None = None,
+        images: Optional[Sequence[str]] = None,
+    ) -> str:
         cleaned = _redact_messages(messages, system)
-        return self._inner.chat(cleaned[0], cleaned[1])
+        return self._inner.chat(cleaned[0], cleaned[1], images=images)
 
     def stream(
         self, messages: Sequence[dict], system: str | None = None
@@ -134,7 +150,12 @@ class UnavailableModel(ModelProvider):
     def available(self) -> tuple[bool, str]:
         return False, self.reason
 
-    def chat(self, messages: Sequence[dict], system: str | None = None) -> str:
+    def chat(
+        self,
+        messages: Sequence[dict],
+        system: str | None = None,
+        images: Optional[Sequence[str]] = None,
+    ) -> str:
         raise RuntimeError(
             f"{self.reason}. Start Ollama (scripts/run.ps1) or add a key in "
             "config/.env, then retry."
@@ -174,18 +195,31 @@ def as_model_provider(provider: Any) -> ModelProvider:
     except (TypeError, ValueError):
         priority_value = 100
 
-    local = bool(getattr(inner, "name", "") == "ollama")
+    local = bool(getattr(inner, "name", "") in {"ollama", "ollama-vision"})
 
     class _Adapted(ModelProvider):
         _priority: int = 100
 
-        def chat(self, messages: Sequence[dict], system: str | None = None) -> str:
-            return inner.chat(messages, system)
+        def chat(
+            self,
+            messages: Sequence[dict],
+            system: str | None = None,
+            images: Optional[Sequence[str]] = None,
+        ) -> str:
+            # The adapter is the live egress seam. RoutedModel also redacts, but
+            # it is never constructed on this path -- leaving these calls raw
+            # meant credentials in history went straight to a remote backend.
+            cleaned, clean_system = _redact_messages(messages, system)
+            return inner.chat(cleaned, clean_system, images=images)
 
         def stream(
-            self, messages: Sequence[dict], system: str | None = None
+            self,
+            messages: Sequence[dict],
+            system: str | None = None,
+            images: Optional[Sequence[str]] = None,
         ) -> Iterator[str]:
-            return inner.stream(messages, system)
+            cleaned, clean_system = _redact_messages(messages, system)
+            return inner.stream(cleaned, clean_system, images=images)
 
         def available(self) -> tuple[bool, str]:
             return inner.available()
@@ -218,9 +252,60 @@ def _infer_categories(model: str) -> frozenset[ModelCategory]:
         cats.add(ModelCategory.CODING)
     if any(token in name for token in ("reason", "r1", "qwq", "think", "o1", "o3")):
         cats.add(ModelCategory.REASONING)
-    if any(token in name for token in ("vision", "vl", "-vl", "llava", "multimodal")):
-        cats.add(ModelCategory.VISION)
+    # Model names never grant VISION. Image delivery is a provider
+    # implementation fact plus an explicit operator category, not a guess from
+    # a substring such as "vl" (which also matches unrelated ids).
     return frozenset(cats)
+
+
+def _redact_value(value: Any) -> Any:
+    """Redact strings without changing the shape of structured content."""
+    if isinstance(value, str):
+        return redact(value)
+    if isinstance(value, list):
+        return [_redact_value(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_redact_value(item) for item in value)
+    if isinstance(value, dict):
+        return {key: _redact_value(item) for key, item in value.items()}
+    return value
+
+
+def _redact_content(content: Any) -> Any:
+    """Redact text while preserving mixed text/image message blocks.
+
+    The old implementation called ``str(content)``, which turned a structured
+    ``image_url`` block into a literal Python repr before it reached a provider.
+    Image blocks are copied verbatim (their payload is already a base64 data
+    URI, not a credential); every other string is still passed through the
+    existing redactor.
+    """
+    if isinstance(content, str):
+        return redact(content)
+    if not isinstance(content, list):
+        return content
+    out: list[Any] = []
+    for block in content:
+        if not isinstance(block, dict):
+            out.append(block)
+            continue
+        block_type = str(block.get("type", ""))
+        if block_type in {"image_url", "image", "input_image"}:
+            # Preserve the image source as-is: redacting it corrupts the media,
+            # and stringifying it destroys the block contract.
+            out.append(_copy_value(block))
+            continue
+        out.append(_redact_value(block))
+    return out
+
+
+def _copy_value(value: Any) -> Any:
+    """Shallow structural copy for image blocks (no payload decoding)."""
+    if isinstance(value, list):
+        return [_copy_value(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _copy_value(item) for key, item in value.items()}
+    return value
 
 
 def _redact_messages(
@@ -230,6 +315,7 @@ def _redact_messages(
     for message in messages:
         role = str(message.get("role", "user"))
         content = message.get("content", "")
-        # A model never needs a credential to answer; strip before egress.
-        out.append({"role": role, "content": redact(str(content))})
+        # A model never needs a credential to answer; strip text before egress,
+        # but keep image blocks in their native structured form.
+        out.append({"role": role, "content": _redact_content(content)})
     return out, redact(system) if system else None

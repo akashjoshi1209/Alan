@@ -23,10 +23,15 @@ from ...config import DATA_DIR
 from ...core.atomic import write_atomic
 from ...interfaces.memory import MemoryProvider
 from ...interfaces.types import MemoryItem, MemoryLevel, MemoryType
+from ..access import _can_write, _determine_item_scope, _is_accessible, MemoryAccessContext
 from ..relevance import score as relevance_score
 from ..relevance import session_bonus
 
 _TOKEN = re.compile(r"[a-z0-9]+")
+
+#: Sentinel to distinguish "no context passed" (legacy mode) from
+#: "context=None explicitly" (fail-closed).
+_NO_CONTEXT = object()
 
 _STOPWORDS = frozenset(
     """a an and are as at be by for from has have how i in is it me my of on or
@@ -101,7 +106,22 @@ class JsonMemory(MemoryProvider):
         except OSError as exc:
             return False, f"cannot write to {self.root}: {exc}"
 
-    def remember(self, item: MemoryItem) -> MemoryItem:
+    def remember(self, item: MemoryItem, context: MemoryAccessContext | None = _NO_CONTEXT) -> MemoryItem:
+        # Legacy mode: no context passed, write without access control.
+        if context is _NO_CONTEXT:
+            with self._lock:
+                items = self._load(item.level)
+                items.append(item)
+                self._cache[item.level] = items
+                self._flush(item.level)
+            return item
+        # Fail-closed: missing context denies all writes.
+        if context is None:
+            return None
+        scope = _determine_item_scope(item)
+        if not context.administrative:
+            if not _can_write(context, scope, item):
+                return None
         with self._lock:
             items = self._load(item.level)
             items.append(item)
@@ -109,19 +129,31 @@ class JsonMemory(MemoryProvider):
             self._flush(item.level)
         return item
 
-    def update(self, item_id: str, item: MemoryItem) -> bool:
+    def update(self, item_id: str, item: MemoryItem, context: MemoryAccessContext | None = _NO_CONTEXT) -> bool:
+        # Fail-closed: missing context denies updates.
+        if context is None or context is _NO_CONTEXT:
+            return False
         for level in MemoryLevel:
             with self._lock:
                 items = self._load(level)
                 for index, existing in enumerate(items):
                     if existing.id == item_id:
+                        if not context.administrative:
+                            if not _is_accessible(existing, context):
+                                return False
+                            scope = _determine_item_scope(existing)
+                            if not _can_write(context, scope, existing):
+                                return False
+                            new_scope = _determine_item_scope(item)
+                            if not _can_write(context, new_scope, item):
+                                return False
                         items[index] = item
                         self._cache[level] = items
                         self._flush(level)
                         return True
         return False
 
-    def forget(self, item_id: str | None = None, *, everything: bool = False) -> int:
+    def forget(self, item_id: str | None = None, *, everything: bool = False, context: MemoryAccessContext | None = _NO_CONTEXT) -> int:
         removed = 0
         with self._lock:
             for level in list(MemoryLevel):
@@ -129,11 +161,17 @@ class JsonMemory(MemoryProvider):
                 if not items:
                     continue
                 if everything:
+                    if context is None or context is _NO_CONTEXT:
+                        continue
+                    if not context.administrative:
+                        continue
                     removed += len(items)
                     self._cache[level] = []
                     self._flush(level)
                     continue
                 if item_id is None:
+                    continue
+                if context is None or context is _NO_CONTEXT:
                     continue
                 keep = [i for i in items if i.id != item_id]
                 removed += len(items) - len(keep)
@@ -142,27 +180,38 @@ class JsonMemory(MemoryProvider):
                     self._flush(level)
         return removed
 
-    def retrieve(self, item_id: str) -> MemoryItem | None:
+    def retrieve(self, item_id: str, context: MemoryAccessContext | None = _NO_CONTEXT) -> MemoryItem | None:
+        # Fail-closed: missing context denies all reads.
+        if context is None:
+            return None
         for level in MemoryLevel:
             for item in self._load(level):
                 if item.id == item_id:
+                    if context is not _NO_CONTEXT and not context.administrative:
+                        if not _is_accessible(item, context):
+                            return None
                     item.touched()
                     return item
         return None
 
-    def items(self) -> list[MemoryItem]:
+    def items(self, context: MemoryAccessContext | None = _NO_CONTEXT) -> list[MemoryItem]:
         """Every stored item, oldest first.
 
         The JSON store files one level at a time, so the natural read is
         grouped by level -- but a person cleaning up wants the order things
         were written in, and that is what the timestamp gives.
         """
+        # Fail-closed: missing context denies all reads.
+        if context is None:
+            return []
         found: list[MemoryItem] = []
         for level in MemoryLevel:
             try:
                 found.extend(self._load(level))
             except Exception:  # noqa: BLE001 - one unreadable file is not fatal
                 continue
+        if context is not _NO_CONTEXT and not context.administrative:
+            found = [item for item in found if _is_accessible(item, context)]
         return sorted(found, key=lambda item: item.timestamp)
 
     def search(
@@ -173,7 +222,11 @@ class JsonMemory(MemoryProvider):
         levels: Sequence[MemoryLevel] | None = None,
         min_confidence: float = 0.0,
         session_id: str | None = None,
+        context: MemoryAccessContext | None = _NO_CONTEXT,
     ) -> list[MemoryItem]:
+        # Fail-closed: missing context denies all reads.
+        if context is None:
+            return []
         terms = _terms(query)
         if not terms:
             return []
@@ -182,6 +235,9 @@ class JsonMemory(MemoryProvider):
             for item in self._load(level):
                 if item.is_expired() or item.confidence < min_confidence:
                     continue
+                if context is not _NO_CONTEXT and not context.administrative:
+                    if not _is_accessible(item, context):
+                        continue
                 score = _score(terms, query, item)
                 if score <= 0:
                     continue
@@ -191,8 +247,24 @@ class JsonMemory(MemoryProvider):
         scored.sort(key=lambda pair: pair[0], reverse=True)
         return [item for _score, item in scored[:top_k]]
 
-    def summarize(self, query: str = "", *, top_k: int = 20) -> str:
-        items = self.search(query, top_k=top_k) if query else [
+    def summarize(self, query: str = "", *, top_k: int = 20, context: MemoryAccessContext | None = _NO_CONTEXT) -> str:
+        # Legacy mode: no context passed, return summary without access check.
+        if context is _NO_CONTEXT:
+            items = self.search(query, top_k=top_k) if query else [
+                item for level in MemoryLevel for item in self._load(level)
+            ][:top_k]
+            if not items:
+                return ""
+            by_level: dict[MemoryLevel, list[str]] = {}
+            for item in items:
+                by_level.setdefault(item.level, []).append(item.content.strip())
+            return "\n".join(
+                f"[{level}] " + "; ".join(by_level[level][:5]) for level in sorted(by_level)
+            )
+        # Fail-closed: missing context denies all reads.
+        if context is None:
+            return ""
+        items = self.search(query, top_k=top_k, context=context) if query else [
             item for level in MemoryLevel for item in self._load(level)
         ][:top_k]
         if not items:
@@ -205,16 +277,22 @@ class JsonMemory(MemoryProvider):
             lines.append(f"[{level}] " + "; ".join(by_level[level][:5]))
         return "\n".join(lines)
 
-    def promote_to_long_term(self, item: MemoryItem) -> MemoryItem:
+    def promote_to_long_term(self, item: MemoryItem, context: MemoryAccessContext | None = _NO_CONTEXT) -> MemoryItem:
         """Move to L4 (user) if not already durable, then persist there."""
         with self._lock:
             source = self._load(item.level)
             self._cache[item.level] = [i for i in source if i.id != item.id]
             self._flush(item.level)
+        if context is None or context is _NO_CONTEXT:
+            return item
+        if not context.administrative:
+            scope = _determine_item_scope(item)
+            if not _can_write(context, scope, item):
+                return item
         item.level = MemoryLevel.L4_USER
         if item.type is MemoryType.EPISODE:
             item.type = MemoryType.FACT
-        return self.remember(item)
+        return self.remember(item, context=context)
 
     def stats(self) -> dict[str, int]:
         return {str(level): len(self._load(level)) for level in MemoryLevel}

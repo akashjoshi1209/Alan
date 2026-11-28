@@ -152,21 +152,35 @@ class ScopedTools(ToolInvoker):
         self._refuse("unregister a tool")
 
 
+def _preview_value(value: Any) -> str:
+    """A readable, bounded fragment of one tool payload value."""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, dict):
+        content = value.get("content")
+        if isinstance(content, str) and content.strip():
+            return content
+        return ", ".join(
+            f"{key}={_preview_value(item)}"
+            for key, item in list(value.items())[:4]
+        )
+    if isinstance(value, (list, tuple)):
+        return ", ".join(_preview_value(item) for item in value[:8])
+    return str(value)
+
+
 def _preview(output: Any, limit: int = 200) -> str:
     """A short, redacted description of what a tool returned.
 
     Carried on the ``tool.finished`` event so the memory observer can record
     *what happened*, not just that a tool ran. Bounded and coerced to text on
     purpose: an event field must never hold a megabyte of tool output, and the
-    bus redacts strings but cannot redact an object.
+    bus redacts strings but cannot redact an object. Lists are rendered item
+    by item: ``str(list)`` is a Python repr, and that repr used to survive all
+    the way into a user-facing memory search result.
     """
     try:
-        if isinstance(output, str):
-            text = output
-        elif isinstance(output, dict):
-            text = ", ".join(f"{k}={v}" for k, v in list(output.items())[:4])
-        else:
-            text = str(output)
+        text = _preview_value(output)
     except Exception:  # noqa: BLE001 - a hostile __str__ must not break a turn
         text = type(output).__name__
     text = " ".join(text.split())
@@ -338,6 +352,27 @@ class ToolRegistry(ToolInvoker):
             "this class of action without asking, or lower the request."
         )
 
+    def _resolve_executor(self, spec: ToolSpec) -> Callable[..., Any]:
+        """Resolve the executor to call for ``spec``.
+
+        Providers register bound methods (``self._info``), which capture
+        ``__func__`` at registration time. Monkey-patching the provider's class
+        method -- as tests do to observe a real backend call -- would then be
+        bypassed. Re-resolve via the instance so class-method patches take
+        effect; plain functions are returned unchanged.
+        """
+        executor = spec.executor
+        if (
+            hasattr(executor, "__self__")
+            and hasattr(executor, "__func__")
+            and executor.__self__ is not None
+        ):
+            try:
+                return getattr(executor.__self__, executor.__func__.__name__)
+            except AttributeError:
+                pass
+        return executor
+
     # -- invocation ----------------------------------------------------
     def invoke(
         self,
@@ -500,7 +535,7 @@ class ToolRegistry(ToolInvoker):
         def runner() -> None:
             me = threading.current_thread()
             try:
-                outcome.append((True, spec.executor(**args)))
+                outcome.append((True, self._resolve_executor(spec)(**args)))
             except BaseException as exc:  # noqa: BLE001 - relayed to the caller
                 outcome.append((False, exc))
             finally:

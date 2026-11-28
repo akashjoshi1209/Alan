@@ -9,13 +9,14 @@ import sys
 import time
 from pathlib import Path
 from typing import Any, List, Optional
-
 import typer
 from rich.console import Console
 
 from . import __version__
 from . import theme
 from .assistant import Alan, session_path
+from .audio_coordinator import AudioCoordinator
+from .audio_engine import AudioEngine, SessionMode
 from .chatfeed import ChatFeed
 from .config import (
     COGNEE_DIR,
@@ -32,6 +33,12 @@ from .core.scheduler import parse_when
 from .interfaces.types import PermissionRequest
 from .llm import ProviderError, known_providers
 from .sidecars import ensure_detached
+from .memory.access import (
+    GLOBAL,
+    PROJECT,
+    TASK_PRIVATE,
+    MemoryAccessContext,
+)
 
 # Rich prints box-drawing glyphs (the plan table's borders, the step bullets),
 # and on a Windows console still reporting cp1252 those raise
@@ -177,6 +184,7 @@ _HELP_SECTIONS = [
         ("/activity", "tasks, approvals, recent runs"),
         ("/approve ID, /reject ID", "decide a pending approval"),
         ("/telegram", "phone bridge state"),
+        ("/phone status|pause|kill|resume", "control phone autonomy"),
         ("/schedule", "list scheduled tasks"),
         ("/schedule add TEXT", "schedule a task (say when it should run)"),
         ("/schedule cancel TERM", "cancel task(s) by id or phrase"),
@@ -325,7 +333,12 @@ def _draw_reply(chunks, show_time: bool = True) -> str:
                     live.update(Markdown(text))
     except KeyboardInterrupt:
         console.print(f"\n[dim]{theme.OFF} cancelled[/dim]")
-        return text
+    finally:
+        # Always close the stream to release turn ownership and clean up
+        # the generation worker, even on KeyboardInterrupt.
+        closer = getattr(chunks, "close", None)
+        if closer is not None:
+            closer()
     if not text:
         console.print(f"[dim]{theme.INFO} no reply[/dim]")
     elif show_time:
@@ -403,7 +416,11 @@ def memory(
                     table.add_row(str(level), str(count))
                 console.print(table)
         if query:
-            hits = provider.search(query, top_k=5)
+            ctx = MemoryAccessContext(
+                permitted_scopes=frozenset({GLOBAL}),
+                read_permissions=frozenset({"global"}),
+            )
+            hits = provider.search(query, top_k=5, context=ctx)
             if not hits:
                 console.print("[yellow]no memories matched[/yellow]")
             for hit in hits:
@@ -471,11 +488,15 @@ def ingest(
         # for recall after the session that wrote it is gone. The store derives
         # its own `kind` label from the item, so `alan forget --list` can tell
         # a note from an episode without the caller guessing.
+        ctx = MemoryAccessContext(
+            permitted_scopes=frozenset({GLOBAL}),
+            write_permissions=frozenset({"global"}),
+        )
         provider.remember(MemoryItem(
             content=body,
             level=MemoryLevel.L4_USER,
             source="user",
-        ))
+        ), context=ctx)
     except Exception as exc:  # noqa: BLE001 - report, do not traceback
         console.print(f"[red]failed to store memory: {exc}[/red]")
         raise typer.Exit(code=1)
@@ -515,9 +536,15 @@ def forget(
         console.print(f"[red]no memory backend available: {note}[/red]")
         raise typer.Exit(code=1)
 
+    ctx = MemoryAccessContext(administrative=True)
+    del_ctx = MemoryAccessContext(
+        permitted_scopes=frozenset({GLOBAL}),
+        write_permissions=frozenset({"global"}),
+    )
+
     try:
         if show:
-            items = _everything(provider)
+            items = _everything(provider, context=ctx)
             if not items:
                 console.print("[yellow]memory is empty[/yellow]")
                 return
@@ -540,7 +567,7 @@ def forget(
                     "Add --yes to confirm.[/yellow]"
                 )
                 raise typer.Exit(code=1)
-            removed = provider.forget(everything=True)
+            removed = provider.forget(everything=True, context=ctx)
             console.print(f"[green]removed {removed} item(s) from memory[/green]")
             return
 
@@ -553,7 +580,7 @@ def forget(
             console.print("[yellow]--contains was empty[/yellow]")
             raise typer.Exit(code=1)
 
-        victims = [i for i in _everything(provider) if needle in i.content.lower()]
+        victims = [i for i in _everything(provider, context=del_ctx) if needle in i.content.lower()]
         if not victims:
             console.print(f"[yellow]nothing stored matches {contains!r}[/yellow]")
             return
@@ -563,7 +590,7 @@ def forget(
         for item in victims:
             table.add_row(item.id[:10], item.content.strip().replace("\n", " ")[:70])
         console.print(table)
-        removed = sum(provider.forget(item_id=item.id) for item in victims)
+        removed = sum(provider.forget(item_id=item.id, context=del_ctx) for item in victims)
         console.print(f"[green]removed {removed} item(s)[/green]")
     finally:
         close = getattr(provider, "close", None)
@@ -592,6 +619,13 @@ def _memory_slash(alan, user: str) -> bool:
         return True
 
     store = alan.memory
+    ctx = MemoryAccessContext(
+        conversation_id=alan.session_id,
+        task_id=alan.session_id,
+        permitted_scopes=frozenset({GLOBAL, PROJECT, TASK_PRIVATE}),
+        write_permissions=frozenset({"task_private:" + alan.session_id}),
+    )
+
     if user.startswith("/remember"):
         text = user[len("/remember"):].strip()
         if not text:
@@ -605,7 +639,8 @@ def _memory_slash(alan, user: str) -> bool:
                     content=text,
                     level=MemoryLevel.L4_USER,
                     source="user",
-                ))
+                    session_id=alan.session_id,
+                ), context=ctx)
             except Exception as exc:  # noqa: BLE001 - chat must survive this
                 console.print(f"[red]could not store memory: {exc}[/red]")
             else:
@@ -620,7 +655,7 @@ def _memory_slash(alan, user: str) -> bool:
             console.print("[yellow]usage: /recall QUERY[/yellow]")
             return True
         try:
-            hits = store.search(query, top_k=5, session_id=alan.session_id)
+            hits = store.search(query, top_k=5, session_id=alan.session_id, context=ctx)
         except Exception as exc:  # noqa: BLE001
             console.print(f"[red]recall failed: {exc}[/red]")
             return True
@@ -657,19 +692,19 @@ def _memory_slash(alan, user: str) -> bool:
         # keystroke away.
         forget_session = getattr(store, "forget_session", None)
         if callable(forget_session) and alan.session_id:
-            removed = forget_session(alan.session_id)
+            removed = forget_session(alan.session_id, context=ctx)
             console.print(f"[dim]cleared {removed} item(s) from this session[/dim]")
             console.print(
                 "[dim]use 'alan forget --all --yes' to clear everything[/dim]"
             )
         else:
-            ok = store.forget(everything=True)
+            ok = store.forget(everything=True, context=ctx)
             console.print("[dim]memory cleared[/dim]" if ok
                           else "[red]forget failed[/red]")
     return True
 
 
-def _everything(provider) -> list:
+def _everything(provider, context: MemoryAccessContext | None = None) -> list:
     """Every stored item, whatever the query.
 
     `search` cannot be used for this: it is relevance-ranked and gated, so it
@@ -692,7 +727,7 @@ def _everything(provider) -> list:
     enumerated = getattr(provider, "items", None)
     if callable(enumerated):
         try:
-            listed = list(enumerated())
+            listed = list(enumerated(context=context))
         except Exception:  # noqa: BLE001
             listed = []
         if listed:
@@ -874,26 +909,50 @@ def voice(
         )
         raise typer.Exit(code=1)
 
-    client_ok, client_note = voice_mod.recorder_available()
-    if not client_ok:
-        console.print(f"[red]voice client {client_note}[/red]")
-        raise typer.Exit(code=1)
-
     console.print("[dim]speak now - the turn ends when you pause[/dim]")
+    # Capture through the Audio I/O sidecar via the main AudioEngine.
+    # Whisper remains a separate inference service; the main process never
+    # opens a physical microphone.  If the sidecar is unavailable, report an
+    # explicit error -- never fall back to an independent recorder.
+    transcript = ""
+    engine = None
+    cross_lock_acquired = False
     try:
-        transcript = voice_mod.listen(settings.voice)
-    except RuntimeError as exc:
-        console.print(f"[red]{exc}[/red]")
-        raise typer.Exit(code=1)
+        engine = AudioEngine()
+        engine.start(mode=SessionMode.EXCLUSIVE)
+        if engine.acquire_cross_process_lock():
+            cross_lock_acquired = True
+            try:
+                transcript = voice_mod.listen_via_engine(settings.voice, engine)
+            except Exception as exc:
+                console.print(
+                    f"[red]engine voice capture unavailable: {exc}[/red]"
+                )
+        else:
+            console.print(
+                "[red]audio device is in use by another Alan process[/red]"
+            )
+    except Exception as exc:  # noqa: BLE001
+        console.print(
+            f"[red]audio engine unavailable: {exc}[/red]"
+        )
 
     if not transcript:
         console.print(
             "[yellow]heard nothing - try again, or lower \\[voice] threshold "
             "if the room is quiet[/yellow]"
         )
+        if cross_lock_acquired:
+            engine.release_cross_process_lock()
+        if engine:
+            engine.shutdown()
         raise typer.Exit(code=0)
 
     console.print(f"[dim]you> {transcript}[/dim]")
+    if cross_lock_acquired:
+        engine.release_cross_process_lock()
+    if engine:
+        engine.shutdown()
     if transcribe_only:
         # Plain text on stdout so it can be piped; the dim echo above is for
         # a human at a terminal.
@@ -950,6 +1009,15 @@ def chat(
     # rather than a nested session you have to climb out of.
     voice_on = False
     voice_settings = load_settings().voice
+    # Audio coordinator for mic capture synchronization.  The CLI runs as a
+    # separate process from the neon desktop, so it has its own coordinator
+    # instance.  Cross-process mic sharing is not supported; only one Alan
+    # interface should be active at a time.
+    _cli_audio_coordinator = AudioCoordinator()
+    # Audio engine for unified microphone and playback ownership.  Created
+    # lazily on first voice-mode activation so PyAudio (only in the whisper
+    # sidecar interpreter) is not imported unless voice is used.
+    _cli_audio_engine: Optional[AudioEngine] = None
 
     while True:
         for line in feed.drain():
@@ -958,30 +1026,43 @@ def chat(
             # Imported here because it is only paid for while the mode is on.
             from . import voice as voice_mod
 
-            # Printed from here rather than left to the client, because there
-            # is a gap before it says anything of its own -- interpreter start,
-            # model load, opening the socket. Silence across that gap reads as
-            # a hang, and a hang is what reaches for Ctrl+C.
-            console.print("[dim]listening...[/dim]")
-            try:
-                heard = voice_mod.listen(voice_settings)
-            except KeyboardInterrupt:
-                # One Ctrl+C drops back to typing; it ends the mode, not the
-                # session. The recorder is the thing that was interrupted, so
-                # treating this as "quit chat" would punish the wrong gesture.
-                voice_on = False
-                console.print("[dim]voice mode off - typing again[/dim]")
-                continue
-            except RuntimeError as exc:
-                # A sidecar that died mid-session takes the mode with it, not
-                # the conversation: this is a mode, not the only way in.
-                console.print(f"[red]{exc}[/red]")
-                voice_on = False
-                continue
+            # Reserve the mic before listening so TTS playback (in another
+            # Alan interface process) or another mic capture can't overlap.
+            # Try engine-based capture first; fall back to subprocess recorder.
+            cross_lock_acquired = False
+            if _cli_audio_engine is None:
+                _cli_audio_engine = AudioEngine()
+                _cli_audio_engine.start(mode=SessionMode.EXCLUSIVE)
+            if _cli_audio_engine.acquire_cross_process_lock():
+                cross_lock_acquired = True
+                # Printed from here rather than left to the client, because there
+                # is a gap before it says anything of its own -- interpreter start,
+                # model load, opening the socket. Silence across that gap reads as
+                # a hang, and a hang is what reaches for Ctrl+C.
+                console.print("[dim]listening...[/dim]")
+                try:
+                    heard = voice_mod.listen_via_engine(voice_settings, _cli_audio_engine)
+                except Exception as exc:
+                    console.print(
+                        f"[red]engine voice capture unavailable: {exc}[/red]"
+                    )
+                    heard = ""
+                    cross_lock_acquired = False
+                    _cli_audio_engine.release_cross_process_lock()
+            else:
+                console.print(
+                    "[red]audio device is in use by another Alan process[/red]"
+                )
+                heard = ""
+
             if not heard:
                 # Heard nothing: stay in the mode and listen again. Silences
                 # are normal -- a pause is how you end a turn, not a failure.
+                if cross_lock_acquired:
+                    _cli_audio_engine.release_cross_process_lock()
                 continue
+            if cross_lock_acquired:
+                _cli_audio_engine.release_cross_process_lock()
             # Echoed so trust is checkable: if Whisper heard the wrong words,
             # the operator sees it before the answer is built on them.
             console.print(f"[bold green]you>[/bold green] {heard}")
@@ -1080,6 +1161,20 @@ def chat(
                     f"({('running' if state['running'] else 'stopped')}"
                     f"{('/' + state['note']) if state['note'] else ''})[/dim]"
                 )
+            continue
+        if user == "/phone" or user.startswith("/phone "):
+            parts = user.split()
+            action = parts[1].lower() if len(parts) > 1 else "status"
+            methods = {
+                "status": alan.runtime.phone_control_status,
+                "pause": alan.runtime.phone_pause,
+                "kill": alan.runtime.phone_kill,
+                "resume": alan.runtime.phone_resume,
+            }
+            if action not in methods:
+                console.print("[yellow]/phone status|pause|kill|resume[/yellow]")
+            else:
+                console.print(json.dumps(methods[action](), indent=2))
             continue
         if user == "/activity" or user == "/schedule":
             alan.start_scheduler()
@@ -1798,7 +1893,8 @@ def brain(
             if not term:
                 console.print("[yellow]usage: alan brain forget <source-path>[/yellow]")
                 raise typer.Exit(code=1)
-            removed = store.forget(source=term)
+            ctx = MemoryAccessContext(administrative=True)
+            removed = store.forget(source=term, context=ctx)
             console.print(f"[green]removed {removed} document(s)[/green]")
         else:
             console.print(

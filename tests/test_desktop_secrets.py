@@ -282,8 +282,9 @@ class ProviderSetupParsingTest(unittest.TestCase):
     """A key names its vendor; a model id does not name the provider."""
 
     def test_nvapi_key_with_an_openai_model_stays_with_nvidia(self):
+        key = "nvapi-" + "X" * 40
         text = (
-            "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 "
+            f"{key} "
             "add this api https://integrate.api.nvidia.com/v1 "
             "model openai/gpt-oss-20b provider nvidia-gpt-oss priority 0"
         )

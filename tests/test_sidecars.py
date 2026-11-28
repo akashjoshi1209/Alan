@@ -122,7 +122,7 @@ class EnsureDetachedTest(_HomeTest):
                 mock.patch.object(sidecars, "_start_detached"):
             sidecars.ensure_detached(self.home)
         self.assertEqual(os.environ.get("OLLAMA_MODELS"), str(self.home / "models"))
-        self.assertEqual(os.environ.get("OLLAMA_HOST"), "127.0.0.1:11435")
+        self.assertEqual(os.environ.get("OLLAMA_HOST"), "127.0.0.1:11434")
 
     def test_a_failed_start_is_swallowed(self) -> None:
         with mock.patch("subprocess.Popen", side_effect=OSError("no")):

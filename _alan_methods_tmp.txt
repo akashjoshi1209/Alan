@@ -1,0 +1,488 @@
+﻿    def _sync_observer_session(self) -> None:
+        """Tell the activity observer which session it is recording.
+
+        Cheap enough to call on every turn, and it must be: the observer is
+        built by the runtime, which has no session concept, while the session
+        is owned here and can change under it (``/resume``). Forgetting to
+        re-sync would file this conversation's tool calls under the last one.
+        """
+        with self._lock:
+            observer = getattr(self.runtime, "observer", None)
+            if observer is not None:
+                observer._set_session_id(self.session_id)
+
+    # -- turn ownership ----------------------------------------------------
+    def _claim_turn(self) -> None:
+        """Atomically claim turn ownership.  Blocks until no other turn owns
+        the conversation.  Check-and-claim happens under the condition lock,
+        so two threads cannot both observe "no owner" and both proceed.
+
+        Same-thread reentrant calls are permitted: if the calling thread
+        already owns the turn, the reentrancy counter is incremented and the
+        call returns immediately.  This prevents an ownership gap during
+        nested execution (e.g. stream() delegating to ask()).
+        """
+        ident = threading.get_ident()
+        with self._turn_cond:
+            if self._turn_owner == ident:
+                # Same-thread reentrant claim -- no release needed.
+                self._turn_reentrant += 1
+                return
+            self._turn_cond.wait_for(lambda: self._turn_owner is None)
+            self._turn_owner = ident
+            self._turn_reentrant = 1
+            self._turn_state = "active"
+
+    def _release_turn(self) -> None:
+        """Release turn ownership and wake any waiters.
+
+        Same-thread reentrant calls decrement the counter; ownership is only
+        fully released when the counter reaches zero.
+        """
+        with self._turn_cond:
+            if self._turn_reentrant > 1:
+                self._turn_reentrant -= 1
+                return
+            self._turn_owner = None
+            self._turn_reentrant = 0
+            self._turn_deadline = None
+            self._turn_cancel = None
+            self._turn_state = "idle"
+            self._turn_cond.notify_all()
+
+    def _set_turn_state(self, state: str) -> None:
+        """Record the current turn lifecycle state."""
+        with self._turn_cond:
+            self._turn_state = state
+
+    def _set_turn_deadline(self, seconds: float) -> None:
+        """Set the bounded-recovery deadline for the current turn."""
+        import time as _time
+        with self._turn_cond:
+            self._turn_deadline = _time.monotonic() + seconds
+
+    def _clear_turn_deadline(self) -> None:
+        """Clear the bounded-recovery deadline."""
+        with self._turn_cond:
+            self._turn_deadline = None
+
+    # -- convenience accessors -----------------------------------------
+    @property
+    def provider(self) -> Provider | Any:
+        """The model provider currently in use, for descriptions and streaming."""
+        routed = self.runtime.router.providers
+        return routed[0] if routed else None
+
+    def describe(self) -> str:
+        # The ranked choice, not the first registered one: with a custom
+        # provider at a negative priority (the usual result of adding a key in
+        # chat) the first registered backend is no longer the one that answers,
+        # and a UI label that says otherwise is simply wrong.
+        router = self.runtime.router
+        if not router.providers:
+            return "no model backend available"
+        try:
+            from .models.router import RoutingRequest
+
+            return router.route(RoutingRequest()).describe()
+        except Exception:  # noqa: BLE001 - a label must never break the UI
+            return router.providers[0].describe()
+
+    # -- always-on operation ---------------------------------------------
+    # Thin passthroughs: the behaviour lives on the runtime (approval queue,
+    # scheduler), and Alan keeps a single surface for the chat loop to talk to.
+    @property
+    def scheduler(self):  # pragma: no cover - convenience alias
+        return self.runtime.scheduler
+
+    def start_scheduler(self) -> bool:
+        """Start the background task loop if ``[scheduler] enabled``. A chat
+        session owns this: nothing below the chat loop starts it, so scripts
+        and one-shot commands never launch background threads."""
+        return self.runtime.start_scheduler()
+
+    def stop_scheduler(self) -> None:
+        self.runtime.stop_scheduler()
+
+    def start_telegram(self) -> bool:
+        """Start the phone approval bridge if ``[telegram]`` is configured.
+        Also chat-owned, for the same reason as the scheduler."""
+        return self.runtime.start_telegram()
+
+    def stop_telegram(self) -> None:
+        self.runtime.stop_telegram()
+
+    @property
+    def telegram(self):  # pragma: no cover - convenience alias
+        return self.runtime.telegram
+
+    def activity(self, *, include_history: bool = False) -> str:
+        return self.runtime.activity_text(include_history=include_history)
+
+    def decide(self, approval_id: str, approve: bool) -> str:
+        return self.runtime.decide_approval(approval_id, approve)
+
+    # -- memory ---------------------------------------------------------
+    def _store_memory(self, items: list[MemoryItem]) -> None:
+        """Record what was written; writes themselves already happened.
+
+        The orchestrator's decision gate ran synchronously, so this is bookkeeping
+        for ``pending_memories`` and ``flush_memory``, not a second write path.
+        """
+        if not items:
+            return
+        with self._lock:
+            self._memory_queue.extend(items)
+
+    def pending_memories(self) -> int:
+        """Memory items written this session."""
+        with self._lock:
+            return len(self._memory_queue)
+
+    def flush_memory(self, timeout: float = 5.0) -> None:
+        """Present for API compatibility; writes are already complete.
+
+        An earlier version queued writes on a background thread because the
+        cognee sidecar takes ~15 s per write. That queue is gone: blocking a chat
+        turn on a graph build was worse than a visible pause, and the decision
+        gate means far fewer writes happen anyway.
+        """
+        return None
+
+    # -- conversation ---------------------------------------------------
+    def reset(self) -> None:
+        self._claim_turn()
+        try:
+            with self._lock:
+                self.history.clear()
+        finally:
+            self._release_turn()
+
+    def _with_user(self, text: str) -> list[Message]:
+        return [*self.history, {"role": "user", "content": text}]
+
+    def _remember(self, user: str, assistant: str) -> None:
+        with self._lock:
+            self.history.append({"role": "user", "content": user})
+            self.history.append({"role": "assistant", "content": assistant})
+
+    def ask(self, text: str, remember: bool = True) -> str:
+        """Run one turn through the full pipeline."""
+        self._claim_turn()
+        try:
+            with self._lock:
+                self._sync_observer_session()
+                result = self.runtime.orchestrator.run(
+                    text, session_id=self.session_id, remember=remember
+                )
+                reply = result.output if result.success else f"[{result.error}]"
+                self._remember(text, reply)
+                self._store_memory(result.memory_writes)
+                return reply
+        finally:
+            self._release_turn()
+
+    def stream(self, text: str, remember: bool = True) -> Iterator[str]:
+        """Stream a reply directly from the routed model.
+
+        Planning and tools are skipped on purpose: the value of streaming is the
+        first token, and a plan costs seconds. Memory retrieval still happens,
+        and the memory decision is still the orchestrator's.
+
+        The exception is a request that needs a capability. Skipping the plan
+        there does not merely cost quality, it changes what Alan *is*: told to
+        "open youtube", a tool-less path cannot open anything, so the model
+        answers the only way it can and says it cannot help. That is a correct
+        model response to a correct request, which is what made the bug so
+        hard to see from the output. So the deterministic plan is consulted
+        first -- regex only, no model call, microseconds -- and a request that
+        needs a tool is handed to the full pipeline.
+
+        Cost of the check: a conversation pays one regex pass. Benefit: a
+        command is never silently answered with small talk.
+
+        Architecture: generation execution is decoupled from consumer lifecycle.
+
+        Turn ownership is claimed *eagerly* when stream() is called (not lazily
+        when the generator is first iterated), so ask() blocks immediately if a
+        stream is active. The generation worker retains ownership until it
+        reaches a confirmed terminal state; the consumer-facing generator does
+        not own the turn.
+
+        A custom iterator object (not a generator) is returned so that close()
+        works reliably even when next() was never called -- generators started
+        but never iterated do not execute their finally block on close().
+
+        1. stream() claims turn ownership (atomic via _turn_cond),
+           snapshots shared state under _lock, spawns a generation worker.
+
+        2. The generation worker runs the provider _stream() iterator and
+           pushes chunks into a bounded queue (maxsize=_STREAM_QUEUE_MAXSIZE).
+           It checks cancel before each queue put; if cancelled, it stops
+           pushing and exits. It retains ownership until termination.
+
+        3. The consumer-facing iterator reads chunks from the queue and yields
+           them to the caller. It does NOT own turn ownership -- purely a
+           consumer.  close() signals cancellation and waits for the worker to
+           terminate before releasing ownership.
+
+        Lock hierarchy: _turn_cond (claimed during generation) -> _lock (held
+        briefly during snapshot and finalization). No lock held across yields.
+
+        Queue policy: bounded (maxsize=_STREAM_QUEUE_MAXSIZE). If the consumer
+        is slower than generation, the queue fills and the worker blocks on
+        put() (backpressure). If the consumer stops reading, the queue fills,
+        the worker blocks on put() with short timeout, checks cancel, exits.
+        No unbounded memory growth.
+        """
+        import time as _time
+
+        # Claim turn ownership eagerly -- blocks if another turn is active.
+        # This executes when stream() is called, not when the generator is
+        # first iterated, so ask() blocks immediately if a stream is active.
+        self._claim_turn()
+
+        cancel = threading.Event()
+        token_queue: "queue.Queue[object]" = queue.Queue(
+            maxsize=_STREAM_QUEUE_MAXSIZE
+        )
+        worker_done = threading.Event()
+
+        # Watchdog timer for abandoned consumers.  If the consumer never calls
+        # close() and stops iterating, the watchdog fires after the deadline
+        # and sets cancel, allowing the worker to terminate and ownership to
+        # be released.  The watchdog is suspended while __next__() is waiting
+        # for provider output and re-armed on successful chunk delivery.
+        watchdog_timeout = 3.0
+
+        try:
+            # Phase 1: snapshot under lock, then release.  All shared state we
+            # need is captured here so the worker can stream without touching
+            # shared state.
+            with self._lock:
+                self._sync_observer_session()
+                orchestrator = self.runtime.orchestrator
+                needs_capability = orchestrator.requires_capability(text)
+                routed = self.runtime.router.providers
+
+                model = None
+                context = ""
+                system = self.system_prompt
+                history_snapshot = list(self.history)
+                session_id = self.session_id
+
+                if routed:
+                    model = routed[0]
+                    if self.memory is not None and self.settings.memory.auto_recall:
+                        try:
+                            context = self.memory.context_block(
+                                text,
+                                # Streaming mirrors the orchestrator's recall: the
+                                # operator's top_k, the operator's budget, and the
+                                # session so a just-run tool outranks an older
+                                # near-duplicate.
+                                top_k=self.settings.memory.top_k,
+                                max_chars=self.settings.memory.max_context_tokens * 4,
+                                session_id=session_id,
+                            )
+                        except TypeError:
+                            # The provider predates session-aware recall. Degrade to
+                            # the unranked call rather than to no memory at all.
+                            try:
+                                context = self.memory.context_block(
+                                    text,
+                                    max_chars=self.settings.memory.max_context_tokens * 4,
+                                )
+                            except Exception:
+                                context = ""
+                        except Exception:
+                            context = ""
+
+                lessons = orchestrator.lesson_hint(text)
+                if lessons:
+                    system = f"{system}\n\n{lessons}"
+                if context:
+                    system = f"{system}\n\n{context}"
+
+            # Phase 2: capability check -- delegate to ask() if a tool is needed.
+            # Since stream() already owns the turn, ask() re-enters via
+            # _claim_turn() (same-thread reentrant) without releasing
+            # ownership, so there is no gap where another thread could claim.
+            if needs_capability:
+                self._set_turn_state("active")
+                try:
+                    reply = self.ask(text, remember=remember)
+                finally:
+                    self._release_turn()
+                return iter([reply])
+
+            if model is None:
+                self._release_turn()
+                return iter(
+                    ["[no model backend available; run scripts\\run.ps1 or add a key]"]
+                )
+
+            # Phase 3: spawn generation worker.  The worker owns turn ownership
+            # during generation -- the consumer-facing iterator does not.
+            def worker(consumer: StreamConsumer) -> None:
+                """Execute the provider stream and push chunks to the queue.
+
+                Runs in a dedicated thread.  Owns turn ownership until it
+                reaches a confirmed terminal state.  Checks cancel before each
+                queue put so a full queue cannot prevent cancellation.
+                """
+                stream_iter = None
+                try:
+                    user_message = {"role": "user", "content": text}
+                    messages = [*history_snapshot, user_message]
+                    stream_iter = _stream(model, messages, system, cancel)
+                    for chunk in stream_iter:
+                        if cancel.is_set():
+                            break
+                        try:
+                            token_queue.put(chunk, timeout=0.1)
+                        except queue.Full:
+                            if cancel.is_set():
+                                break
+                    if not cancel.is_set():
+                        try:
+                            token_queue.put(_STREAM_END, timeout=0.1)
+                        except queue.Full:
+                            pass
+                except BaseException as exc:
+                    # Put the exception in the queue so the consumer can see it.
+                    try:
+                        token_queue.put(exc, timeout=0.1)
+                    except queue.Full:
+                        pass
+                finally:
+                    # Always close the provider's stream iterator to release
+                    # network resources (HTTP connections, TLS sessions).
+                    # This MUST happen before worker_done.set() so that the
+                    # consumer never observes stream termination before the
+                    # provider's resources are fully released.
+                    if stream_iter is not None:
+                        try:
+                            stream_iter.close()
+                        except AttributeError:
+                            # Iterator doesn't have close() - not an error
+                            pass
+                        except Exception as exc:
+                            # Providers whose close() raises - record the error
+                            consumer._cleanup_error = exc
+                    # worker_done.set() is the LAST action in the worker.
+                    # It signals that the provider iterator is fully closed
+                    # and no further chunks will be produced.
+                    worker_done.set()
+
+            # Create StreamConsumer before starting the worker so the worker
+            # can record provider cleanup errors on it.
+            consumer = StreamConsumer(
+                alan=self,
+                text=text,
+                remember=remember,
+                session_id=session_id,
+                cancel=cancel,
+                token_queue=token_queue,
+                worker_done=worker_done,
+                orchestrator=orchestrator,
+                watchdog_timeout=watchdog_timeout,
+            )
+
+            def watchdog_callback(generation: int) -> None:
+                should_cancel = False
+                with consumer._lifecycle_lock:
+                    if (
+                        consumer._watchdog_generation == generation
+                        and not consumer._watchdog_retired
+                        and not consumer._next_in_progress
+                    ):
+                        consumer._watchdog_retired = True
+                        consumer._watchdog = None
+                        should_cancel = True
+                if should_cancel:
+                    cancel.set()
+                    threading.Thread(
+                        target=consumer._release_on_worker_done,
+                        daemon=True,
+                        name="stream-watchdog-release",
+                    ).start()
+
+            consumer._install_watchdog_callback(watchdog_callback)
+            consumer._arm_watchdog()
+
+            worker_thread = threading.Thread(
+                target=worker, args=(consumer,), daemon=True
+            )
+            worker_thread.start()
+
+            return consumer
+        except BaseException:
+            # Ensure ownership is released even if Phase 1 setup fails.
+            watchdog.cancel()
+            with self._turn_cond:
+                self._turn_deadline = None
+                self._turn_cancel = None
+            self._release_turn()
+            raise
+
+    def save_session(self, name: str | None = None) -> Path:
+        self._claim_turn()
+        try:
+            with self._lock:
+                path = session_path(name or f"{self.session_id}")
+                path.parent.mkdir(parents=True, exist_ok=True)
+                payload = {
+                    "session_id": self.session_id,
+                    "provider": self.describe(),
+                    "system": self.system_prompt,
+                    "messages": self.history,
+                }
+                path.write_text(
+                    json.dumps(payload, indent=2, ensure_ascii=False),
+                    encoding="utf-8",
+                )
+                return path
+        finally:
+            self._release_turn()
+
+    def load_session(self, path: str | Path) -> None:
+        self._claim_turn()
+        try:
+            with self._lock:
+                target = Path(path)
+                if not target.is_absolute():
+                    target = SESSION_DIR / target
+                root = SESSION_DIR.resolve()
+                try:
+                    resolved = target.resolve()
+                except OSError as exc:
+                    raise ValueError(
+                        f"cannot resolve session path {path!r}: {exc}"
+                    ) from exc
+                if root != resolved and root not in resolved.parents:
+                    raise ValueError(
+                        f"session file must live in {SESSION_DIR}, got {resolved}"
+                    )
+                data = json.loads(resolved.read_text(encoding="utf-8"))
+                self.history = list(data.get("messages", []))
+                self.session_id = data.get("session_id", self.session_id)
+                if data.get("system"):
+                    self.system_prompt = data["system"]
+        finally:
+            self._release_turn()
+
+    def close(self) -> None:
+        if self._owns_runtime:
+            self.runtime.close()
+
+    def __enter__(self) -> "Alan":
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    def __repr__(self) -> str:  # pragma: no cover
+        return f"<Alan provider={self.describe()} turns={len(self.history) // 2}>"
+
+

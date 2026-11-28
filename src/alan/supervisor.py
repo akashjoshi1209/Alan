@@ -40,6 +40,8 @@ from typing import Any, Optional
 DEFAULT_CHECK_INTERVAL = 2  # seconds between health polls
 DEFAULT_RESTART_BACKOFF_INITIAL = 5  # seconds
 DEFAULT_RESTART_BACKOFF_MAX = 60  # seconds
+MAX_RESTART_ATTEMPTS = 3  # consecutive automatic restarts before circuit break
+STABLE_HEALTH_SECONDS = 60.0  # continuous healthy time required to clear a restart streak
 
 # Paths (relative to ALAN_HOME or CWD)
 SUPERVISOR_DIR = Path(__file__).resolve().parent.parent  # <repo root>
@@ -108,9 +110,13 @@ class SupervisorState:
     last_exit_code: int | None = None
     last_exit_time: float | None = None
     restart_count: int = 0
+    restart_streak: int = 0
     last_restart: float | None = None
     status: str = "initialized"  # initialized, running, stopped, error
     reason: str | None = None
+    # First timestamp of the current uninterrupted healthy run. Older state
+    # files omit this field and are loaded with the default instead.
+    healthy_since: float | None = None
 
     def to_dict(self) -> dict:
         return {
@@ -119,9 +125,11 @@ class SupervisorState:
             "last_exit_code": self.last_exit_code,
             "last_exit_time": self.last_exit_time,
             "restart_count": self.restart_count,
+            "restart_streak": self.restart_streak,
             "last_restart": self.last_restart,
             "status": self.status,
             "reason": self.reason,
+            "healthy_since": self.healthy_since,
         }
 
     @classmethod
@@ -216,11 +224,17 @@ class ProcessManager:
 
     # -- Child process management -----------------------------------------
 
-    def start_runtime(self) -> bool:
+    def start_runtime(self, *, from_monitor: bool = False) -> bool:
         """Spawn the Alan runtime as a child process.
 
-        Returns True if a new runtime was started.
+        ``from_monitor`` keeps an automatic restart from clearing the circuit
+        breaker. An explicit operator start clears it. Returns True if a new
+        runtime was started.
         """
+        if not from_monitor:
+            self._state.restart_streak = 0
+            self._state.reason = None
+            self._state.healthy_since = None
         if self._state.status == "running" and self.child_process is not None:
             try:
                 self.child_process.poll()
@@ -268,6 +282,7 @@ class ProcessManager:
         self._state.child_pid = str(self.child_process.pid)
         self._state.status = "running"
         self._state.last_restart = time.time()
+        self._state.healthy_since = None
         self._state.restart_count = self._state.restart_count + 1 if self._state.restart_count else 1
         self._save_state()
 
@@ -345,10 +360,25 @@ class ProcessManager:
                     )
                     self._state.last_exit_code = rc
                     self._state.last_exit_time = time.time()
+                    self._state.healthy_since = None
                     self._state.status = "error"
                     self._state.restart_count = self._state.restart_count + 1 if self._state.restart_count else 1
+                    self._state.restart_streak += 1
                     self._state.reason = f"runtime exited with code {rc}"
                     self._save_state()
+
+                    if self._state.restart_streak > MAX_RESTART_ATTEMPTS:
+                        self._state.reason = (
+                            "restart cap reached after "
+                            f"{MAX_RESTART_ATTEMPTS} consecutive restarts"
+                        )
+                        self._save_state()
+                        error(
+                            "restart cap reached; supervisor stopping",
+                            {"restart_streak": self._state.restart_streak},
+                        )
+                        self._stop_event = True
+                        return
 
                     backoff = min(backoff * 2, max_backoff)
                     time.sleep(max(2, backoff // 2))
@@ -357,7 +387,7 @@ class ProcessManager:
                         "attempting runtime restart after backoff",
                         {"backoff_seconds": backoff, "restart_count": self._state.restart_count},
                     )
-                    self.start_runtime()
+                    self.start_runtime(from_monitor=True)
 
     def _check_health(self) -> None:
         """Check that the child process is still alive."""
@@ -366,6 +396,28 @@ class ProcessManager:
         rc = self.child_process.poll()
         if rc is None:
             debug("runtime healthy", {"child_pid": self._state.child_pid})
+            if self._state.restart_streak:
+                now = time.time()
+                if self._state.healthy_since is None:
+                    self._state.healthy_since = now
+                    self._save_state()
+                    return
+                healthy_for = now - self._state.healthy_since
+                if healthy_for < 0:
+                    # Clock moved backwards; start the stability window over.
+                    self._state.healthy_since = now
+                    self._save_state()
+                elif healthy_for >= STABLE_HEALTH_SECONDS:
+                    info(
+                        "runtime stable; restart streak cleared",
+                        {
+                            "healthy_seconds": healthy_for,
+                            "previous_streak": self._state.restart_streak,
+                        },
+                    )
+                    self._state.restart_streak = 0
+                    self._state.healthy_since = None
+                    self._save_state()
         else:
             info(
                 "runtime already stopped (polled)",
@@ -385,6 +437,14 @@ class ProcessManager:
                 self.child_process is not None and self.child_process.poll() is None
             ),
             "restart_count": self._state.restart_count,
+            "restart_streak": self._state.restart_streak,
+            "restart_cap": MAX_RESTART_ATTEMPTS,
+            "stable_health_seconds": STABLE_HEALTH_SECONDS,
+            "healthy_since": self._state.healthy_since,
+            "restart_circuit_open": (
+                self._state.status == "error"
+                and "restart cap" in (self._state.reason or "")
+            ),
             "last_exit_time": self._state.last_exit_time,
             "reason": self._state.reason,
         }

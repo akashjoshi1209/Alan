@@ -40,7 +40,13 @@ from ...config import DATA_DIR, MemorySettings
 from ...core.atomic import write_atomic
 from ...interfaces.memory import MemoryProvider, MemoryUnavailable
 from ...interfaces.types import MemoryItem, MemoryLevel, MemoryType, Privacy, utcnow
+from ..access import MemoryAccessContext, _can_write, _determine_item_scope, _is_accessible
 from ..cognee_client import CogneeMemory
+
+
+#: Sentinel to distinguish "no context passed" (legacy mode) from
+#: "context=None explicitly" (fail-closed).
+_NO_CONTEXT = object()
 
 
 def _normalise(text: str) -> str:
@@ -144,9 +150,34 @@ class CogneeProvider(MemoryProvider):
     def dataset(self) -> str:
         return self.client.dataset
 
-    def remember(self, item: MemoryItem) -> MemoryItem:
+    def remember(self, item: MemoryItem, context: MemoryAccessContext | None = _NO_CONTEXT) -> MemoryItem:
         if not item.content.strip():
             return item
+        # Legacy mode: no context passed, write without access control.
+        if context is _NO_CONTEXT:
+            if self.client.health() is None:
+                raise MemoryUnavailable(
+                    f"cognee sidecar not reachable at {self.client.base_url}"
+                )
+            ok = self.client.remember(
+                item.content, background=self.background_writes
+            )
+            if not ok:
+                raise MemoryUnavailable("cognee rejected the write")
+            record = item.to_dict()
+            record["fingerprint"] = _fingerprint(item.content)
+            with self._lock:
+                self._index[record["fingerprint"]] = record
+                self._tombstones.discard(record["fingerprint"])
+            self._write_index()
+            return item
+        # Fail-closed: missing context denies all writes.
+        if context is None:
+            return None
+        scope = _determine_item_scope(item)
+        if not context.administrative:
+            if not _can_write(context, scope, item):
+                return None
         if self.client.health() is None:
             raise MemoryUnavailable(
                 f"cognee sidecar not reachable at {self.client.base_url}"
@@ -164,23 +195,41 @@ class CogneeProvider(MemoryProvider):
         self._write_index()
         return item
 
-    def update(self, item_id: str, item: MemoryItem) -> bool:
+    def update(self, item_id: str, item: MemoryItem, context: MemoryAccessContext | None = _NO_CONTEXT) -> bool:
+        # Fail-closed: missing context denies updates.
+        if context is None or context is _NO_CONTEXT:
+            return False
         with self._lock:
             current = next(
                 (r for r in self._index.values() if r.get("id") == item_id), None
             )
         if current is None:
             return False
+        if not context.administrative:
+            existing = MemoryItem.from_dict(current)
+            if not _is_accessible(existing, context):
+                return False
+            scope = _determine_item_scope(existing)
+            if not _can_write(context, scope, existing):
+                return False
+            new_scope = _determine_item_scope(item)
+            if not _can_write(context, new_scope, item):
+                return False
         # cognee cannot update in place: re-write the passage, then move the
         # metadata. The superseded text stays in the graph until a forget.
-        self.remember(item)
+        self.remember(item, context=context)
         with self._lock:
             self._index.pop(str(current.get("fingerprint")), None)
         self._write_index()
         return True
 
-    def forget(self, item_id: str | None = None, *, everything: bool = False) -> int:
+    def forget(self, item_id: str | None = None, *, everything: bool = False, context: MemoryAccessContext | None = _NO_CONTEXT) -> int:
         if everything:
+            # Fail-closed: missing context denies bulk deletion.
+            if context is None or context is _NO_CONTEXT:
+                return 0
+            if not context.administrative:
+                return 0
             removed = len(self._index)
             with self._lock:
                 self._index.clear()
@@ -191,6 +240,8 @@ class CogneeProvider(MemoryProvider):
             return removed
         if item_id is None:
             return 0
+        if context is None or context is _NO_CONTEXT:
+            return 0
 
         with self._lock:
             match = next(
@@ -198,6 +249,10 @@ class CogneeProvider(MemoryProvider):
             )
             if match is None:
                 return 0
+            if not context.administrative:
+                item = MemoryItem.from_dict(match)
+                if not _is_accessible(item, context):
+                    return 0
             fingerprint = str(match.get("fingerprint"))
             self._index.pop(fingerprint, None)
             self._tombstones.add(fingerprint)

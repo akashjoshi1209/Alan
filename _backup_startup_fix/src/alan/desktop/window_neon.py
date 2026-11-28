@@ -1,0 +1,484 @@
+"""Neon web UI window for Alan Desktop."""
+from __future__ import annotations
+
+import ctypes
+import logging
+import os
+import struct
+import subprocess
+import sys
+import threading
+from ctypes import wintypes
+from datetime import datetime
+from pathlib import Path
+
+from PySide6.QtCore import QUrl
+from PySide6.QtGui import QIcon
+from PySide6.QtWidgets import QMainWindow, QSystemTrayIcon, QMenu
+from PySide6.QtWebEngineWidgets import QWebEngineView
+
+from alan.assistant import Alan
+from alan.audio_coordinator import AudioCoordinator
+from alan.audio_engine import AudioEngine, SessionMode
+from alan.config import HOME, load_settings
+from alan.core.events import Events
+from alan.speech_output import SpeechOutput
+from .approvals import ApprovalBridge
+from .neon_server import start_server, _alan_lock
+
+logger = logging.getLogger("alan.desktop")
+
+
+class AlanNeonWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("Alan")
+        self.setMinimumSize(1024, 640)
+        self.resize(1648, 928)
+
+        icon_path = Path(__file__).parent / "resources" / "alan.ico"
+        if not icon_path.exists():
+            icon_path = Path(__file__).parent / "resources" / "alan.png"
+        if icon_path.exists():
+            self.setWindowIcon(QIcon(str(icon_path)))
+
+        self.alan = None
+        self.httpd = None
+        self.port = 8767
+        self._tts_proc = None
+        self._tts_job = None
+        self._voice_proc = None
+        self._voice_job = None
+        self._voice_log = None
+        self._startup_failed = False
+
+        self.view = QWebEngineView()
+        self.setCentralWidget(self.view)
+
+        self._log_startup_identity()
+
+        try:
+            self.init_alan()
+            if self._startup_failed or self.alan is None:
+                # Alan construction failed critically; do not present a
+                # partially initialized desktop as ready.
+                return
+            self.httpd, self.port = self._start_http_server()
+            self.view.load(QUrl(f"http://127.0.0.1:{self.port}/"))
+        except Exception as exc:  # noqa: BLE001 - report startup failure
+            logger.exception("Alan desktop window initialization failed")
+            self._startup_failed = True
+            self._show_startup_error(exc)
+            return
+
+        # Start the TTS sidecar so Alan can speak his replies aloud.
+        self._start_tts_sidecar()
+
+        # System tray + notifications
+        self.tray = QSystemTrayIcon(self)
+        icon_path = Path(__file__).parent / "resources" / "alan.png"
+        if icon_path.exists():
+            self.tray.setIcon(QIcon(str(icon_path)))
+        self.tray.setToolTip("Alan")
+        menu = QMenu()
+        show_act = menu.addAction("Show")
+        show_act.triggered.connect(self.show)
+        quit_act = menu.addAction("Quit")
+        quit_act.triggered.connect(self.close)
+        self.tray.setContextMenu(menu)
+        self.tray.show()
+
+        def notify(title, message):
+            try:
+                self.tray.showMessage(title, message, QSystemTrayIcon.Information, 5000)
+            except Exception:
+                pass
+
+        import alan.desktop.neon_server as ns
+        ns.NOTIFY_CALLBACK = notify
+
+        # Subscribe to scheduler events
+        if self.alan is not None:
+            try:
+                bus = self.alan.runtime.bus
+                def on_finished(event):
+                    try:
+                        fields = getattr(event, "fields", {}) or {}
+                        task_id = fields.get("task_id", "")
+                        summary = fields.get("summary", "")
+                        ok = fields.get("ok", True)
+                        title = "Alan - Task complete" if ok else "Alan - Task failed"
+                        msg = f"{task_id}: {summary}" if summary else f"Task {task_id} finished."
+                        notify(title, msg)
+                    except Exception:
+                        pass
+                bus.subscribe("task.finished", on_finished)
+                bus.subscribe("task.failed", on_finished)
+            except Exception:
+                pass
+            try:
+                self.alan.start_scheduler()
+            except Exception:
+                pass
+            try:
+                self.alan.start_telegram()
+            except Exception:
+                pass
+
+    def _log_startup_identity(self):
+        """Record process identity for diagnostic reconstruction."""
+        import platform
+        try:
+            parent = os.getppid()
+        except Exception:
+            parent = None
+        logger.info(
+            "AlanNeonWindow starting: pid=%s ppid=%s exe=%s python=%s script=%s",
+            os.getpid(), parent, sys.executable, platform.python_version(),
+            os.path.abspath(sys.argv[0] if sys.argv else __file__),
+        )
+
+    def _start_http_server(self):
+        """Start the HTTP server, surfacing bind failures clearly.
+
+        Returns (httpd, port). Raises on failure so __init__ can present
+        a visible error and stop startup cleanly.
+        """
+        import alan.desktop.neon_server as ns
+        try:
+            httpd, port = start_server(self.alan, self.port)
+            logger.info("HTTP server listening on 127.0.0.1:%s", port)
+            return httpd, port
+        except OSError as exc:
+            logger.error("HTTP server bind failed on port %s: %s", self.port, exc)
+            raise
+        except Exception as exc:  # noqa: BLE001 - surface all server failures
+            logger.error("HTTP server startup failed: %s", exc)
+            raise
+
+    def _show_startup_error(self, exc):
+        """Display a clear desktop error dialog for startup failure."""
+        try:
+            from PySide6.QtWidgets import QMessageBox
+            msg = QMessageBox(self)
+            msg.setIcon(QMessageBox.Critical)
+            msg.setWindowTitle("Alan - Startup Failed")
+            msg.setText("Alan could not start.")
+            msg.setDetailedText(f"{type(exc).__name__}: {exc}")
+            msg.exec()
+        except Exception:  # pragma: no cover - Qt may not be usable
+            logger.error("Could not show startup error dialog: %s", exc)
+
+    def init_alan(self):
+        # Chat runs in the HTTP server's worker threads, so the confirmer must
+        # also be thread-safe: ApprovalBridge blocks the worker while this
+        # Qt window's web UI shows the request and answers Approve/Reject.
+        # A Qt dialog raised from a server thread is not safe, which is why
+        # the old neon desktop could not ask at all.
+        self.approvals = ApprovalBridge()
+        import alan.desktop.neon_server as ns
+        ns.APPROVAL_BRIDGE = self.approvals
+        try:
+            self.alan = Alan(
+                confirmer=self.approvals.confirm,
+                attach_trace=True,
+                trace_name="desktop-events.jsonl",
+            )
+            logger.info("Alan runtime initialized")
+        except Exception as e:
+            logger.exception("Failed to initialize Alan: %s", e)
+            self._startup_failed = True
+            self._show_startup_error(e)
+            # Do not continue with self.alan = None -- a degraded desktop
+            # pretending to be ready is worse than a clear failure.
+            return
+        # Initialize speech output and wire it to the neon server handler
+        self.speech_output = SpeechOutput(load_settings().voice)
+        import alan.desktop.neon_server as ns
+        ns.speech_output = self.speech_output
+        ns.NeonHandler.speech_output = self.speech_output
+        # Create the audio coordinator and shared audio engine, wiring them to
+        # the neon server and SpeechOutput so mic capture and TTS playback are
+        # coordinated and TTS PCM frames are captured for future AEC use.
+        self.audio_coordinator = AudioCoordinator()
+        self.audio_engine = AudioEngine(coordinator=self.audio_coordinator)
+        self.audio_engine.start(mode=SessionMode.EXCLUSIVE)
+        ns.audio_coordinator = self.audio_coordinator
+        ns.NeonHandler.audio_coordinator = self.audio_coordinator
+        ns.audio_engine = self.audio_engine
+        self.speech_output._coordinator = self.audio_coordinator
+        self.speech_output._engine = self.audio_engine
+        # Expose the window so the listen endpoint can lazily start the
+        # whisper sidecar on first mic use (keeps the machine cool when idle).
+        ns.voice_sidecar = self
+        ns.NeonHandler.voice_sidecar = self
+
+    def _start_tts_sidecar(self):
+        """Start the TTS sidecar so Alan can speak his replies aloud.
+
+        Launches the PowerShell wrapper under a Windows Job Object so that
+        all descendant processes (including the Python Piper server) are
+        terminated when the job is closed, even if the parent exits
+        ungracefully.
+        """
+        script = HOME / "scripts" / "tts-serve.ps1"
+        if not script.is_file():
+            logger.info("[TTS] sidecar script not found: %s", script)
+            return
+        exe = HOME / "env" / "tts" / "python" / "python.exe"
+        if not exe.is_file():
+            logger.info("[TTS] python interpreter not found: %s", exe)
+            return
+
+        # Prevent duplicate sidecar launches.
+        if self._tts_proc is not None:
+            logger.info("[TTS] sidecar already running (pid=%s)", self._tts_proc.pid)
+            return
+
+        job = None
+        try:
+            kernel32 = ctypes.windll.kernel32
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+
+            # Create a job object that kills all processes when the last handle
+            # to it is closed.
+            job = kernel32.CreateJobObjectW(None, None)
+            if job:
+                # JOBOBJECT_BASIC_LIMIT_INFORMATION: LimitFlags at offset 16.
+                buf = ctypes.create_string_buffer(48)
+                ctypes.memmove(
+                    ctypes.addressof(buf) + 16,
+                    struct.pack("<I", JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE),
+                    4,
+                )
+                kernel32.SetInformationJobObject(
+                    job, 6, buf, ctypes.sizeof(buf)
+                )
+
+            creation_flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            self._tts_proc = subprocess.Popen(
+                ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                 "-File", str(script)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                stdin=subprocess.DEVNULL,
+                creationflags=creation_flags,
+            )
+            # Associate the process with the job object.
+            if job:
+                kernel32.AssignProcessToJobObject(job, self._tts_proc.pid)
+                self._tts_job = job
+            else:
+                self._tts_job = None
+
+            logger.info(
+                "[TTS] sidecar started (pid=%s, job=%s)",
+                self._tts_proc.pid, bool(job),
+            )
+        except Exception as exc:
+            logger.exception("[TTS] failed to start sidecar: %s", exc)
+            self._tts_proc = None
+            self._tts_job = None
+            if job is not None:
+                try:
+                    ctypes.windll.kernel32.CloseHandle(job)
+                except Exception:
+                    pass
+
+    def _stop_tts_sidecar(self):
+        """Stop the TTS sidecar started by _start_tts_sidecar.
+
+        Closes the Windows Job Object (killing all descendant processes,
+        including the Python Piper child spawned by the PowerShell wrapper)
+        and falls back to terminating the wrapper process directly.
+        Idempotent: safe to call multiple times.
+        """
+        job = getattr(self, "_tts_job", None)
+
+        # Close the job object first: this kills all processes in the job,
+        # including the Python Piper child that the PowerShell wrapper spawns.
+        if job is not None:
+            try:
+                ctypes.windll.kernel32.CloseHandle(job)
+            except Exception:
+                pass
+            self._tts_job = None
+
+        proc = self._tts_proc
+        if proc is None:
+            return
+
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3.0)
+                except Exception:
+                    proc.kill()
+        except Exception:
+            pass
+        self._tts_proc = None
+        logger.info("[TTS] sidecar stopped")
+
+    def start_voice_sidecar(self) -> bool:
+        """Start the whisper-flow STT sidecar so Alan can hear you.
+
+        Lazily launched on first mic use (not at desktop startup) so nothing
+        audio-related runs while you're typing. Mirrors _start_tts_sidecar.
+        Returns True when the sidecar process was started (or is already up).
+        """
+        script = HOME / "scripts" / "whisper-serve.ps1"
+        if not script.is_file():
+            logger.info("[voice] sidecar script not found: %s", script)
+            return False
+        exe = HOME / "env" / "whisper" / "python" / "python.exe"
+        if not exe.is_file():
+            logger.info("[voice] python interpreter not found: %s", exe)
+            return False
+
+        if self._voice_proc is not None:
+            logger.info("[voice] sidecar already running (pid=%s)", self._voice_proc.pid)
+            return True
+
+        job = None
+        try:
+            kernel32 = ctypes.windll.kernel32
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+
+            job = kernel32.CreateJobObjectW(None, None)
+            if job:
+                buf = ctypes.create_string_buffer(48)
+                ctypes.memmove(
+                    ctypes.addressof(buf) + 16,
+                    struct.pack("<I", JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE),
+                    4,
+                )
+                kernel32.SetInformationJobObject(job, 6, buf, ctypes.sizeof(buf))
+
+            command = [
+                "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                "-File", str(script),
+            ]
+            creation_flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+
+            # A real log file makes every sidecar failure visible. DEVNULL used
+            # to hide them all. If the log cannot be opened, degrade to DEVNULL
+            # rather than refusing to start the sidecar.
+            log_path = HOME / "data" / "logs" / "whisper-sidecar.log"
+            log_handle = None
+            try:
+                log_path.parent.mkdir(parents=True, exist_ok=True)
+                log_handle = open(log_path, "a", encoding="utf-8", buffering=1)
+                stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                log_handle.write(f"{stamp} sidecar start\n")
+                log_handle.flush()
+            except Exception:
+                if log_handle is not None:
+                    try:
+                        log_handle.close()
+                    except Exception:
+                        pass
+                log_handle = None
+            self._voice_log = log_handle
+            log_target = log_handle if log_handle is not None else subprocess.DEVNULL
+
+            self._voice_proc = subprocess.Popen(
+                command,
+                stdout=log_target,
+                stderr=log_target,
+                stdin=subprocess.DEVNULL,
+                creationflags=creation_flags,
+            )
+            if job:
+                kernel32.AssignProcessToJobObject(job, self._voice_proc.pid)
+                self._voice_job = job
+            else:
+                self._voice_job = None
+
+            logger.info(
+                "[voice] sidecar started (pid=%s, job=%s, log=%s): %s",
+                self._voice_proc.pid, bool(job),
+                str(log_path) if log_handle is not None else "DEVNULL",
+                " ".join(command),
+            )
+            return True
+        except Exception as exc:
+            logger.exception("[voice] failed to start sidecar: %s", exc)
+            self._voice_proc = None
+            self._voice_job = None
+            if self._voice_log is not None:
+                try:
+                    self._voice_log.close()
+                except Exception:
+                    pass
+                self._voice_log = None
+            if job is not None:
+                try:
+                    ctypes.windll.kernel32.CloseHandle(job)
+                except Exception:
+                    pass
+            return False
+
+    def _stop_voice_sidecar(self):
+        """Stop the voice sidecar started by start_voice_sidecar. Idempotent."""
+        job = getattr(self, "_voice_job", None)
+
+        if job is not None:
+            try:
+                ctypes.windll.kernel32.CloseHandle(job)
+            except Exception:
+                pass
+            self._voice_job = None
+
+        log = getattr(self, "_voice_log", None)
+        if log is not None:
+            try:
+                log.close()
+            except Exception:
+                pass
+            self._voice_log = None
+
+        proc = self._voice_proc
+        if proc is None:
+            return
+
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3.0)
+                except Exception:
+                    proc.kill()
+        except Exception:
+            pass
+        self._voice_proc = None
+        logger.info("[voice] sidecar stopped")
+
+    def closeEvent(self, event):
+        self._stop_tts_sidecar()
+        self._stop_voice_sidecar()
+        # Shut down the audio engine: releases cross-process mutex, closes
+        # mic/output streams, and clears all buffers.
+        if hasattr(self, "audio_engine") and self.audio_engine is not None:
+            try:
+                self.audio_engine.shutdown()
+            except Exception:
+                pass
+        with _alan_lock:
+            if self.alan:
+                try:
+                    self.alan.stop_scheduler()
+                    self.alan.stop_telegram()
+                except Exception:
+                    pass
+        if self.httpd:
+            try:
+                self.httpd.shutdown()
+            except Exception:
+                pass
+            try:
+                self.httpd.server_close()
+            except Exception:
+                pass
+            self.httpd = None
+        event.accept()

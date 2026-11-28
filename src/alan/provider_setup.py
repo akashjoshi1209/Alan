@@ -22,8 +22,15 @@ import re
 import time
 import urllib.request
 from dataclasses import dataclass, field
+from typing import Any
 
-from .config import load_custom_providers, save_custom_providers
+from .config import (
+    load_custom_providers,
+    normalize_categories,
+    normalize_model_capabilities,
+    save_custom_providers,
+)
+from .interfaces.types import tools_disallowed
 
 #: Known OpenAI-compatible endpoints. ``model`` is the default used when the
 #: user names the provider but not a model; empty means "must be asked for".
@@ -307,6 +314,10 @@ class Candidate:
     api_key: str = ""
     model: str = ""
     priority: int = -1
+    #: Explicit, operator-declared capability metadata. Never inferred from a
+    #: provider or model name.
+    categories: tuple[str, ...] = ()
+    model_capabilities: dict[str, tuple[str, ...]] = field(default_factory=dict)
     missing: list[str] = field(default_factory=list)
 
 
@@ -324,9 +335,31 @@ def maybe_handle(alan, text: str) -> str | None:
     raw = (text or "").strip()
     if not raw:
         return None
+    # Provider inventory and setup are deterministic shortcuts that bypass the
+    # planner's allow-list. They must stay silent on a turn that forbids tools.
+    if tools_disallowed(raw):
+        return None
 
     key = _find_key(raw)
     lowered = raw.lower()
+
+    # A pasted key is a credential: identify its vendor from the prefix and
+    # refuse paid vendors (or a non-:free OpenRouter model) even when the
+    # message carries no explicit setup verb. Regular chat without a key still
+    # requires an intent verb below.
+    if key:
+        candidate = _parse(raw, key)
+        paid = _paid_vendor(candidate, raw)
+        if paid:
+            _PENDING.clear()
+            return _refuse_paid(paid)
+        if (
+            candidate.provider == "openrouter"
+            and candidate.model
+            and not candidate.model.lower().endswith(":free")
+        ):
+            _PENDING.clear()
+            return _refuse_openrouter_model(candidate.model)
 
     if _REMOVE.search(raw) and "provider" in lowered and not key:
         return _remove(alan, raw)
@@ -352,7 +385,7 @@ def maybe_handle(alan, text: str) -> str | None:
     elif _PENDING:
         _PENDING.clear()
 
-    if not key and not _INTENT.search(raw):
+    if not _INTENT.search(raw):
         return None
 
     candidate = _parse(raw, key)
@@ -401,12 +434,67 @@ def _find_key(text: str) -> str:
             # A URL path segment is not a key; neither is a model slug.
             if "/" in token or token.lower().startswith("http"):
                 continue
+            # A Windows path component or directory name is not a key either:
+            # backslash or colon inside the token means it is a path.
+            if "\\" in token or ":" in token:
+                continue
+            # A token embedded in a path (preceded or followed by a path
+            # separator) is a directory or file name, not an API key.
+            start, end = match.start(), match.end()
+            before = text[start - 1] if start > 0 else ""
+            after = text[end] if end < len(text) else ""
+            if (before and before in "\\/:") or (after and after in "\\/:"):
+                continue
             return token
     return ""
 
 
+_CATEGORIES_RE = re.compile(
+    r"\bcategories?\s*[:=]\s*(\[[^\]]*\]|\{[^}]*\}|[A-Za-z][A-Za-z0-9_.,\-]*(?:\s*,\s*[A-Za-z][A-Za-z0-9_.,\-]*)*)",
+    re.I,
+)
+_MODEL_CAPABILITIES_RE = re.compile(
+    r"\bmodel_capabilities\s*[:=]\s*(\{[^{}]*\})",
+    re.I,
+)
+
+
+def _parse_categories(text: str) -> tuple[str, ...]:
+    """Read an explicit ``categories=...`` declaration only."""
+    match = _CATEGORIES_RE.search(text or "")
+    if not match:
+        return ()
+    raw = match.group(1).strip()
+    if raw.startswith("[") or raw.startswith("{"):
+        try:
+            decoded = json.loads(raw)
+        except (TypeError, ValueError):
+            return ()
+        if isinstance(decoded, dict):
+            raw = ",".join(str(k) for k, v in decoded.items() if v)
+    else:
+        raw = raw.strip("[]{}")
+    return normalize_categories(
+        part.strip() for part in raw.replace("|", ",").split(",")
+    )
+
+
+def _parse_model_capabilities(text: str) -> dict[str, tuple[str, ...]]:
+    """Read an explicit, exact-match ``model_capabilities={...}`` declaration."""
+    match = _MODEL_CAPABILITIES_RE.search(text or "")
+    if not match:
+        return {}
+    try:
+        decoded = json.loads(match.group(1))
+    except (TypeError, ValueError):
+        return {}
+    return normalize_model_capabilities(decoded)
+
+
 def _parse(text: str, key: str) -> Candidate:
     cand = Candidate(api_key=key)
+    cand.categories = _parse_categories(text)
+    cand.model_capabilities = _parse_model_capabilities(text)
 
     url = _URL.search(text)
     if url:
@@ -916,16 +1004,24 @@ def reload_internet(alan) -> str:
 def _save(cand: Candidate) -> dict:
     name = _slug(cand.provider) or "custom"
     items = [x for x in load_custom_providers() if x.get("name") != name]
-    items.append(
-        {
-            "name": name,
-            "label": cand.label or name,
-            "base_url": cand.base_url,
-            "api_key": cand.api_key,
-            "model": cand.model,
-            "priority": cand.priority,
+    saved: dict[str, Any] = {
+        "name": name,
+        "label": cand.label or name,
+        "base_url": cand.base_url,
+        "api_key": cand.api_key,
+        "model": cand.model,
+        "priority": cand.priority,
+    }
+    categories = normalize_categories(cand.categories)
+    if categories:
+        saved["categories"] = list(categories)
+    model_capabilities = normalize_model_capabilities(cand.model_capabilities)
+    if model_capabilities:
+        saved["model_capabilities"] = {
+            model: list(capabilities)
+            for model, capabilities in model_capabilities.items()
         }
-    )
+    items.append(saved)
     try:
         save_custom_providers(items)
         return {"ok": True}
@@ -1169,9 +1265,10 @@ def reload_router(alan) -> str:
     """Rebuild the model router inside the running assistant.
 
     Returns the new backend description, or ``""`` when nothing came up. The
-    conversation, memory and tools are untouched -- only the router object is
-    replaced, on both the runtime and the orchestrator that holds a reference
-    to it.
+    conversation, memory and tools are untouched. The router, AMI registries,
+    orchestrator routing reference and vision tool router are rebuilt together
+    from the same saved configuration so no stale decision can outlive the
+    change.
     """
     if alan is None:
         return ""
@@ -1179,10 +1276,13 @@ def reload_router(alan) -> str:
     if runtime is None:
         return ""
 
-    from .runtime import build_router
+    from .runtime import _attach_ami_components, _build_ami_components, build_router
 
     try:
         router, note = build_router(runtime.settings)
+        ami_components = _build_ami_components(
+            runtime.settings, getattr(runtime, "selection_manager", None)
+        )
     except Exception:  # noqa: BLE001
         return ""
     if not getattr(router, "providers", None):
@@ -1191,9 +1291,7 @@ def reload_router(alan) -> str:
     if getattr(router, "bus", None) is None:
         router.bus = runtime.bus
     runtime.router = router
-    orchestrator = getattr(runtime, "orchestrator", None)
-    if orchestrator is not None:
-        orchestrator.router = router
+    _attach_ami_components(runtime, ami_components)
     runtime.model_note = note
 
     return ", ".join(p.describe() for p in router.providers)

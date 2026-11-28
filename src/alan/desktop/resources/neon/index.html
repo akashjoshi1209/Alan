@@ -71,6 +71,9 @@
   .bubble { border-radius: 16px; padding: 12px 16px; font-size: 14px; line-height: 1.5; white-space: pre-wrap; word-break: break-word; }
   .msg.user .bubble { background: var(--surface); color: var(--text); border: 1px solid var(--border); }
   .msg.alan .bubble { background: var(--blue); color: #fff; }
+  .msg.system { justify-content: center; }
+  .msg.system .bubble-wrap { align-items: center; max-width: 90%; }
+  .msg.system .bubble { background: rgba(255,255,255,0.04); color: var(--text-muted); border: 1px solid var(--border); font-size: 12px; }
   .ts { font-size: 10px; color: var(--text-muted); }
   .arch { margin-top: 12px; border-radius: 12px; padding: 8px; background: rgba(0,0,0,0.25); overflow-x: auto; }
   .arch svg { width: 100%; height: auto; }
@@ -82,6 +85,28 @@
   .attach:hover { background: rgba(255,255,255,0.05); }
   .send { background: var(--purple); color: #fff; }
   .send:disabled { opacity: 0.4; cursor: not-allowed; }
+  .mic { background: transparent; color: var(--text-muted); }
+  .mic:hover:not(:disabled) { background: rgba(255,255,255,0.05); }
+  .mic:disabled { opacity: 0.45; cursor: not-allowed; }
+  .mic.listening { color: #fff; background: var(--red); animation: micPulse 1.5s infinite; }
+  .mic.starting { color: #fff; background: var(--purple); animation: micPulse 1.5s infinite; }
+  #voiceControls button { width: auto; height: 36px; padding: 0 12px; font-size: 12px; }
+  .voice-stop { background: var(--red); color: #fff; }
+  .voice-cancel { background: transparent; color: var(--text-muted); border: 1px solid var(--border); }
+  @keyframes micPulse { 0%,100% { opacity: 1; } 50% { opacity: 0.6; } }
+  .voice-indicator { max-width: 768px; margin: 0 auto 6px; min-height: 20px; display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--text-muted); }
+  .voice-indicator:empty { min-height: 0; margin: 0; }
+  .voice-indicator.capturing { color: var(--text); font-weight: 600; }
+  .voice-indicator.processing { color: var(--violet); }
+  .voice-indicator.success { color: #22c55e; }
+  .voice-indicator.warning { color: #facc15; }
+  .voice-indicator.error { color: #ef4444; }
+  .voice-details, .voice-diagnostics { max-width: 768px; margin: 0 auto 6px; font-size: 11px; color: var(--text-muted); }
+  .voice-details summary, .voice-diagnostics summary { cursor: pointer; }
+  .voice-details pre, .voice-diag-body { white-space: pre-wrap; word-break: break-word; margin: 6px 0 0; padding: 8px; background: var(--surface); border: 1px solid var(--border); border-radius: 6px; max-height: 180px; overflow: auto; font-family: Consolas, "Courier New", monospace; color: var(--text-muted); }
+  .voice-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--red); flex-shrink: 0; animation: voiceDot 1s infinite; }
+  @keyframes voiceDot { 0%,100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.35; transform: scale(1.4); } }
+  @media (prefers-reduced-motion: reduce) { .voice-dot { animation: none !important; } }
   .composer textarea { flex: 1; background: transparent; border: none; outline: none; resize: none; color: var(--text); font-size: 14px; font-family: inherit; min-height: 24px; max-height: 120px; }
   .composer textarea::placeholder { color: var(--text-muted); }
 
@@ -92,6 +117,31 @@
   .weather-card .loc { font-size: 12px; color: var(--text-muted); display: flex; align-items: center; gap: 4px; }
   .weather-card .temp { font-size: 14px; font-weight: 500; color: var(--text); }
   .weather-card .hl { font-size: 11px; color: var(--text-muted); }
+
+  /* Camera preview panel */
+  .vision-panel { flex: 1; min-height: 0; display: flex; flex-direction: column; background: var(--panel); border-right: 1px solid var(--border); }
+  .vision-header { display: flex; align-items: center; justify-content: space-between; padding: 12px 16px; border-bottom: 1px solid var(--border); background: var(--bg); flex-shrink: 0; }
+  .vision-header h2 { margin: 0; font-size: 16px; font-weight: 600; color: var(--text); }
+  .vision-badge { font-size: 10px; padding: 2px 8px; border-radius: 10px; background: var(--surface); color: var(--text-muted); border: 1px solid var(--border); }
+  .vision-badge.active { background: rgba(34,197,94,0.15); color: #22c55e; border-color: rgba(34,197,94,0.4); }
+  .vision-badge.off { background: rgba(239,68,68,0.12); color: #ef4444; border-color: rgba(239,68,68,0.3); }
+  .vision-preview-wrap { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; background: #05070c; overflow: hidden; position: relative; }
+  .vision-preview-wrap img { max-width: 100%; max-height: 100%; object-fit: contain; display: block; }
+  .vision-placeholder { color: var(--text-muted); font-size: 14px; text-align: center; padding: 40px; }
+  .vision-controls { display: flex; gap: 8px; padding: 12px 16px; border-top: 1px solid var(--border); background: var(--bg); flex-shrink: 0; }
+  .vision-btn { border: none; border-radius: 8px; padding: 8px 14px; font-size: 13px; font-weight: 600; cursor: pointer; display: flex; align-items: center; gap: 6px; }
+  .vision-btn.primary { background: var(--purple); color: #fff; }
+  .vision-btn.primary:hover { background: #7a2ee8; }
+  .vision-btn.secondary { background: transparent; color: var(--text-muted); border: 1px solid var(--border); }
+  .vision-btn.secondary:hover { background: rgba(255,255,255,0.05); }
+  .vision-btn.secondary:disabled { opacity: 0.4; cursor: not-allowed; }
+  .vision-btn.danger { background: rgba(239,68,68,0.15); color: #ef4444; border: 1px solid rgba(239,68,68,0.3); }
+  .vision-btn.danger:hover { background: rgba(239,68,68,0.25); }
+  .vision-status-wrap { display: flex; flex-direction: column; gap: 6px; padding: 12px 16px; background: var(--surface); border-top: 1px solid var(--border); flex-shrink: 0; }
+  .vision-status-row { display: flex; justify-content: space-between; font-size: 12px; color: var(--text-muted); }
+  .vision-status-row .val { color: var(--text); font-weight: 600; }
+  .vision-status-row .val.ok { color: #22c55e; }
+  .vision-status-row .val.err { color: #ef4444; }
 </style>
 </head>
 <body>
@@ -118,6 +168,31 @@
       <nav class="nav" id="navSys"></nav>
 
     </aside>
+
+    <section class="vision-panel" id="visionPanel" style="display:none">
+      <div class="vision-header">
+        <h2>Camera Preview</h2>
+        <span id="visionBadge" class="vision-badge off">Camera Off</span>
+      </div>
+      <div class="vision-preview-wrap">
+        <img id="visionImg" />
+        <div id="visionPlaceholder" class="vision-placeholder">Camera not started. Click Start to begin live preview.</div>
+      </div>
+      <div class="vision-controls">
+        <button class="vision-btn primary" id="visionStartBtn">Start Camera</button>
+        <button class="vision-btn secondary" id="visionStopBtn" disabled>Stop Camera</button>
+        <button class="vision-btn danger" id="visionAnalyzeBtn" disabled>Analyze Frame</button>
+      </div>
+      <div class="vision-status-wrap">
+        <div class="vision-status-row"><span>Camera:</span> <span id="visionCamName" class="val">—</span></div>
+        <div class="vision-status-row"><span>Status:</span> <span id="visionCamStatus" class="val">inactive</span></div>
+        <div class="vision-status-row"><span>Preview:</span> <span id="visionPreviewStatus" class="val">off</span></div>
+        <div class="vision-status-row"><span>Last Analyzed:</span> <span id="visionLastTs" class="val">—</span></div>
+        <div class="vision-status-row"><span>Model:</span> <span id="visionModel" class="val">—</span></div>
+        <div class="vision-status-row"><span>Resolution:</span> <span id="visionRes" class="val">—</span></div>
+      </div>
+    </section>
+
     <main class="main">
       <div id="approvalBar" style="display:none;border-bottom:1px solid var(--border);background:rgba(139,61,255,0.08);padding:10px 24px;flex-shrink:0"></div>
       <div class="chat-scroll" id="chatScroll">
@@ -128,6 +203,19 @@
         <div id="infoBody" style="color:var(--text-muted);font-size:14px;line-height:1.6;white-space:pre-wrap"></div>
       </div>
       <div class="composer-wrap">
+        <div id="voiceIndicator" class="voice-indicator" role="status" aria-live="polite"></div>
+        <details id="voiceDetails" class="voice-details" style="display:none">
+          <summary>Show details</summary>
+          <pre id="voiceDetailText"></pre>
+        </details>
+        <details id="voiceDiagnostics" class="voice-diagnostics">
+          <summary>Voice diagnostics</summary>
+          <div style="margin-bottom:8px">
+            <button type="button" id="listAudioDevicesBtn">List microphones</button>
+            <div id="voiceDevicesBody" class="voice-diag-body" style="margin-top:6px;white-space:pre-wrap">Not listed yet. Click List microphones to copy back the device list.</div>
+          </div>
+          <pre id="voiceDiagBody" class="voice-diag-body">Loading…</pre>
+        </details>
         <div class="composer" style="flex-direction:column;align-items:stretch">
           <div id="imgPreview" style="display:none;margin-bottom:8px">
             <div id="imgThumbs" style="display:flex;flex-wrap:wrap;gap:6px"></div>
@@ -139,6 +227,13 @@
             </button>
             <input type="file" id="fileInput" hidden accept="image/*" multiple />
             <textarea id="input" placeholder="Message Alan..." rows="1"></textarea>
+            <button class="mic" id="micBtn" title="Talk to Alan" disabled>
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg>
+            </button>
+            <div id="voiceControls" style="display:none;gap:8px">
+              <button class="voice-stop" id="voiceStopBtn" title="Stop and transcribe what was captured">Stop</button>
+              <button class="voice-cancel" id="voiceCancelBtn" title="Discard this capture and send nothing">Cancel</button>
+            </div>
             <button class="send" id="sendBtn">
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14.536 21.686a.5.5 0 0 0 .937-.024l6.5-19a.496.496 0 0 0-.635-.635l-19 6.5a.5.5 0 0 0-.024.937l7.93 3.18a2 2 0 0 1 1.112 1.11z"/><path d="m21.854 2.147-10.94 10.939"/></svg>
             </button>
@@ -160,6 +255,7 @@ const NAV_WS = [
   {id:"files", label:"Files", icon:"📄"},
   {id:"browser", label:"Browser", icon:"🌐"},
   {id:"tools", label:"Tools", icon:"🔧"},
+  {id:"vision", label:"Vision", icon:"👁"},
 ];
 const NAV_SYS = [
   {id:"model", label:"Model", icon:"⚙"},
@@ -202,6 +298,8 @@ async function showView(id) {
     chatScroll.style.display = "";
     infoView.style.display = "none";
     composerWrap.style.display = "";
+    document.getElementById("visionPanel").style.display = "none";
+    stopVisionPreview();
     return;
   }
   chatScroll.style.display = "none";
@@ -235,6 +333,12 @@ async function showView(id) {
       body.style.whiteSpace = "normal";
       await renderSettings(body);
       return;
+    } else if (id === "vision") {
+      document.getElementById("visionPanel").style.display = "flex";
+      initVision();
+      return;
+    } else {
+      document.getElementById("visionPanel").style.display = "none";
     }
     body.textContent = text;
   } catch(e) { body.textContent = "Error: " + e.message; }
@@ -551,7 +655,7 @@ const msgs = document.getElementById("msgs");
 const chatScroll = document.getElementById("chatScroll");
 function addMsg(role, text, ts, isDiagram, images) {
   const div = document.createElement("div");
-  div.className = "msg " + (role === "user" ? "user" : "alan");
+  div.className = "msg " + (role === "user" ? "user" : (role === "system" ? "system" : "alan"));
   const wrap = document.createElement("div");
   wrap.className = "bubble-wrap";
   const imgs = Array.isArray(images) ? images : (images ? [images] : []);
@@ -688,6 +792,557 @@ input.addEventListener("input", () => {
 });
 document.getElementById("sendBtn").onclick = send;
 document.getElementById("attachBtn").onclick = () => document.getElementById("fileInput").click();
+
+// ---- Talk mode: mic button -----------------------------------------------
+const micBtn = document.getElementById("micBtn");
+const voiceIndicator = document.getElementById("voiceIndicator");
+let micListening = false;
+let micEnabled = false;
+let micCanStart = false;
+let micCapturing = false;  // set only from the server's capturing flag
+let micIdleTitle = "Checking voice…";
+let voiceIndicatorTimer = null;
+let voicePollTimer = null;
+let voiceRun = 0;
+
+function setVoiceIndicator(text, state, holdMs) {
+  if (voiceIndicatorTimer) { clearTimeout(voiceIndicatorTimer); voiceIndicatorTimer = null; }
+  if (!text) {
+    voiceIndicator.textContent = "";
+    voiceIndicator.className = "voice-indicator";
+    return;
+  }
+  voiceIndicator.textContent = "";
+  voiceIndicator.className = "voice-indicator" + (state ? " " + state : "");
+  if (state === "capturing") {
+    const dot = document.createElement("span");
+    dot.className = "voice-dot";
+    voiceIndicator.appendChild(dot);
+  }
+  voiceIndicator.appendChild(document.createTextNode(text));
+  if (holdMs) voiceIndicatorTimer = setTimeout(() => setVoiceIndicator(""), holdMs);
+}
+
+function flashVoiceOutcome(text, state, run) {
+  // Let "Processing…" stay readable before the outcome replaces it.
+  setTimeout(() => { if (run === voiceRun) setVoiceIndicator(text, state, 5000); }, 500);
+}
+
+function flashVoiceWarning(text, run) {
+  // Below-threshold silence gets a longer, yellow hint: it is actionable.
+  setTimeout(() => { if (run === voiceRun) setVoiceIndicator(text, "warning", 8000); }, 500);
+}
+
+let lastVoiceLevel = null;
+function formatVoiceLevel(level) {
+  if (!level) return "";
+  return "Mic level: loudest " + level.peak + ", speech threshold " + level.threshold +
+    ", speech frames " + level.speech_frames + " of " + level.frames +
+    ", device " + level.device + ", rms " + level.rms +
+    ", dc " + level.dc + ", clipped frames " + level.clipped_frames +
+    (level.rate_warning ? " | " + level.rate_warning :
+      (level.rate ? " | stream rate " + level.rate + " Hz" : ""));
+}
+function showVoiceDetail(detail) {
+  // Raw recorder tail and level facts are inserted as text, never as markup.
+  const box = document.getElementById("voiceDetails");
+  const text = document.getElementById("voiceDetailText");
+  if (!box || !text) return;
+  text.textContent = "";
+  box.style.display = "none";
+  const parts = [];
+  if (detail) parts.push(String(detail).slice(0, 4000));
+  const levelText = formatVoiceLevel(lastVoiceLevel);
+  if (levelText) parts.push(levelText);
+  if (parts.length) {
+    text.textContent = parts.join("\n");
+    box.style.display = "block";
+    box.open = false;
+  }
+}
+
+function stopVoicePulse() {
+  if (voicePollTimer) { clearInterval(voicePollTimer); voicePollTimer = null; }
+}
+
+function startVoicePulse() {
+  stopVoicePulse();
+  voicePollTimer = setInterval(async () => {
+    if (!micListening) { stopVoicePulse(); return; }
+    try {
+      const r = await fetch("/api/voice/status");
+      if (!r.ok) return;
+      const d = await r.json();
+      // Only the server knows that capture actually started. Never claim it
+      // from a click alone; stay on "Starting voice…" until this is true.
+      if (d.capturing === true && micListening && !micCapturing) {
+        micCapturing = true;
+        setMicState(true);
+        setVoiceIndicator("Listening… speak now", "capturing");
+      }
+    } catch (e) { /* keep "Starting voice…"; the main poll shows real errors */ }
+  }, 250);
+}
+
+function setMicState(listening) {
+  micListening = listening;
+  if (!listening) micCapturing = false;
+  micBtn.classList.toggle("listening", listening && micCapturing);
+  micBtn.classList.toggle("starting", listening && !micCapturing);
+  // Stop/Cancel exist only while a capture session is live. Every exit path
+  // calls setMicState(false), so the controls disappear on every outcome.
+  setVoiceControls(listening);
+  syncMicTestButtons();
+  if (listening) {
+    micBtn.title = micCapturing ? "Listening… speak now" : "Starting voice…";
+  } else {
+    micBtn.title = micIdleTitle;
+  }
+}
+
+function setVoiceControls(show) {
+  const box = document.getElementById("voiceControls");
+  if (box) box.style.display = show ? "flex" : "none";
+}
+
+let voiceStopTimer = null;
+function startStopIndicator(mode) {
+  if (voiceStopTimer) clearInterval(voiceStopTimer);
+  const label = mode === "stop" ? "Stopping…" : "Cancelling…";
+  const started = Date.now();
+  setVoiceIndicator(label + " 0s", "processing");
+  voiceStopTimer = setInterval(() => {
+    const seconds = Math.floor((Date.now() - started) / 1000);
+    setVoiceIndicator(label + " " + seconds + "s", "processing");
+  }, 500);
+}
+function clearStopTimer() {
+  if (voiceStopTimer) { clearInterval(voiceStopTimer); voiceStopTimer = null; }
+}
+
+async function requestVoiceStop(mode) {
+  if (!micListening) return;
+  const run = voiceRun;
+  stopVoicePulse();
+  startStopIndicator(mode);
+  try {
+    const r = await fetch("/api/voice/stop", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ mode: mode }),
+    });
+    const d = await r.json();
+    if (!r.ok || d.ok !== true) {
+      const reason = d.error || "could not signal voice capture";
+      clearStopTimer();
+      showVoiceMessage(reason);
+      if (run === voiceRun) setVoiceIndicator(reason, "error", 5000);
+      return;
+    }
+    // A click before the capture existed: nothing to wait for.
+    if (d.idle === true) {
+      clearStopTimer();
+      setMicState(false);
+      setVoiceIndicator("");
+    }
+  } catch (e) {
+    const reason = e.message || "voice stop failed";
+    clearStopTimer();
+    showVoiceMessage(reason);
+    if (run === voiceRun) setVoiceIndicator(reason, "error", 5000);
+  }
+}
+
+function setVoiceUnavailable(reason) {
+  micBtn.disabled = true;
+  micEnabled = false;
+  micCanStart = false;
+  micIdleTitle = reason;
+  micBtn.title = reason;
+}
+
+function voiceReason(d) {
+  const reason = d.error || d.note || "";
+  return reason ? ": " + String(reason).slice(0, 120) : "";
+}
+
+function showVoiceMessage(text) {
+  // Neutral system notice: never a blue right-aligned user-style bubble.
+  addMsg("system", "[voice] " + text, nowTime(), false);
+}
+
+async function checkVoiceStatus() {
+  try {
+    const r = await fetch("/api/voice/status");
+    if (!r.ok) {
+      setVoiceUnavailable("Voice status unavailable (HTTP " + r.status + ")");
+      return;
+    }
+    let d;
+    try { d = await r.json(); }
+    catch (e) { setVoiceUnavailable("Voice status unavailable (invalid response)"); return; }
+    const ready = d.ok === true;
+    const speaking = d.speaking === true;
+    micCanStart = !ready && !speaking && d.can_start === true;
+    if (speaking) {
+      micBtn.disabled = true;
+      micEnabled = false;
+      micIdleTitle = "Alan is speaking — wait before talking";
+      micBtn.title = micIdleTitle;
+    } else if (ready) {
+      micBtn.disabled = false;
+      micEnabled = true;
+      micIdleTitle = "Talk to Alan";
+      micBtn.title = micIdleTitle;
+    } else if (micCanStart) {
+      micBtn.disabled = false;
+      micEnabled = true;
+      micIdleTitle = "Talk to Alan (starts voice on first click)";
+      micBtn.title = micIdleTitle;
+    } else {
+      setVoiceUnavailable("Voice not ready" + voiceReason(d));
+    }
+    if (micListening && speaking) {
+      // Alan started replying: stop listening.
+      setMicState(false);
+    }
+  } catch (e) {
+    setVoiceUnavailable("Voice status unavailable (" + (e.message || "fetch failed") + ")");
+  }
+}
+
+async function startListening() {
+  if (micListening || !micEnabled) return;
+  clearStopTimer();
+  lastVoiceLevel = null;
+  const run = ++voiceRun;
+  micCapturing = false;
+  setMicState(true);
+  setVoiceControls(true);
+  showVoiceDetail("");
+  setVoiceIndicator("Starting voice…", "starting");
+  startVoicePulse();
+  try {
+    const r = await fetch("/api/voice/listen", { method: "POST" });
+    stopVoicePulse();
+    let d;
+    try { d = await r.json(); }
+    catch (e) {
+      setVoiceIndicator("invalid response from voice service", "error", 5000);
+      showVoiceMessage("invalid response from voice service");
+      return;
+    }
+    lastVoiceLevel = d.level || null;
+    if (d.suspect === true) {
+      // A stuck ASR transcript is blocked here: warning only, no green
+      // "Heard:" and no runaway text echoed into chat.
+      const reason = d.reply || d.hint || "That sounded like background noise, try again";
+      showVoiceMessage(reason);
+      showVoiceDetail(d.detail || "");
+      flashVoiceWarning(reason, run);
+      return;
+    }
+    if (r.status === 409) {
+      // Conflict: Alan is speaking or mic is in use. Show inline, don't send.
+      const reason = d.hint || d.error || "microphone unavailable";
+      showVoiceMessage(reason);
+      showVoiceDetail(d.detail);
+      flashVoiceOutcome(reason, "error", run);
+      return;
+    }
+    if (d.ok !== true) {
+      const reason = d.hint || d.error || "voice capture failed";
+      showVoiceMessage(reason);
+      showVoiceDetail(d.detail);
+      flashVoiceOutcome(reason, "error", run);
+      return;
+    }
+    showVoiceDetail(d.detail);
+    if (d.cancelled === true) {
+      // Cancel discards the audio: never put it in the input or call send().
+      const reason = "Cancelled — nothing was sent";
+      showVoiceMessage(reason);
+      flashVoiceOutcome(reason, "warning", run);
+      return;
+    }
+    setVoiceIndicator("Processing…", "processing");
+    if (d.transcript) {
+      input.value = d.transcript;
+      input.style.height = "auto";
+      input.style.height = Math.min(input.scrollHeight, 120) + "px";
+      send();
+      flashVoiceOutcome("Heard: " + String(d.transcript).slice(0, 120), "success", run);
+    } else {
+      // Clean capture, no text: a sub-threshold warning names the device.
+      const hint = d.hint || "I didn't catch that, try again";
+      showVoiceMessage(hint);
+      flashVoiceWarning(hint, run);
+    }
+  } catch (e) {
+    const reason = e.message || "voice request failed";
+    showVoiceMessage(reason);
+    flashVoiceOutcome(reason, "error", run);
+  } finally {
+    clearStopTimer();
+    stopVoicePulse();
+    setVoiceControls(false);
+    setMicState(false);
+  }
+}
+
+// While a session is live the mic button is Stop: it ends the capture now and
+// transcribes whatever was captured. A fresh click afterwards starts again.
+micBtn.onclick = () => {
+  if (micListening) requestVoiceStop("stop");
+  else startListening();
+};
+document.getElementById("voiceStopBtn").onclick = () => requestVoiceStop("stop");
+document.getElementById("voiceCancelBtn").onclick = () => requestVoiceStop("cancel");
+
+// Read-only diagnostics panel. The panel GET is facts-only; device enumeration
+// is a separate, click-only endpoint that never opens or reads audio here.
+const voiceDiag = document.getElementById("voiceDiagnostics");
+const voiceDiagBody = document.getElementById("voiceDiagBody");
+if (voiceDiag && voiceDiagBody) {
+  voiceDiag.addEventListener("toggle", async () => {
+    if (!voiceDiag.open) return;
+    voiceDiagBody.textContent = "Loading…";
+    try {
+      const r = await fetch("/api/voice/diagnostics");
+      if (!r.ok) { voiceDiagBody.textContent = "Unavailable (HTTP " + r.status + ")"; return; }
+      const d = await r.json();
+      const rs = d.recorder_settings || {};
+      const rf = d.recorder_files || {};
+      const sc = d.sidecar || {};
+      const log = d.sidecar_log || {};
+      const lines = [];
+      lines.push("device: " + rs.device + "   threshold: " + rs.threshold + "   silence_ms: " + rs.silence_ms);
+      lines.push("model: " + (rs.model || "-") + "   websocket: " + (d.websocket_url || "-"));
+      lines.push("recorder python: " + (rf.python ? "present" : "MISSING") + "   script: " + (rf.script ? "present" : "MISSING"));
+      lines.push("sidecar: " + (sc.ok ? "ready" : "not ready") + " - " + (sc.note || "-"));
+      lines.push("sidecar log: " + (log.path || "-") + (log.exists ? "" : " (absent)"));
+      lines.push(formatVoiceLevel(d.last_level) || "Mic level: no listen attempt yet");
+      for (const line of (log.lines || [])) lines.push("  " + line);
+      if (d.error) lines.push("error: " + d.error);
+      voiceDiagBody.textContent = lines.join("\n");
+    } catch (e) {
+      voiceDiagBody.textContent = "Unavailable (" + (e.message || "fetch failed") + ")";
+    }
+  });
+}
+
+// Opt-in device list: the server starts a short reader-free subprocess only
+// when this button is clicked, and refuses while a listen request is live.
+const voiceDevicesBtn = document.getElementById("listAudioDevicesBtn");
+const voiceDevicesBody = document.getElementById("voiceDevicesBody");
+let voiceDeviceRows = [];
+let voiceMicTestRunning = false;
+
+function voice16kLabel(value) {
+  if (value === true) return "yes";
+  if (value === false) return "no";
+  return "unknown";
+}
+
+function voiceTestNumbers(label, result) {
+  if (!result) return "";
+  const requested = result.requested || {};
+  const opened = result.opened || {};
+  const parts = [];
+  if (requested.format) {
+    parts.push("requested " + requested.format + " " + (requested.rate || 0) +
+      " Hz " + (requested.channels || 0) + " ch");
+  }
+  parts.push("opened " + (opened.format || "-") + " " + (opened.rate || 0) +
+    " Hz " + (opened.channels || 0) + " ch");
+  parts.push("buffers " + (result.frames || 0) + " of ~" + (result.expected_frames || 0));
+  parts.push("samples " + (result.total_samples || 0));
+  parts.push("elapsed " + (result.elapsed_seconds || 0) + "s");
+  parts.push("peak " + (result.peak || 0));
+  parts.push("rms " + (result.rms || 0));
+  parts.push("dc offset " + (result.dc_offset || 0));
+  parts.push("clipped samples " + (result.clipped_samples || 0));
+  parts.push("clipped frames " + (result.clipped_frames || 0));
+  if (Number(opened.rate || 0) !== 16000 || Number(opened.channels || 0) !== 1) {
+    parts.push("WARNING: not a 16 kHz mono stream; Alan cannot record from it");
+  }
+  parts.push("per-second peaks [" + (result.peaks_per_second || []).join(", ") + "]");
+  if (result.error) parts.push("error " + String(result.error).slice(0, 160));
+  return label + ": " + parts.join(" | ");
+}
+
+function syncMicTestButtons() {
+  for (const row of voiceDeviceRows) {
+    if (row.testBtn) row.testBtn.disabled = voiceMicTestRunning || micListening;
+    if (row.useBtn) {
+      row.useBtn.disabled = voiceMicTestRunning || micListening || row.useBusy === true;
+    }
+  }
+}
+
+async function useVoiceDevice(index, button, resultEl) {
+  if (micListening || voiceMicTestRunning) return;
+  const row = voiceDeviceRows.find((item) => item.index === index);
+  button.disabled = true;
+  if (row) row.useBusy = true;
+  syncMicTestButtons();
+  try {
+    const r = await fetch("/api/voice/use-device", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ index: index }),
+    });
+    let d;
+    try { d = await r.json(); }
+    catch (e) {
+      resultEl.textContent = "Could not select this microphone (invalid response).";
+      return;
+    }
+    if (!r.ok || d.ok === false) {
+      resultEl.textContent = d.error || d.message || "Could not select this microphone.";
+      return;
+    }
+    const lines = [d.message || ("Device now " + index + ". The next recording uses it.")];
+    if (d.backup) lines.push("Backup: " + d.backup);
+    resultEl.textContent = lines.join("\n");
+  } catch (e) {
+    resultEl.textContent = "Could not select this microphone (" + (e.message || "fetch failed") + ")";
+  } finally {
+    if (row) row.useBusy = false;
+    syncMicTestButtons();
+  }
+}
+
+async function testVoiceDevice(index, resultEl) {
+  if (micListening || voiceMicTestRunning) return;
+  voiceMicTestRunning = true;
+  syncMicTestButtons();
+  resultEl.textContent = "";
+  const prefix = "Testing index " + index + " for 3 seconds (up to 20s to finish) - speak normally now...";
+  let remaining = 3;
+  resultEl.textContent = prefix + " 3s";
+  const countdown = setInterval(() => {
+    remaining = Math.max(0, remaining - 1);
+    resultEl.textContent = prefix + " " + remaining + "s";
+  }, 1000);
+  try {
+    const r = await fetch("/api/voice/test-device", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ index: index }),
+    });
+    let d;
+    try { d = await r.json(); }
+    catch (e) {
+      resultEl.textContent = "Could not test this microphone (invalid response).";
+      return;
+    }
+    if (!r.ok || d.ok === false) {
+      resultEl.textContent = d.verdict || d.error || d.message ||
+        "Could not test this microphone.";
+      return;
+    }
+    const result = d.result || {};
+    const native = result.native;
+    const lines = [String(d.verdict || "")];
+    lines.push(voiceTestNumbers("Requested", result));
+    if (native) {
+      lines.push(voiceTestNumbers("Native retry", native));
+      lines.push("Native retry is informational only; Alan needs the 16 kHz mono result above.");
+    } else lines.push("Native result: not needed (16 kHz mono opened).");
+    resultEl.textContent = lines.filter(Boolean).join("\n");
+    if (String(d.verdict || "").indexOf("Looks usable") === 0) {
+      const useBtn = document.createElement("button");
+      useBtn.type = "button";
+      useBtn.textContent = "Use this microphone";
+      useBtn.style.marginTop = "4px";
+      useBtn.onclick = () => useVoiceDevice(index, useBtn, resultEl);
+      resultEl.appendChild(useBtn);
+      syncMicTestButtons();
+    }
+  } catch (e) {
+    resultEl.textContent = "Could not test this microphone (" + (e.message || "fetch failed") + ")";
+  } finally {
+    clearInterval(countdown);
+    voiceMicTestRunning = false;
+    syncMicTestButtons();
+  }
+}
+
+if (voiceDevicesBtn && voiceDevicesBody) {
+  voiceDevicesBtn.onclick = async () => {
+    if (micListening) {
+      voiceDevicesBody.textContent = "A recording is in progress. Finish or cancel it before listing microphones.";
+      return;
+    }
+    voiceDevicesBtn.disabled = true;
+    voiceDevicesBtn.textContent = "Listing…";
+    voiceDevicesBody.textContent = "Listing microphones…";
+    try {
+      const r = await fetch("/api/voice/devices");
+      let d;
+      try { d = await r.json(); }
+      catch (e) {
+        voiceDevicesBody.textContent = "Invalid response from the device listing service.";
+        return;
+      }
+      if (!r.ok || d.ok === false) {
+        voiceDevicesBody.textContent = d.message || d.error || "Could not list microphones.";
+        return;
+      }
+      const configured = Number(d.configured_device);
+      voiceDeviceRows = [];
+      voiceDevicesBody.textContent = "";
+      const header = document.createElement("div");
+      header.textContent = d.message || "Copy this device list back.";
+      voiceDevicesBody.appendChild(header);
+      for (const dev of (d.devices || [])) {
+        const idx = Number(dev.index);
+        const isInput = Number(dev.maxInputChannels) > 0;
+        const marks = [];
+        if (isInput) marks.push("INPUT");
+        if (dev.default_input === true) marks.push("DEFAULT");
+        if (idx === configured) marks.push("CURRENT");
+        const row = document.createElement("div");
+        row.style.marginBottom = "6px";
+        const label = document.createElement("div");
+        label.textContent = "[" + idx + "] " + (dev.name || "-") +
+          " | " + (marks.join(", ") || "output only") +
+          " | maxInputChannels=" + dev.maxInputChannels +
+          " | defaultSampleRate=" + dev.defaultSampleRate +
+          (isInput ? " | supports_16k_mono=" + voice16kLabel(dev.supports_16k_mono) : "");
+        row.appendChild(label);
+        let entry = null;
+        if (isInput) {
+          const testBtn = document.createElement("button");
+          testBtn.type = "button";
+          testBtn.textContent = "Test";
+          testBtn.style.marginTop = "4px";
+          const resultEl = document.createElement("div");
+          resultEl.style.whiteSpace = "pre-wrap";
+          testBtn.onclick = () => testVoiceDevice(idx, resultEl);
+          row.appendChild(document.createElement("br"));
+          row.appendChild(testBtn);
+          row.appendChild(resultEl);
+          entry = { index: idx, testBtn: testBtn, resultEl: resultEl, useBusy: false };
+          voiceDeviceRows.push(entry);
+        }
+        voiceDevicesBody.appendChild(row);
+      }
+      syncMicTestButtons();
+    } catch (e) {
+      voiceDevicesBody.textContent = "Could not list microphones (" + (e.message || "fetch failed") + ")";
+    } finally {
+      voiceDevicesBtn.disabled = false;
+      voiceDevicesBtn.textContent = "List microphones";
+    }
+  };
+}
+
+// Poll voice status so the mic button reflects whether Alan is speaking.
+setInterval(checkVoiceStatus, 1000);
+checkVoiceStatus();
+
 let attachedImages = [];
 let imageAnalysis = null;
 let analyzing = false;
@@ -805,6 +1460,16 @@ async function send(){
       const r = await fetch("/api/chat", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({message: text})});
       d = await r.json();
     }
+    if (d.suspect === true) {
+      // The server refused to send this to the model. Show its message and
+      // a short detail preview; never echo the runaway text back into chat.
+      thinkingDiv.remove();
+      lastVoiceLevel = null;
+      addMsg("system", d.reply || "That sounded like background noise, try again", nowTime(), false);
+      showVoiceDetail(d.detail || "");
+      setCore("idle");
+      return;
+    }
     thinkingDiv.remove();
     addMsg(
       "user",
@@ -824,6 +1489,186 @@ async function send(){
   }
   return;
 }
+
+// ---- Camera / Vision -------------------------------------------------------
+let visionPreviewInterval = null;
+let visionStatusInterval = null;
+let visionStreaming = false;
+
+async function initVision() {
+  try {
+    const r = await fetch("/api/vision/status");
+    const d = await r.json();
+    updateVisionUI(d);
+  } catch (e) {
+    console.error("Vision status init failed:", e);
+  }
+}
+
+async function startVision() {
+  try {
+    const r = await fetch("/api/vision/camera/start", { method: "POST" });
+    const d = await r.json();
+    if (d.ok) {
+      await startVisionPreview();
+      updateVisionUI({ ...d, preview_active: true });
+      return true;
+    }
+    alert("Start failed: " + (d.error || "unknown"));
+    return false;
+  } catch (e) {
+    alert("Start failed: " + e.message);
+    return false;
+  }
+}
+
+async function stopVision() {
+  stopVisionPreview();
+  try {
+    const r = await fetch("/api/vision/camera/stop", { method: "POST" });
+    const d = await r.json();
+    updateVisionUI({ ...d, camera: null, camera_active: false, preview_active: false });
+  } catch (e) {
+    console.error("Stop failed:", e);
+  }
+}
+
+async function startVisionPreview() {
+  if (visionStreaming) return;
+  try {
+    const r = await fetch("/api/vision/camera/preview/start", { method: "POST" });
+    const d = await r.json();
+    if (d.ok) {
+      visionStreaming = true;
+      pollVisionFrame();
+    }
+  } catch (e) {
+    console.error("Preview start failed:", e);
+  }
+}
+
+function stopVisionPreview() {
+  visionStreaming = false;
+  if (visionPreviewInterval) {
+    clearInterval(visionPreviewInterval);
+    visionPreviewInterval = null;
+  }
+  if (visionStatusInterval) {
+    clearInterval(visionStatusInterval);
+    visionStatusInterval = null;
+  }
+  try {
+    fetch("/api/vision/camera/preview/stop", { method: "POST" });
+  } catch (e) { /* ignore */ }
+}
+
+function pollVisionFrame() {
+  if (!visionStreaming) return;
+  fetch("/api/vision/camera/frame")
+    .then(r => r.json())
+    .then(d => {
+      if (d.ok && d.data_uri) {
+        const img = document.getElementById("visionImg");
+        const ph = document.getElementById("visionPlaceholder");
+        if (img && ph) {
+          img.src = d.data_uri;
+          img.style.display = "block";
+          ph.style.display = "none";
+        }
+      }
+      if (visionStreaming) {
+        visionPreviewInterval = setTimeout(pollVisionFrame, 200);
+      }
+    })
+    .catch(() => {
+      if (visionStreaming) {
+        visionPreviewInterval = setTimeout(pollVisionFrame, 500);
+      }
+    });
+}
+
+function pollVisionStatus() {
+  if (!visionStreaming) return;
+  fetch("/api/vision/status")
+    .then(r => r.json())
+    .then(d => updateVisionUI(d))
+    .catch(() => {})
+    .finally(() => {
+      if (visionStreaming) {
+        visionStatusInterval = setTimeout(pollVisionStatus, 2000);
+      }
+    });
+}
+
+function updateVisionUI(s) {
+  const badge = document.getElementById("visionBadge");
+  const camName = document.getElementById("visionCamName");
+  const camStatus = document.getElementById("visionCamStatus");
+  const previewStatus = document.getElementById("visionPreviewStatus");
+  const lastTs = document.getElementById("visionLastTs");
+  const model = document.getElementById("visionModel");
+  const res = document.getElementById("visionRes");
+  const startBtn = document.getElementById("visionStartBtn");
+  const stopBtn = document.getElementById("visionStopBtn");
+  const analyzeBtn = document.getElementById("visionAnalyzeBtn");
+
+  const running = s.camera_active || s.running;
+  const preview = s.preview_active || false;
+
+  if (badge) {
+    badge.textContent = running ? "Camera On" : "Camera Off";
+    badge.className = "vision-badge " + (running ? "active" : "off");
+  }
+  if (camName) camName.textContent = s.camera || "—";
+  if (camStatus) {
+    camStatus.textContent = running ? "active" : "inactive";
+    camStatus.className = "val " + (running ? "ok" : "err");
+  }
+  if (previewStatus) {
+    previewStatus.textContent = preview ? "streaming" : "off";
+    previewStatus.className = "val " + (preview ? "ok" : "err");
+  }
+  if (lastTs) {
+    lastTs.textContent = s.last_observation ? new Date(s.last_observation.captured_at || s.last_observation).toLocaleTimeString() : "—";
+  }
+  if (model) model.textContent = s.last_observation ? s.last_observation.model : "—";
+  if (res) {
+    res.textContent = s.last_observation ? s.last_observation.size.join("×") : "—";
+  }
+  if (startBtn) startBtn.disabled = running;
+  if (stopBtn) stopBtn.disabled = !running;
+  if (analyzeBtn) analyzeBtn.disabled = !running;
+}
+
+async function analyzeVisionFrame() {
+  const btn = document.getElementById("visionAnalyzeBtn");
+  const original = btn.textContent;
+  btn.textContent = "Analyzing…";
+  btn.disabled = true;
+  try {
+    const r = await fetch("/api/vision/analyze", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ prompt: "Describe exactly what you see in this image. Be specific about objects, people, and any text visible." }),
+    });
+    const d = await r.json();
+    if (d.ok) {
+      addMsg("alan", "Vision: " + d.description, nowTime(), false);
+      updateVisionUI({ ...d, last_observation: { captured_at: d.captured_at, model: d.model, size: d.size } });
+    } else {
+      addMsg("alan", "Vision analysis failed: " + (d.error || "unknown"), nowTime(), false);
+    }
+  } catch (e) {
+    addMsg("alan", "Vision analysis error: " + e.message, nowTime(), false);
+  } finally {
+    btn.textContent = original;
+    btn.disabled = false;
+  }
+}
+
+document.getElementById("visionStartBtn").onclick = startVision;
+document.getElementById("visionStopBtn").onclick = stopVision;
+document.getElementById("visionAnalyzeBtn").onclick = analyzeVisionFrame;
 
 // ---- Approvals -------------------------------------------------------------
 // When auto_confirm is off, a tool that needs a human answer blocks Alan's

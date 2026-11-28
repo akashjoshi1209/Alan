@@ -1,0 +1,873 @@
+2026-11-21 19:35:08 [STATUS] device=Android Debug Bridge version 1.0.41
+Version 37.0.1-15733141
+Installed as C:\Users\joshi\tools\android-sdk\platform-tools\adb.exe
+Running on Windows 10.0.26300
+
+global options:
+ -a                       listen on all network interfaces, not just localhost
+ -d                       use USB device (error if multiple devices connected)
+ -e                       use TCP/IP device (error if multiple TCP/IP devices available)
+ -s SERIAL                use device with given serial (overrides $ANDROID_SERIAL)
+ -t ID                    use device with given transport id
+ -H                       name of adb server host [default=localhost]
+ -P                       port of adb server [default=5037]
+ -L SOCKET                listen on given socket for adb server [default=tcp:localhost:5037]
+ --one-device SERIAL|USB  only allowed with 'start-server' or 'server nodaemon', server will only connect to one USB device, specified by a serial number or USB device address.
+ --exit-on-write-error    exit if stdout is closed
+
+general commands:
+ devices [-l]             list connected devices (-l for long output)
+ help                     show this help message
+ version                  show version num
+
+networking:
+ connect HOST[:PORT]      connect to a device via TCP/IP [default port=5555]
+ disconnect [HOST[:PORT]]
+     disconnect from given TCP/IP device [default port=5555], or all
+ pair HOST[:PORT] [PAIRING CODE]
+     pair with a device for secure TCP/IP communication
+ forward --list           list all forward socket connections
+ forward [--no-rebind] LOCAL REMOTE
+     forward socket connection using:
+       tcp:<port> (<local> may be "tcp:0" to pick any open port)
+       localabstract:<unix domain socket name>
+       localreserved:<unix domain socket name>
+       localfilesystem:<unix domain socket name>
+       dev:<character device name>
+       dev-raw:<character device name> (open device in raw mode)
+       jdwp:<process pid> (remote only)
+       vsock:<CID>:<port> (remote only)
+       acceptfd:<fd> (listen only)
+ forward --remove LOCAL   remove specific forward socket connection
+ forward --remove-all     remove all forward socket connections
+ reverse --list           list all reverse socket connections from device
+ reverse [--no-rebind] REMOTE LOCAL
+     reverse socket connection using:
+       tcp:<port> (<remote> may be "tcp:0" to pick any open port)
+       localabstract:<unix domain socket name>
+       localreserved:<unix domain socket name>
+       localfilesystem:<unix domain socket name>
+ reverse --remove REMOTE  remove specific reverse socket connection
+ reverse --remove-all     remove all reverse socket connections from device
+ mdns check               check if mdns discovery is available
+ mdns services            list all discovered services
+
+file transfer:
+ push [--sync] [-z ALGORITHM] [-Z] LOCAL... REMOTE
+     copy local files/directories to device
+     -n: dry run: push files to device without storing to the filesystem
+     -q: suppress progress messages
+     -Z: disable compression
+     -z: enable compression with a specified algorithm (any/none/brotli/lz4/zstd)
+     --sync: only push files that have different timestamps on the host than the device
+ pull [-a] [-z ALGORITHM] [-Z] REMOTE... LOCAL
+     copy files/dirs from device
+     -a: preserve file timestamp and mode
+     -q: suppress progress messages
+     -Z: disable compression
+     -z: enable compression with a specified algorithm (any/none/brotli/lz4/zstd)
+ sync [-l] [-z ALGORITHM] [-Z] [all|data|odm|oem|product|system|system_ext|vendor]
+     sync a local build from $ANDROID_PRODUCT_OUT to the device (default all)
+     -l: list files that would be copied, but don't copy them
+     -n: dry run: push files to device without storing to the filesystem
+     -q: suppress progress messages
+     -Z: disable compression
+     -z: enable compression with a specified algorithm (any/none/brotli/lz4/zstd)
+
+shell:
+ shell [-e ESCAPE] [-n] [-Tt] [-x] [COMMAND...]
+     run remote shell command (interactive shell if no command given)
+     -e: choose escape character, or "none"; default '~'
+     -n: don't read from stdin
+     -T: disable pty allocation
+     -t: allocate a pty if on a tty (-tt: force pty allocation)
+     -x: disable remote exit codes and stdout/stderr separation
+ emu COMMAND              run emulator console command
+
+app installation (see also `adb shell cmd package help`):
+ install [-lrtsdg] [--instant] PACKAGE
+     push a single package to the device and install it
+ install-multiple [-lrtsdpg] [--instant] PACKAGE...
+     push multiple APKs to the device for a single package and install them
+ install-multi-package [-lrtsdpg] [--instant] PACKAGE...
+     push one or more packages to the device and install them atomically
+     -r: replace existing application
+     -t: allow test packages
+     -d: allow version code downgrade (debuggable packages only)
+     -p: partial application install (install-multiple only)
+     -g: grant all runtime permissions
+     --abi ABI: override platform's default ABI
+     --instant: cause the app to be installed as an ephemeral install app
+     --no-streaming: always push APK to device and invoke Package Manager as separate steps
+     --streaming: force streaming APK directly into Package Manager
+     --fastdeploy: use fast deploy
+     --no-fastdeploy: prevent use of fast deploy
+     --force-agent: force update of deployment agent when using fast deploy
+     --date-check-agent: update deployment agent when local version is newer and using fast deploy
+     --version-check-agent: update deployment agent when local version has different version code and using fast deploy
+     (See also `adb shell pm help` for more options.)
+ uninstall [-k] PACKAGE
+     remove this app package from the device
+     '-k': keep the data and cache directories
+
+debugging:
+ bugreport [PATH]
+     write bugreport to given PATH [default=bugreport.zip];
+     if PATH is a directory, the bug report is saved in that directory.
+     devices that don't support zipped bug reports output to stdout.
+ jdwp                     list pids of processes hosting a JDWP transport
+ logcat                   show device log (logcat --help for more)
+
+security:
+ disable-verity           disable dm-verity checking on userdebug builds
+ enable-verity            re-enable dm-verity checking on userdebug builds
+ keygen FILE
+     generate adb public/private key; private key stored in FILE,
+
+scripting:
+ wait-for[-TRANSPORT]-STATE...
+     wait for device to be in a given state
+     STATE: device, recovery, rescue, sideload, bootloader, or disconnect
+     TRANSPORT: usb, local, or any [default=any]
+ get-state                print offline | bootloader | device
+ get-serialno             print <serial-number>
+ get-devpath              print <device-path>
+ remount [-R]
+      remount partitions read-write. if a reboot is required, -R will
+      will automatically reboot the device.
+ reboot [bootloader|recovery|sideload|sideload-auto-reboot]
+     reboot the device; defaults to booting system image but
+     supports bootloader and recovery too. sideload reboots
+     into recovery and automatically starts sideload mode,
+     sideload-auto-reboot is the same but reboots after sideloading.
+ sideload OTAPACKAGE      sideload the given full OTA package
+ root                     restart adbd with root permissions
+ unroot                   restart adbd without root permissions
+ usb                      restart adbd listening on USB
+ tcpip PORT               restart adbd listening on TCP on PORT
+
+internal debugging:
+ start-server             ensure that there is a server running
+ kill-server              kill the server if it is running
+ reconnect                kick connection from host side to force reconnect
+ reconnect device         kick connection from device side to force reconnect
+ reconnect offline        reset offline/unauthorized devices to force reconnect
+
+usb:
+ attach                   attach a detached USB device
+ detach                   detach from a USB device to allow use by other processes
+environment variables:
+ $ADB_TRACE
+     comma/space separated list of debug info to log:
+     all,adb,sockets,packets,rwx,usb,sync,sysdeps,transport,jdwp,services,auth,fdevent,shell,incremental
+ $ADB_VENDOR_KEYS         colon-separated list of keys (files or directories)
+ $ANDROID_SERIAL          serial number to connect to (see -s)
+ $ANDROID_LOG_TAGS        tags to be used by logcat (see logcat --help)
+ $ADB_LOCAL_TRANSPORT_MAX_PORT max emulator scan port (default 5585, 16 emus)
+ $ADB_MDNS_AUTO_CONNECT   comma-separated list of mdns services to allow auto-connect (default adb-tls-connect)
+
+Online documentation: https://android.googlesource.com/platform/packages/modules/adb/+/refs/heads/main/docs/user/adb.1.md model=Android Debug Bridge version 1.0.41
+Version 37.0.1-15733141
+Installed as C:\Users\joshi\tools\android-sdk\platform-tools\adb.exe
+Running on Windows 10.0.26300
+
+global options:
+ -a                       listen on all network interfaces, not just localhost
+ -d                       use USB device (error if multiple devices connected)
+ -e                       use TCP/IP device (error if multiple TCP/IP devices available)
+ -s SERIAL                use device with given serial (overrides $ANDROID_SERIAL)
+ -t ID                    use device with given transport id
+ -H                       name of adb server host [default=localhost]
+ -P                       port of adb server [default=5037]
+ -L SOCKET                listen on given socket for adb server [default=tcp:localhost:5037]
+ --one-device SERIAL|USB  only allowed with 'start-server' or 'server nodaemon', server will only connect to one USB device, specified by a serial number or USB device address.
+ --exit-on-write-error    exit if stdout is closed
+
+general commands:
+ devices [-l]             list connected devices (-l for long output)
+ help                     show this help message
+ version                  show version num
+
+networking:
+ connect HOST[:PORT]      connect to a device via TCP/IP [default port=5555]
+ disconnect [HOST[:PORT]]
+     disconnect from given TCP/IP device [default port=5555], or all
+ pair HOST[:PORT] [PAIRING CODE]
+     pair with a device for secure TCP/IP communication
+ forward --list           list all forward socket connections
+ forward [--no-rebind] LOCAL REMOTE
+     forward socket connection using:
+       tcp:<port> (<local> may be "tcp:0" to pick any open port)
+       localabstract:<unix domain socket name>
+       localreserved:<unix domain socket name>
+       localfilesystem:<unix domain socket name>
+       dev:<character device name>
+       dev-raw:<character device name> (open device in raw mode)
+       jdwp:<process pid> (remote only)
+       vsock:<CID>:<port> (remote only)
+       acceptfd:<fd> (listen only)
+ forward --remove LOCAL   remove specific forward socket connection
+ forward --remove-all     remove all forward socket connections
+ reverse --list           list all reverse socket connections from device
+ reverse [--no-rebind] REMOTE LOCAL
+     reverse socket connection using:
+       tcp:<port> (<remote> may be "tcp:0" to pick any open port)
+       localabstract:<unix domain socket name>
+       localreserved:<unix domain socket name>
+       localfilesystem:<unix domain socket name>
+ reverse --remove REMOTE  remove specific reverse socket connection
+ reverse --remove-all     remove all reverse socket connections from device
+ mdns check               check if mdns discovery is available
+ mdns services            list all discovered services
+
+file transfer:
+ push [--sync] [-z ALGORITHM] [-Z] LOCAL... REMOTE
+     copy local files/directories to device
+     -n: dry run: push files to device without storing to the filesystem
+     -q: suppress progress messages
+     -Z: disable compression
+     -z: enable compression with a specified algorithm (any/none/brotli/lz4/zstd)
+     --sync: only push files that have different timestamps on the host than the device
+ pull [-a] [-z ALGORITHM] [-Z] REMOTE... LOCAL
+     copy files/dirs from device
+     -a: preserve file timestamp and mode
+     -q: suppress progress messages
+     -Z: disable compression
+     -z: enable compression with a specified algorithm (any/none/brotli/lz4/zstd)
+ sync [-l] [-z ALGORITHM] [-Z] [all|data|odm|oem|product|system|system_ext|vendor]
+     sync a local build from $ANDROID_PRODUCT_OUT to the device (default all)
+     -l: list files that would be copied, but don't copy them
+     -n: dry run: push files to device without storing to the filesystem
+     -q: suppress progress messages
+     -Z: disable compression
+     -z: enable compression with a specified algorithm (any/none/brotli/lz4/zstd)
+
+shell:
+ shell [-e ESCAPE] [-n] [-Tt] [-x] [COMMAND...]
+     run remote shell command (interactive shell if no command given)
+     -e: choose escape character, or "none"; default '~'
+     -n: don't read from stdin
+     -T: disable pty allocation
+     -t: allocate a pty if on a tty (-tt: force pty allocation)
+     -x: disable remote exit codes and stdout/stderr separation
+ emu COMMAND              run emulator console command
+
+app installation (see also `adb shell cmd package help`):
+ install [-lrtsdg] [--instant] PACKAGE
+     push a single package to the device and install it
+ install-multiple [-lrtsdpg] [--instant] PACKAGE...
+     push multiple APKs to the device for a single package and install them
+ install-multi-package [-lrtsdpg] [--instant] PACKAGE...
+     push one or more packages to the device and install them atomically
+     -r: replace existing application
+     -t: allow test packages
+     -d: allow version code downgrade (debuggable packages only)
+     -p: partial application install (install-multiple only)
+     -g: grant all runtime permissions
+     --abi ABI: override platform's default ABI
+     --instant: cause the app to be installed as an ephemeral install app
+     --no-streaming: always push APK to device and invoke Package Manager as separate steps
+     --streaming: force streaming APK directly into Package Manager
+     --fastdeploy: use fast deploy
+     --no-fastdeploy: prevent use of fast deploy
+     --force-agent: force update of deployment agent when using fast deploy
+     --date-check-agent: update deployment agent when local version is newer and using fast deploy
+     --version-check-agent: update deployment agent when local version has different version code and using fast deploy
+     (See also `adb shell pm help` for more options.)
+ uninstall [-k] PACKAGE
+     remove this app package from the device
+     '-k': keep the data and cache directories
+
+debugging:
+ bugreport [PATH]
+     write bugreport to given PATH [default=bugreport.zip];
+     if PATH is a directory, the bug report is saved in that directory.
+     devices that don't support zipped bug reports output to stdout.
+ jdwp                     list pids of processes hosting a JDWP transport
+ logcat                   show device log (logcat --help for more)
+
+security:
+ disable-verity           disable dm-verity checking on userdebug builds
+ enable-verity            re-enable dm-verity checking on userdebug builds
+ keygen FILE
+     generate adb public/private key; private key stored in FILE,
+
+scripting:
+ wait-for[-TRANSPORT]-STATE...
+     wait for device to be in a given state
+     STATE: device, recovery, rescue, sideload, bootloader, or disconnect
+     TRANSPORT: usb, local, or any [default=any]
+ get-state                print offline | bootloader | device
+ get-serialno             print <serial-number>
+ get-devpath              print <device-path>
+ remount [-R]
+      remount partitions read-write. if a reboot is required, -R will
+      will automatically reboot the device.
+ reboot [bootloader|recovery|sideload|sideload-auto-reboot]
+     reboot the device; defaults to booting system image but
+     supports bootloader and recovery too. sideload reboots
+     into recovery and automatically starts sideload mode,
+     sideload-auto-reboot is the same but reboots after sideloading.
+ sideload OTAPACKAGE      sideload the given full OTA package
+ root                     restart adbd with root permissions
+ unroot                   restart adbd without root permissions
+ usb                      restart adbd listening on USB
+ tcpip PORT               restart adbd listening on TCP on PORT
+
+internal debugging:
+ start-server             ensure that there is a server running
+ kill-server              kill the server if it is running
+ reconnect                kick connection from host side to force reconnect
+ reconnect device         kick connection from device side to force reconnect
+ reconnect offline        reset offline/unauthorized devices to force reconnect
+
+usb:
+ attach                   attach a detached USB device
+ detach                   detach from a USB device to allow use by other processes
+environment variables:
+ $ADB_TRACE
+     comma/space separated list of debug info to log:
+     all,adb,sockets,packets,rwx,usb,sync,sysdeps,transport,jdwp,services,auth,fdevent,shell,incremental
+ $ADB_VENDOR_KEYS         colon-separated list of keys (files or directories)
+ $ANDROID_SERIAL          serial number to connect to (see -s)
+ $ANDROID_LOG_TAGS        tags to be used by logcat (see logcat --help)
+ $ADB_LOCAL_TRANSPORT_MAX_PORT max emulator scan port (default 5585, 16 emus)
+ $ADB_MDNS_AUTO_CONNECT   comma-separated list of mdns services to allow auto-connect (default adb-tls-connect)
+
+Online documentation: https://android.googlesource.com/platform/packages/modules/adb/+/refs/heads/main/docs/user/adb.1.md serial=QCAENF75C65P8SPB
+2026-11-21 19:35:08 [STATUS] virtual-display(1)=False scrcpy-process=False
+2026-11-21 19:35:08 [STATUS] phonebox-agent(8765)=True iriun=True
+2026-11-21 19:35:08 [STATUS] stay-on-while-charging=Android Debug Bridge version 1.0.41
+Version 37.0.1-15733141
+Installed as C:\Users\joshi\tools\android-sdk\platform-tools\adb.exe
+Running on Windows 10.0.26300
+
+global options:
+ -a                       listen on all network interfaces, not just localhost
+ -d                       use USB device (error if multiple devices connected)
+ -e                       use TCP/IP device (error if multiple TCP/IP devices available)
+ -s SERIAL                use device with given serial (overrides $ANDROID_SERIAL)
+ -t ID                    use device with given transport id
+ -H                       name of adb server host [default=localhost]
+ -P                       port of adb server [default=5037]
+ -L SOCKET                listen on given socket for adb server [default=tcp:localhost:5037]
+ --one-device SERIAL|USB  only allowed with 'start-server' or 'server nodaemon', server will only connect to one USB device, specified by a serial number or USB device address.
+ --exit-on-write-error    exit if stdout is closed
+
+general commands:
+ devices [-l]             list connected devices (-l for long output)
+ help                     show this help message
+ version                  show version num
+
+networking:
+ connect HOST[:PORT]      connect to a device via TCP/IP [default port=5555]
+ disconnect [HOST[:PORT]]
+     disconnect from given TCP/IP device [default port=5555], or all
+ pair HOST[:PORT] [PAIRING CODE]
+     pair with a device for secure TCP/IP communication
+ forward --list           list all forward socket connections
+ forward [--no-rebind] LOCAL REMOTE
+     forward socket connection using:
+       tcp:<port> (<local> may be "tcp:0" to pick any open port)
+       localabstract:<unix domain socket name>
+       localreserved:<unix domain socket name>
+       localfilesystem:<unix domain socket name>
+       dev:<character device name>
+       dev-raw:<character device name> (open device in raw mode)
+       jdwp:<process pid> (remote only)
+       vsock:<CID>:<port> (remote only)
+       acceptfd:<fd> (listen only)
+ forward --remove LOCAL   remove specific forward socket connection
+ forward --remove-all     remove all forward socket connections
+ reverse --list           list all reverse socket connections from device
+ reverse [--no-rebind] REMOTE LOCAL
+     reverse socket connection using:
+       tcp:<port> (<remote> may be "tcp:0" to pick any open port)
+       localabstract:<unix domain socket name>
+       localreserved:<unix domain socket name>
+       localfilesystem:<unix domain socket name>
+ reverse --remove REMOTE  remove specific reverse socket connection
+ reverse --remove-all     remove all reverse socket connections from device
+ mdns check               check if mdns discovery is available
+ mdns services            list all discovered services
+
+file transfer:
+ push [--sync] [-z ALGORITHM] [-Z] LOCAL... REMOTE
+     copy local files/directories to device
+     -n: dry run: push files to device without storing to the filesystem
+     -q: suppress progress messages
+     -Z: disable compression
+     -z: enable compression with a specified algorithm (any/none/brotli/lz4/zstd)
+     --sync: only push files that have different timestamps on the host than the device
+ pull [-a] [-z ALGORITHM] [-Z] REMOTE... LOCAL
+     copy files/dirs from device
+     -a: preserve file timestamp and mode
+     -q: suppress progress messages
+     -Z: disable compression
+     -z: enable compression with a specified algorithm (any/none/brotli/lz4/zstd)
+ sync [-l] [-z ALGORITHM] [-Z] [all|data|odm|oem|product|system|system_ext|vendor]
+     sync a local build from $ANDROID_PRODUCT_OUT to the device (default all)
+     -l: list files that would be copied, but don't copy them
+     -n: dry run: push files to device without storing to the filesystem
+     -q: suppress progress messages
+     -Z: disable compression
+     -z: enable compression with a specified algorithm (any/none/brotli/lz4/zstd)
+
+shell:
+ shell [-e ESCAPE] [-n] [-Tt] [-x] [COMMAND...]
+     run remote shell command (interactive shell if no command given)
+     -e: choose escape character, or "none"; default '~'
+     -n: don't read from stdin
+     -T: disable pty allocation
+     -t: allocate a pty if on a tty (-tt: force pty allocation)
+     -x: disable remote exit codes and stdout/stderr separation
+ emu COMMAND              run emulator console command
+
+app installation (see also `adb shell cmd package help`):
+ install [-lrtsdg] [--instant] PACKAGE
+     push a single package to the device and install it
+ install-multiple [-lrtsdpg] [--instant] PACKAGE...
+     push multiple APKs to the device for a single package and install them
+ install-multi-package [-lrtsdpg] [--instant] PACKAGE...
+     push one or more packages to the device and install them atomically
+     -r: replace existing application
+     -t: allow test packages
+     -d: allow version code downgrade (debuggable packages only)
+     -p: partial application install (install-multiple only)
+     -g: grant all runtime permissions
+     --abi ABI: override platform's default ABI
+     --instant: cause the app to be installed as an ephemeral install app
+     --no-streaming: always push APK to device and invoke Package Manager as separate steps
+     --streaming: force streaming APK directly into Package Manager
+     --fastdeploy: use fast deploy
+     --no-fastdeploy: prevent use of fast deploy
+     --force-agent: force update of deployment agent when using fast deploy
+     --date-check-agent: update deployment agent when local version is newer and using fast deploy
+     --version-check-agent: update deployment agent when local version has different version code and using fast deploy
+     (See also `adb shell pm help` for more options.)
+ uninstall [-k] PACKAGE
+     remove this app package from the device
+     '-k': keep the data and cache directories
+
+debugging:
+ bugreport [PATH]
+     write bugreport to given PATH [default=bugreport.zip];
+     if PATH is a directory, the bug report is saved in that directory.
+     devices that don't support zipped bug reports output to stdout.
+ jdwp                     list pids of processes hosting a JDWP transport
+ logcat                   show device log (logcat --help for more)
+
+security:
+ disable-verity           disable dm-verity checking on userdebug builds
+ enable-verity            re-enable dm-verity checking on userdebug builds
+ keygen FILE
+     generate adb public/private key; private key stored in FILE,
+
+scripting:
+ wait-for[-TRANSPORT]-STATE...
+     wait for device to be in a given state
+     STATE: device, recovery, rescue, sideload, bootloader, or disconnect
+     TRANSPORT: usb, local, or any [default=any]
+ get-state                print offline | bootloader | device
+ get-serialno             print <serial-number>
+ get-devpath              print <device-path>
+ remount [-R]
+      remount partitions read-write. if a reboot is required, -R will
+      will automatically reboot the device.
+ reboot [bootloader|recovery|sideload|sideload-auto-reboot]
+     reboot the device; defaults to booting system image but
+     supports bootloader and recovery too. sideload reboots
+     into recovery and automatically starts sideload mode,
+     sideload-auto-reboot is the same but reboots after sideloading.
+ sideload OTAPACKAGE      sideload the given full OTA package
+ root                     restart adbd with root permissions
+ unroot                   restart adbd without root permissions
+ usb                      restart adbd listening on USB
+ tcpip PORT               restart adbd listening on TCP on PORT
+
+internal debugging:
+ start-server             ensure that there is a server running
+ kill-server              kill the server if it is running
+ reconnect                kick connection from host side to force reconnect
+ reconnect device         kick connection from device side to force reconnect
+ reconnect offline        reset offline/unauthorized devices to force reconnect
+
+usb:
+ attach                   attach a detached USB device
+ detach                   detach from a USB device to allow use by other processes
+environment variables:
+ $ADB_TRACE
+     comma/space separated list of debug info to log:
+     all,adb,sockets,packets,rwx,usb,sync,sysdeps,transport,jdwp,services,auth,fdevent,shell,incremental
+ $ADB_VENDOR_KEYS         colon-separated list of keys (files or directories)
+ $ANDROID_SERIAL          serial number to connect to (see -s)
+ $ANDROID_LOG_TAGS        tags to be used by logcat (see logcat --help)
+ $ADB_LOCAL_TRANSPORT_MAX_PORT max emulator scan port (default 5585, 16 emus)
+ $ADB_MDNS_AUTO_CONNECT   comma-separated list of mdns services to allow auto-connect (default adb-tls-connect)
+
+Online documentation: https://android.googlesource.com/platform/packages/modules/adb/+/refs/heads/main/docs/user/adb.1.md (7 = AC+USB+wireless)
+2026-11-21 19:35:36 [STATUS] device=device model=CPH1938 serial=QCAENF75C65P8SPB
+2026-11-21 19:35:36 [STATUS] virtual-display(1)=False scrcpy-process=False
+2026-11-21 19:35:36 [STATUS] phonebox-agent(8765)=True iriun=True
+2026-11-21 19:35:36 [STATUS] stay-on-while-charging=7 (7 = AC+USB+wireless)
+2026-11-21 19:35:43 [OPEN] device verified: serial=QCAENF75C65P8SPB model=CPH1938
+2026-11-21 19:35:44 [OPEN] PhoneBox agent already listening on 127.0.0.1:8765
+2026-11-21 19:35:44 [OPEN] Iriun Webcam already running
+2026-11-21 19:35:44 [OPEN] scrcpy started pid=12656 args=--serial QCAENF75C65P8SPB --new-display --no-audio --stay-awake --no-vd-destroy-content
+2026-11-21 19:35:46 [OPEN] FAIL: virtual display (id 1) did not appear - hidden room unavailable
+2026-11-21 19:37:13 [OPEN] device verified: serial=QCAENF75C65P8SPB model=CPH1938
+2026-11-21 19:37:14 [OPEN] PhoneBox agent already listening on 127.0.0.1:8765
+2026-11-21 19:37:14 [OPEN] Iriun Webcam already running
+2026-11-21 19:37:14 [OPEN] scrcpy started pid=9196 args=--serial QCAENF75C65P8SPB --new-display --no-audio --stay-awake --no-vd-destroy-content
+2026-11-21 19:37:16 [OPEN] GATE OPEN: device=QCAENF75C65P8SPB hidden-room=display0 scrcpy_pid=9196
+2026-11-21 19:37:16 [OPEN] PhoneBox panel + Iriun webcam ready on the real screen; Alan operates on the hidden display.
+2026-11-21 19:37:17 [STATUS] device=device model=CPH1938 serial=QCAENF75C65P8SPB
+2026-11-21 19:37:17 [STATUS] hidden-display=0 scrcpy-process=True
+2026-11-21 19:37:17 [STATUS] phonebox-agent(8765)=True iriun=True
+2026-11-21 19:37:17 [STATUS] stay-on-while-charging=7 (7 = AC+USB+wireless)
+2026-11-21 19:37:45 [OPEN] device verified: serial=QCAENF75C65P8SPB model=CPH1938
+2026-11-21 19:37:46 [OPEN] PhoneBox agent already listening on 127.0.0.1:8765
+2026-11-21 19:37:46 [OPEN] Iriun Webcam already running
+2026-11-21 19:37:46 [OPEN] virtual display already present (id=4) - reusing existing hidden room
+2026-11-21 19:37:46 [OPEN] GATE OPEN: device=QCAENF75C65P8SPB hidden-room=display4 scrcpy_pid=9196
+2026-11-21 19:37:46 [OPEN] PhoneBox panel + Iriun webcam ready on the real screen; Alan operates on the hidden display.
+2026-11-21 19:37:47 [STATUS] device=device model=CPH1938 serial=QCAENF75C65P8SPB
+2026-11-21 19:37:47 [STATUS] hidden-display=4 scrcpy-process=True
+2026-11-21 19:37:47 [STATUS] phonebox-agent(8765)=True iriun=True
+2026-11-21 19:37:47 [STATUS] stay-on-while-charging=7 (7 = AC+USB+wireless)
+2026-11-21 19:38:11 [STATUS] device=device model=CPH1938 serial=QCAENF75C65P8SPB
+2026-11-21 19:38:11 [STATUS] hidden-display=4 scrcpy-process=True
+2026-11-21 19:38:11 [STATUS] phonebox-agent(8765)=True iriun=True
+2026-11-21 19:38:11 [STATUS] stay-on-while-charging=7 (7 = AC+USB+wireless)
+2026-11-21 22:35:52 [STATUS] device=device model=CPH1938 serial=QCAENF75C65P8SPB
+2026-11-21 22:35:52 [STATUS] hidden-display= scrcpy-process=False
+2026-11-21 22:35:52 [STATUS] phonebox-agent(8765)=True iriun=True
+2026-11-21 22:35:52 [STATUS] stay-on-while-charging=7 (7 = AC+USB+wireless)
+2026-11-21 22:49:21 [STATUS] device=device model=CPH1938 serial=QCAENF75C65P8SPB
+2026-11-21 22:49:21 [STATUS] hidden-display= scrcpy-process=False
+2026-11-21 22:49:21 [STATUS] phonebox-agent(8765)=True iriun=True
+2026-11-21 22:49:21 [STATUS] stay-on-while-charging=7 (7 = AC+USB+wireless)
+2026-11-21 22:49:44 [OPEN] device verified: serial=QCAENF75C65P8SPB model=CPH1938
+2026-11-21 22:49:44 [OPEN] PhoneBox agent already listening on 127.0.0.1:8765
+2026-11-21 22:49:44 [OPEN] Iriun Webcam already running
+2026-11-21 22:49:44 [OPEN] scrcpy started pid=23644 args=--serial QCAENF75C65P8SPB --new-display --no-audio --stay-awake --no-vd-destroy-content
+2026-11-21 22:49:47 [OPEN] GATE OPEN: device=QCAENF75C65P8SPB hidden-room=display5 scrcpy_pid=23644
+2026-11-21 22:49:47 [OPEN] PhoneBox panel + Iriun webcam ready on the real screen; Alan operates on the hidden display.
+2026-11-21 22:57:11 [STATUS] device=device model=CPH1938 serial=QCAENF75C65P8SPB
+2026-11-21 22:57:11 [STATUS] hidden-display=5 scrcpy-process=True
+2026-11-21 22:57:11 [STATUS] phonebox-agent(8765)=True iriun=True
+2026-11-21 22:57:11 [STATUS] stay-on-while-charging=7 (7 = AC+USB+wireless)
+2026-11-21 22:57:21 [CLOSE] device verified: serial=QCAENF75C65P8SPB model=CPH1938
+2026-11-21 22:57:21 [CLOSE] stopped scrcpy pid=23644
+2026-11-21 22:57:22 [CLOSE] virtual-display(1) after close = False
+2026-11-21 22:57:31 [STATUS] device=device model=CPH1938 serial=QCAENF75C65P8SPB
+2026-11-21 22:57:31 [STATUS] hidden-display= scrcpy-process=False
+2026-11-21 22:57:31 [STATUS] phonebox-agent(8765)=True iriun=True
+2026-11-21 22:57:31 [STATUS] stay-on-while-charging=7 (7 = AC+USB+wireless)
+2026-11-21 23:03:00 [STATUS] device=device model=CPH1938 serial=QCAENF75C65P8SPB
+2026-11-21 23:03:00 [STATUS] hidden-display= scrcpy-process=False
+2026-11-21 23:03:00 [STATUS] phonebox-agent(8765)=True iriun=True
+2026-11-21 23:03:00 [STATUS] stay-on-while-charging=7 (7 = AC+USB+wireless)
+2026-11-21 23:03:05 [OPEN] device verified: serial=QCAENF75C65P8SPB model=CPH1938
+2026-11-21 23:03:06 [OPEN] PhoneBox agent already listening on 127.0.0.1:8765
+2026-11-21 23:03:06 [OPEN] Iriun Webcam already running
+2026-11-21 23:03:06 [OPEN] scrcpy started pid=22808 args=--serial QCAENF75C65P8SPB --new-display --no-audio --stay-awake --no-vd-destroy-content
+2026-11-21 23:03:08 [OPEN] GATE OPEN: device=QCAENF75C65P8SPB hidden-room=display6 scrcpy_pid=22808
+2026-11-21 23:03:08 [OPEN] PhoneBox panel + Iriun webcam ready on the real screen; Alan operates on the hidden display.
+2026-11-21 23:13:16 [STATUS] device=device model=CPH1938 serial=QCAENF75C65P8SPB
+2026-11-21 23:13:16 [STATUS] hidden-display=6 scrcpy-process=True
+2026-11-21 23:13:16 [STATUS] phonebox-agent(8765)=True iriun=True
+2026-11-21 23:13:16 [STATUS] stay-on-while-charging=7 (7 = AC+USB+wireless)
+2026-11-21 23:16:50 [CLOSE] device verified: serial=QCAENF75C65P8SPB model=CPH1938
+2026-11-21 23:16:50 [CLOSE] stopped scrcpy pid=22808
+2026-11-21 23:16:51 [CLOSE] virtual-display(1) after close = False
+2026-11-21 23:16:59 [STATUS] device=device model=CPH1938 serial=QCAENF75C65P8SPB
+2026-11-21 23:16:59 [STATUS] hidden-display= scrcpy-process=False
+2026-11-21 23:16:59 [STATUS] phonebox-agent(8765)=True iriun=True
+2026-11-21 23:16:59 [STATUS] stay-on-while-charging=7 (7 = AC+USB+wireless)
+2026-11-21 23:30:34 [STATUS] device=device model=CPH1938 serial=QCAENF75C65P8SPB
+2026-11-21 23:30:34 [STATUS] hidden-display= scrcpy-process=False
+2026-11-21 23:30:34 [STATUS] phonebox-agent(8765)=True iriun=True
+2026-11-21 23:30:34 [STATUS] stay-on-while-charging=7 (7 = AC+USB+wireless)
+2026-11-22 00:23:20 [STATUS] device=device model=CPH1938 serial=QCAENF75C65P8SPB
+2026-11-22 00:23:20 [STATUS] hidden-display= scrcpy-process=False
+2026-11-22 00:23:20 [STATUS] phonebox-agent(8765)=True iriun=True
+2026-11-22 00:23:20 [STATUS] stay-on-while-charging=7 (7 = AC+USB+wireless)
+2026-11-22 00:23:29 [OPEN] device verified: serial=QCAENF75C65P8SPB model=CPH1938
+2026-11-22 00:23:30 [OPEN] PhoneBox agent already listening on 127.0.0.1:8765
+2026-11-22 00:23:30 [OPEN] Iriun Webcam already running
+2026-11-22 00:23:30 [OPEN] scrcpy started pid=10708 args=--serial QCAENF75C65P8SPB --new-display --no-audio --stay-awake --no-vd-destroy-content
+2026-11-22 00:23:32 [OPEN] GATE OPEN: device=QCAENF75C65P8SPB hidden-room=display7 scrcpy_pid=10708
+2026-11-22 00:23:32 [OPEN] PhoneBox panel + Iriun webcam ready on the real screen; Alan operates on the hidden display.
+2026-11-22 00:23:47 [STATUS] device=device model=CPH1938 serial=QCAENF75C65P8SPB
+2026-11-22 00:23:47 [STATUS] hidden-display=7 scrcpy-process=True
+2026-11-22 00:23:47 [STATUS] phonebox-agent(8765)=True iriun=True
+2026-11-22 00:23:47 [STATUS] stay-on-while-charging=7 (7 = AC+USB+wireless)
+2026-11-22 00:27:55 [CLOSE] device verified: serial=QCAENF75C65P8SPB model=CPH1938
+2026-11-22 00:27:55 [CLOSE] stopped scrcpy pid=10708
+2026-11-22 00:27:56 [CLOSE] virtual-display(1) after close = False
+2026-11-22 00:28:04 [STATUS] device=device model=CPH1938 serial=QCAENF75C65P8SPB
+2026-11-22 00:28:04 [STATUS] hidden-display= scrcpy-process=False
+2026-11-22 00:28:04 [STATUS] phonebox-agent(8765)=True iriun=True
+2026-11-22 00:28:04 [STATUS] stay-on-while-charging=7 (7 = AC+USB+wireless)
+2026-11-22 00:31:35 [STATUS] device=device model=CPH1938 serial=QCAENF75C65P8SPB
+2026-11-22 00:31:35 [STATUS] hidden-display= scrcpy-process=False
+2026-11-22 00:31:35 [STATUS] phonebox-agent(8765)=True iriun=True
+2026-11-22 00:31:35 [STATUS] stay-on-while-charging=7 (7 = AC+USB+wireless)
+2026-11-22 23:58:40 [STATUS] device=device model=CPH1938 serial=QCAENF75C65P8SPB
+2026-11-22 23:58:40 [STATUS] hidden-display= scrcpy-process=False
+2026-11-22 23:58:40 [STATUS] phonebox-agent(8765)=True iriun=True
+2026-11-22 23:58:40 [STATUS] stay-on-while-charging=7 (7 = AC+USB+wireless)
+2026-11-23 00:23:23 [STATUS] device=device model=CPH1938 serial=QCAENF75C65P8SPB
+2026-11-23 00:23:23 [STATUS] hidden-display= scrcpy-process=False
+2026-11-23 00:23:23 [STATUS] phonebox-agent(8765)=True iriun=True
+2026-11-23 00:23:23 [STATUS] stay-on-while-charging=7 (7 = AC+USB+wireless)
+2026-11-23 09:14:20 [STATUS] device=device model=CPH1938 serial=QCAENF75C65P8SPB
+2026-11-23 09:14:20 [STATUS] hidden-display= scrcpy-process=False
+2026-11-23 09:14:20 [STATUS] phonebox-agent(8765)=True iriun=True
+2026-11-23 09:14:20 [STATUS] stay-on-while-charging=7 (7 = AC+USB+wireless)
+2026-11-23 09:50:05 [STATUS] device=device model=CPH1938 serial=QCAENF75C65P8SPB
+2026-11-23 09:50:05 [STATUS] hidden-display= scrcpy-process=False
+2026-11-23 09:50:05 [STATUS] phonebox-agent(8765)=True iriun=True
+2026-11-23 09:50:05 [STATUS] stay-on-while-charging=7 (7 = AC+USB+wireless)
+2026-11-23 09:52:49 [STATUS] device=device model=CPH1938 serial=QCAENF75C65P8SPB
+2026-11-23 09:52:49 [STATUS] hidden-display= scrcpy-process=False
+2026-11-23 09:52:49 [STATUS] phonebox-agent(8765)=True iriun=True
+2026-11-23 09:52:49 [STATUS] stay-on-while-charging=7 (7 = AC+USB+wireless)
+2026-11-23 12:08:09 [STATUS] device=device model=CPH1938 serial=QCAENF75C65P8SPB
+2026-11-23 12:08:09 [STATUS] hidden-display= scrcpy-process=False
+2026-11-23 12:08:09 [STATUS] phonebox-agent(8765)=True iriun=True
+2026-11-23 12:08:09 [STATUS] stay-on-while-charging=7 (7 = AC+USB+wireless)
+2026-11-23 12:08:30 [OPEN] device verified: serial=QCAENF75C65P8SPB model=CPH1938
+2026-11-23 12:08:31 [OPEN] PhoneBox agent already listening on 127.0.0.1:8765
+2026-11-23 12:08:31 [OPEN] Iriun Webcam already running
+2026-11-23 12:08:31 [OPEN] scrcpy started pid=7716 args=--serial QCAENF75C65P8SPB --new-display --no-audio --stay-awake --no-vd-destroy-content
+2026-11-23 12:08:33 [OPEN] GATE OPEN: device=QCAENF75C65P8SPB hidden-room=display8 scrcpy_pid=7716
+2026-11-23 12:08:33 [OPEN] PhoneBox panel + Iriun webcam ready on the real screen; Alan operates on the hidden display.
+2026-11-23 12:08:48 [STATUS] device=device model=CPH1938 serial=QCAENF75C65P8SPB
+2026-11-23 12:08:48 [STATUS] hidden-display=8 scrcpy-process=True
+2026-11-23 12:08:48 [STATUS] phonebox-agent(8765)=True iriun=True
+2026-11-23 12:08:48 [STATUS] stay-on-while-charging=7 (7 = AC+USB+wireless)
+2026-11-23 12:09:01 [CLOSE] device verified: serial=QCAENF75C65P8SPB model=CPH1938
+2026-11-23 12:09:02 [CLOSE] stopped scrcpy pid=7716
+2026-11-23 12:09:03 [CLOSE] virtual-display(1) after close = True
+2026-11-23 12:09:03 [CLOSE] WARN: virtual display still present; it will clear when scrcpy releases it.
+2026-11-23 12:09:11 [STATUS] device=device model=CPH1938 serial=QCAENF75C65P8SPB
+2026-11-23 12:09:11 [STATUS] hidden-display=8 scrcpy-process=False
+2026-11-23 12:09:11 [STATUS] phonebox-agent(8765)=True iriun=True
+2026-11-23 12:09:11 [STATUS] stay-on-while-charging=7 (7 = AC+USB+wireless)
+2026-11-23 12:09:13 [STATUS] device=device model=CPH1938 serial=QCAENF75C65P8SPB
+2026-11-23 12:09:13 [STATUS] hidden-display=8 scrcpy-process=False
+2026-11-23 12:09:13 [STATUS] phonebox-agent(8765)=True iriun=True
+2026-11-23 12:09:13 [STATUS] stay-on-while-charging=7 (7 = AC+USB+wireless)
+2026-11-23 12:09:16 [STATUS] device=device model=CPH1938 serial=QCAENF75C65P8SPB
+2026-11-23 12:09:16 [STATUS] hidden-display=8 scrcpy-process=False
+2026-11-23 12:09:16 [STATUS] phonebox-agent(8765)=True iriun=True
+2026-11-23 12:09:16 [STATUS] stay-on-while-charging=7 (7 = AC+USB+wireless)
+2026-11-23 12:09:18 [STATUS] device=device model=CPH1938 serial=QCAENF75C65P8SPB
+2026-11-23 12:09:18 [STATUS] hidden-display=8 scrcpy-process=False
+2026-11-23 12:09:18 [STATUS] phonebox-agent(8765)=True iriun=True
+2026-11-23 12:09:18 [STATUS] stay-on-while-charging=7 (7 = AC+USB+wireless)
+2026-11-23 12:09:21 [STATUS] device=device model=CPH1938 serial=QCAENF75C65P8SPB
+2026-11-23 12:09:21 [STATUS] hidden-display=8 scrcpy-process=False
+2026-11-23 12:09:21 [STATUS] phonebox-agent(8765)=True iriun=True
+2026-11-23 12:09:21 [STATUS] stay-on-while-charging=7 (7 = AC+USB+wireless)
+2026-11-23 12:09:23 [STATUS] device=device model=CPH1938 serial=QCAENF75C65P8SPB
+2026-11-23 12:09:23 [STATUS] hidden-display=8 scrcpy-process=False
+2026-11-23 12:09:23 [STATUS] phonebox-agent(8765)=True iriun=True
+2026-11-23 12:09:23 [STATUS] stay-on-while-charging=7 (7 = AC+USB+wireless)
+2026-11-23 12:09:26 [STATUS] device=device model=CPH1938 serial=QCAENF75C65P8SPB
+2026-11-23 12:09:26 [STATUS] hidden-display=8 scrcpy-process=False
+2026-11-23 12:09:26 [STATUS] phonebox-agent(8765)=True iriun=True
+2026-11-23 12:09:26 [STATUS] stay-on-while-charging=7 (7 = AC+USB+wireless)
+2026-11-23 12:09:28 [STATUS] device=device model=CPH1938 serial=QCAENF75C65P8SPB
+2026-11-23 12:09:29 [STATUS] hidden-display=8 scrcpy-process=False
+2026-11-23 12:09:29 [STATUS] phonebox-agent(8765)=True iriun=True
+2026-11-23 12:09:29 [STATUS] stay-on-while-charging=7 (7 = AC+USB+wireless)
+2026-11-23 12:09:32 [STATUS] device=device model=CPH1938 serial=QCAENF75C65P8SPB
+2026-11-23 12:09:32 [STATUS] hidden-display=8 scrcpy-process=False
+2026-11-23 12:09:32 [STATUS] phonebox-agent(8765)=True iriun=True
+2026-11-23 12:09:32 [STATUS] stay-on-while-charging=7 (7 = AC+USB+wireless)
+2026-11-23 12:09:35 [STATUS] device=device model=CPH1938 serial=QCAENF75C65P8SPB
+2026-11-23 12:09:35 [STATUS] hidden-display=8 scrcpy-process=False
+2026-11-23 12:09:35 [STATUS] phonebox-agent(8765)=True iriun=True
+2026-11-23 12:09:35 [STATUS] stay-on-while-charging=7 (7 = AC+USB+wireless)
+2026-11-23 12:09:37 [STATUS] device=device model=CPH1938 serial=QCAENF75C65P8SPB
+2026-11-23 12:09:37 [STATUS] hidden-display=8 scrcpy-process=False
+2026-11-23 12:09:37 [STATUS] phonebox-agent(8765)=True iriun=True
+2026-11-23 12:09:37 [STATUS] stay-on-while-charging=7 (7 = AC+USB+wireless)
+2026-11-23 12:09:40 [STATUS] device=device model=CPH1938 serial=QCAENF75C65P8SPB
+2026-11-23 12:09:40 [STATUS] hidden-display=8 scrcpy-process=False
+2026-11-23 12:09:40 [STATUS] phonebox-agent(8765)=True iriun=True
+2026-11-23 12:09:40 [STATUS] stay-on-while-charging=7 (7 = AC+USB+wireless)
+2026-11-23 12:09:43 [STATUS] device=device model=CPH1938 serial=QCAENF75C65P8SPB
+2026-11-23 12:09:43 [STATUS] hidden-display=8 scrcpy-process=False
+2026-11-23 12:09:43 [STATUS] phonebox-agent(8765)=True iriun=True
+2026-11-23 12:09:43 [STATUS] stay-on-while-charging=7 (7 = AC+USB+wireless)
+2026-11-23 12:09:45 [STATUS] device=device model=CPH1938 serial=QCAENF75C65P8SPB
+2026-11-23 12:09:45 [STATUS] hidden-display=8 scrcpy-process=False
+2026-11-23 12:09:45 [STATUS] phonebox-agent(8765)=True iriun=True
+2026-11-23 12:09:45 [STATUS] stay-on-while-charging=7 (7 = AC+USB+wireless)
+2026-11-23 12:09:48 [STATUS] device=device model=CPH1938 serial=QCAENF75C65P8SPB
+2026-11-23 12:09:48 [STATUS] hidden-display=8 scrcpy-process=False
+2026-11-23 12:09:48 [STATUS] phonebox-agent(8765)=True iriun=True
+2026-11-23 12:09:48 [STATUS] stay-on-while-charging=7 (7 = AC+USB+wireless)
+2026-11-23 12:09:51 [STATUS] device=device model=CPH1938 serial=QCAENF75C65P8SPB
+2026-11-23 12:09:51 [STATUS] hidden-display=8 scrcpy-process=False
+2026-11-23 12:09:51 [STATUS] phonebox-agent(8765)=True iriun=True
+2026-11-23 12:09:51 [STATUS] stay-on-while-charging=7 (7 = AC+USB+wireless)
+2026-11-23 12:09:53 [STATUS] device=device model=CPH1938 serial=QCAENF75C65P8SPB
+2026-11-23 12:09:53 [STATUS] hidden-display=8 scrcpy-process=False
+2026-11-23 12:09:53 [STATUS] phonebox-agent(8765)=True iriun=True
+2026-11-23 12:09:53 [STATUS] stay-on-while-charging=7 (7 = AC+USB+wireless)
+2026-11-23 12:09:56 [STATUS] device=device model=CPH1938 serial=QCAENF75C65P8SPB
+2026-11-23 12:09:56 [STATUS] hidden-display=8 scrcpy-process=False
+2026-11-23 12:09:56 [STATUS] phonebox-agent(8765)=True iriun=True
+2026-11-23 12:09:56 [STATUS] stay-on-while-charging=7 (7 = AC+USB+wireless)
+2026-11-23 12:09:59 [STATUS] device=device model=CPH1938 serial=QCAENF75C65P8SPB
+2026-11-23 12:09:59 [STATUS] hidden-display=8 scrcpy-process=False
+2026-11-23 12:09:59 [STATUS] phonebox-agent(8765)=True iriun=True
+2026-11-23 12:09:59 [STATUS] stay-on-while-charging=7 (7 = AC+USB+wireless)
+2026-11-23 12:10:01 [STATUS] device=device model=CPH1938 serial=QCAENF75C65P8SPB
+2026-11-23 12:10:01 [STATUS] hidden-display=8 scrcpy-process=False
+2026-11-23 12:10:01 [STATUS] phonebox-agent(8765)=True iriun=True
+2026-11-23 12:10:01 [STATUS] stay-on-while-charging=7 (7 = AC+USB+wireless)
+2026-11-23 12:10:04 [STATUS] device=device model=CPH1938 serial=QCAENF75C65P8SPB
+2026-11-23 12:10:04 [STATUS] hidden-display=8 scrcpy-process=False
+2026-11-23 12:10:04 [STATUS] phonebox-agent(8765)=True iriun=True
+2026-11-23 12:10:04 [STATUS] stay-on-while-charging=7 (7 = AC+USB+wireless)
+2026-11-23 12:10:06 [STATUS] device=device model=CPH1938 serial=QCAENF75C65P8SPB
+2026-11-23 12:10:06 [STATUS] hidden-display=8 scrcpy-process=False
+2026-11-23 12:10:06 [STATUS] phonebox-agent(8765)=True iriun=True
+2026-11-23 12:10:06 [STATUS] stay-on-while-charging=7 (7 = AC+USB+wireless)
+2026-11-23 12:10:09 [STATUS] device=device model=CPH1938 serial=QCAENF75C65P8SPB
+2026-11-23 12:10:09 [STATUS] hidden-display=8 scrcpy-process=False
+2026-11-23 12:10:09 [STATUS] phonebox-agent(8765)=True iriun=True
+2026-11-23 12:10:09 [STATUS] stay-on-while-charging=7 (7 = AC+USB+wireless)
+2026-11-23 12:10:12 [STATUS] device=device model=CPH1938 serial=QCAENF75C65P8SPB
+2026-11-23 12:10:12 [STATUS] hidden-display=8 scrcpy-process=False
+2026-11-23 12:10:12 [STATUS] phonebox-agent(8765)=True iriun=True
+2026-11-23 12:10:12 [STATUS] stay-on-while-charging=7 (7 = AC+USB+wireless)
+2026-11-23 12:10:14 [STATUS] device=device model=CPH1938 serial=QCAENF75C65P8SPB
+2026-11-23 12:10:14 [STATUS] hidden-display=8 scrcpy-process=False
+2026-11-23 12:10:14 [STATUS] phonebox-agent(8765)=True iriun=True
+2026-11-23 12:10:14 [STATUS] stay-on-while-charging=7 (7 = AC+USB+wireless)
+2026-11-23 12:10:17 [STATUS] device=device model=CPH1938 serial=QCAENF75C65P8SPB
+2026-11-23 12:10:17 [STATUS] hidden-display=8 scrcpy-process=False
+2026-11-23 12:10:17 [STATUS] phonebox-agent(8765)=True iriun=True
+2026-11-23 12:10:17 [STATUS] stay-on-while-charging=7 (7 = AC+USB+wireless)
+2026-11-23 12:10:20 [STATUS] device=device model=CPH1938 serial=QCAENF75C65P8SPB
+2026-11-23 12:10:20 [STATUS] hidden-display=8 scrcpy-process=False
+2026-11-23 12:10:20 [STATUS] phonebox-agent(8765)=True iriun=True
+2026-11-23 12:10:20 [STATUS] stay-on-while-charging=7 (7 = AC+USB+wireless)
+2026-11-23 12:10:22 [STATUS] device=device model=CPH1938 serial=QCAENF75C65P8SPB
+2026-11-23 12:10:22 [STATUS] hidden-display=8 scrcpy-process=False
+2026-11-23 12:10:22 [STATUS] phonebox-agent(8765)=True iriun=True
+2026-11-23 12:10:22 [STATUS] stay-on-while-charging=7 (7 = AC+USB+wireless)
+2026-11-23 12:10:25 [STATUS] device=device model=CPH1938 serial=QCAENF75C65P8SPB
+2026-11-23 12:10:25 [STATUS] hidden-display=8 scrcpy-process=False
+2026-11-23 12:10:25 [STATUS] phonebox-agent(8765)=True iriun=True
+2026-11-23 12:10:25 [STATUS] stay-on-while-charging=7 (7 = AC+USB+wireless)
+2026-11-23 12:10:28 [STATUS] device=device model=CPH1938 serial=QCAENF75C65P8SPB
+2026-11-23 12:10:28 [STATUS] hidden-display=8 scrcpy-process=False
+2026-11-23 12:10:28 [STATUS] phonebox-agent(8765)=True iriun=True
+2026-11-23 12:10:28 [STATUS] stay-on-while-charging=7 (7 = AC+USB+wireless)
+2026-11-23 12:11:55 [STATUS] device=device model=CPH1938 serial=QCAENF75C65P8SPB
+2026-11-23 12:11:55 [STATUS] hidden-display=8 scrcpy-process=False
+2026-11-23 12:11:55 [STATUS] phonebox-agent(8765)=True iriun=True
+2026-11-23 12:11:55 [STATUS] stay-on-while-charging=7 (7 = AC+USB+wireless)
+2026-11-23 12:40:31 [OPEN] device verified: serial=QCAENF75C65P8SPB model=CPH1938 android=11
+2026-11-23 12:40:50 [CLOSE] device verified: serial=QCAENF75C65P8SPB model=CPH1938 android=11
+2026-11-23 12:40:50 [CLOSE] no state file; recovered ownership by strict signature scan (scid=298638eb display=8)
+2026-11-23 12:40:50 [CLOSE] terminated verified scrcpy ADB child pid=14400
+2026-11-23 12:40:50 [CLOSE] device verified: serial=QCAENF75C65P8SPB model=CPH1938 android=11
+2026-11-23 12:40:51 [CLOSE] GATE CLOSED: device=QCAENF75C65P8SPB display=8 scid=298638eb state-removed=True
+2026-11-23 12:41:14 [OPEN] device verified: serial=QCAENF75C65P8SPB model=CPH1938 android=11
+2026-11-23 12:41:15 [OPEN] PhoneBox agent already listening on 127.0.0.1:8765
+2026-11-23 12:41:15 [OPEN] Iriun Webcam already running
+2026-11-23 12:41:15 [OPEN] scrcpy started pid=25324 args=--serial QCAENF75C65P8SPB --new-display --no-audio --stay-awake --no-vd-destroy-content
+2026-11-23 12:41:17 [OPEN] GATE OPEN: device=QCAENF75C65P8SPB hidden-room=display9 scrcpy_pid=25324 adb_child_pid=18808 scid=6c2ce468
+2026-11-23 12:41:17 [OPEN] PhoneBox panel + Iriun webcam ready on the real screen; Alan operates on the hidden display.
+2026-11-23 12:41:29 [OPEN] device verified: serial=QCAENF75C65P8SPB model=CPH1938 android=11
+2026-11-23 12:41:31 [CLOSE] device verified: serial=QCAENF75C65P8SPB model=CPH1938 android=11
+2026-11-23 12:41:31 [CLOSE] loaded state lifecycle_status=open display=9 scid=6c2ce468
+2026-11-23 12:41:31 [CLOSE] WARN: recorded scrcpy pid does not match ownership signature; not terminating by PID
+2026-11-23 12:41:31 [CLOSE] terminated verified scrcpy ADB child pid=18808
+2026-11-23 12:41:31 [CLOSE] WARN: scrcpy host changed before termination; refusing to stop it
+2026-11-23 12:41:32 [CLOSE] device verified: serial=QCAENF75C65P8SPB model=CPH1938 android=11
+2026-11-23 12:41:34 [CLOSE] device verified: serial=QCAENF75C65P8SPB model=CPH1938 android=11
+2026-11-23 12:41:34 [CLOSE] GATE CLOSED: device=QCAENF75C65P8SPB display=9 scid=6c2ce468 state-removed=True
+2026-11-23 12:43:02 [OPEN] device verified: serial=QCAENF75C65P8SPB model=CPH1938 android=11
+2026-11-23 12:43:03 [OPEN] PhoneBox agent already listening on 127.0.0.1:8765
+2026-11-23 12:43:03 [OPEN] Iriun Webcam already running
+2026-11-23 12:43:03 [OPEN] scrcpy started pid=4464 args=--serial QCAENF75C65P8SPB --new-display --no-audio --stay-awake --no-vd-destroy-content
+2026-11-23 12:43:05 [OPEN] GATE OPEN: device=QCAENF75C65P8SPB hidden-room=display10 scrcpy_pid=4464 adb_child_pid=15720 scid=40d1264b
+2026-11-23 12:43:05 [OPEN] PhoneBox panel + Iriun webcam ready on the real screen; Alan operates on the hidden display.
+2026-11-23 12:43:06 [CLOSE] device verified: serial=QCAENF75C65P8SPB model=CPH1938 android=11
+2026-11-23 12:43:06 [CLOSE] loaded state lifecycle_status=open display=10 scid=40d1264b
+2026-11-23 12:43:06 [CLOSE] graceful CloseMainWindow on scrcpy pid=4464 result=True
+2026-11-23 12:43:07 [CLOSE] WARN: ADB child changed before termination; refusing to stop it
+2026-11-23 12:43:07 [CLOSE] WARN: scrcpy host changed before termination; refusing to stop it
+2026-11-23 12:43:07 [CLOSE] device verified: serial=QCAENF75C65P8SPB model=CPH1938 android=11
+2026-11-23 12:43:08 [CLOSE] GATE CLOSED: device=QCAENF75C65P8SPB display=10 scid=40d1264b state-removed=True
+2026-11-23 12:54:55 [STATUS] device=device model=CPH1938 serial=QCAENF75C65P8SPB
+2026-11-23 12:54:55 [STATUS] hidden-display= scrcpy-hosts=0 scrcpy-adb-children=0 scid= state=(none)
+2026-11-23 12:54:56 [STATUS] phonebox-agent(8765)=True iriun=True
+2026-11-23 12:54:56 [STATUS] shared-adb-server-pid=15204
+2026-11-23 12:54:56 [STATUS] stay-on-while-charging=7 (7 = AC+USB+wireless)
+2026-11-23 12:55:03 [OPEN] device verified: serial=QCAENF75C65P8SPB model=CPH1938 android=11
+2026-11-23 12:55:04 [OPEN] PhoneBox agent already listening on 127.0.0.1:8765
+2026-11-23 12:55:04 [OPEN] Iriun Webcam already running
+2026-11-23 12:55:04 [OPEN] scrcpy started pid=4748 args=--serial QCAENF75C65P8SPB --new-display --no-audio --stay-awake --no-vd-destroy-content
+2026-11-23 12:55:07 [OPEN] GATE OPEN: device=QCAENF75C65P8SPB hidden-room=display11 scrcpy_pid=4748 adb_child_pid=18048 scid=755dcba5
+2026-11-23 12:55:07 [OPEN] PhoneBox panel + Iriun webcam ready on the real screen; Alan operates on the hidden display.
+2026-11-23 12:58:24 [STATUS] device=device model=CPH1938 serial=QCAENF75C65P8SPB
+2026-11-23 12:58:24 [STATUS] hidden-display=11 scrcpy-hosts=1 scrcpy-adb-children=1 scid=755dcba5 state=open
+2026-11-23 12:58:25 [STATUS] phonebox-agent(8765)=True iriun=True
+2026-11-23 12:58:25 [STATUS] shared-adb-server-pid=15204
+2026-11-23 12:58:25 [STATUS] stay-on-while-charging=7 (7 = AC+USB+wireless)
+2026-11-23 13:16:56 [STATUS] device=device model=CPH1938 serial=QCAENF75C65P8SPB
+2026-11-23 13:16:56 [STATUS] hidden-display=11 scrcpy-hosts=1 scrcpy-adb-children=1 scid=755dcba5 state=open
+2026-11-23 13:16:56 [STATUS] phonebox-agent(8765)=True iriun=True
+2026-11-23 13:16:57 [STATUS] shared-adb-server-pid=15204
+2026-11-23 13:16:57 [STATUS] stay-on-while-charging=7 (7 = AC+USB+wireless)
+2026-11-23 13:17:02 [CLOSE] device verified: serial=QCAENF75C65P8SPB model=CPH1938 android=11
+2026-11-23 13:17:03 [CLOSE] loaded state lifecycle_status=open display=11 scid=755dcba5
+2026-11-23 13:17:03 [CLOSE] graceful CloseMainWindow on scrcpy pid=4748 result=True
+2026-11-23 13:17:04 [CLOSE] WARN: ADB child changed before termination; refusing to stop it
+2026-11-23 13:17:04 [CLOSE] WARN: scrcpy host changed before termination; refusing to stop it
+2026-11-23 13:17:04 [CLOSE] device verified: serial=QCAENF75C65P8SPB model=CPH1938 android=11
+2026-11-23 13:17:05 [CLOSE] GATE CLOSED: device=QCAENF75C65P8SPB display=11 scid=755dcba5 state-removed=True
+2026-11-23 13:17:13 [STATUS] device=device model=CPH1938 serial=QCAENF75C65P8SPB
+2026-11-23 13:17:13 [STATUS] hidden-display= scrcpy-hosts=0 scrcpy-adb-children=0 scid= state=(none)
+2026-11-23 13:17:14 [STATUS] phonebox-agent(8765)=True iriun=True
+2026-11-23 13:17:14 [STATUS] shared-adb-server-pid=15204
+2026-11-23 13:17:14 [STATUS] stay-on-while-charging=7 (7 = AC+USB+wireless)
+2026-11-23 13:30:37 [STATUS] device=device model=CPH1938 serial=QCAENF75C65P8SPB
+2026-11-23 13:30:38 [STATUS] hidden-display= scrcpy-hosts=0 scrcpy-adb-children=0 scid= state=(none)
+2026-11-23 13:30:38 [STATUS] phonebox-agent(8765)=True iriun=True
+2026-11-23 13:30:38 [STATUS] shared-adb-server-pid=15204
+2026-11-23 13:30:38 [STATUS] stay-on-while-charging=7 (7 = AC+USB+wireless)
+2026-11-23 13:38:14 [STATUS] device=device model=CPH1938 serial=QCAENF75C65P8SPB
+2026-11-23 13:38:14 [STATUS] hidden-display= scrcpy-hosts=0 scrcpy-adb-children=0 scid= state=(none)
+2026-11-23 13:38:15 [STATUS] phonebox-agent(8765)=True iriun=True
+2026-11-23 13:38:15 [STATUS] shared-adb-server-pid=15204
+2026-11-23 13:38:15 [STATUS] stay-on-while-charging=7 (7 = AC+USB+wireless)
+2026-11-23 13:40:03 [OPEN] device verified: serial=QCAENF75C65P8SPB model=CPH1938 android=11
+2026-11-23 13:40:04 [OPEN] PhoneBox agent already listening on 127.0.0.1:8765
+2026-11-23 13:40:04 [OPEN] Iriun Webcam already running
+2026-11-23 13:40:04 [OPEN] scrcpy started pid=25796 args=--serial QCAENF75C65P8SPB --new-display --no-audio --stay-awake --no-vd-destroy-content
+2026-11-23 13:40:06 [OPEN] GATE OPEN: device=QCAENF75C65P8SPB hidden-room=display12 scrcpy_pid=25796 adb_child_pid=16024 scid=32e58b65
+2026-11-23 13:40:06 [OPEN] PhoneBox panel + Iriun webcam ready on the real screen; Alan operates on the hidden display.
+2026-11-23 13:43:57 [CLOSE] device verified: serial=QCAENF75C65P8SPB model=CPH1938 android=11
+2026-11-23 13:43:58 [CLOSE] loaded state lifecycle_status=open display=12 scid=32e58b65
+2026-11-23 13:43:58 [CLOSE] graceful CloseMainWindow on scrcpy pid=25796 result=True
+2026-11-23 13:43:59 [CLOSE] WARN: ADB child changed before termination; refusing to stop it
+2026-11-23 13:43:59 [CLOSE] WARN: scrcpy host changed before termination; refusing to stop it
+2026-11-23 13:43:59 [CLOSE] device verified: serial=QCAENF75C65P8SPB model=CPH1938 android=11
+2026-11-23 13:44:00 [CLOSE] GATE CLOSED: device=QCAENF75C65P8SPB display=12 scid=32e58b65 state-removed=True
+2026-11-23 13:44:08 [STATUS] device=device model=CPH1938 serial=QCAENF75C65P8SPB
+2026-11-23 13:44:08 [STATUS] hidden-display= scrcpy-hosts=0 scrcpy-adb-children=0 scid= state=(none)
+2026-11-23 13:44:09 [STATUS] phonebox-agent(8765)=True iriun=True
+2026-11-23 13:44:09 [STATUS] shared-adb-server-pid=15204
+2026-11-23 13:44:09 [STATUS] stay-on-while-charging=7 (7 = AC+USB+wireless)

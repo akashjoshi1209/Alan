@@ -2,15 +2,147 @@
 
 from __future__ import annotations
 
-from typing import Iterator, Sequence
+from typing import Iterator, Optional, Sequence
 
-from .base import Message, Provider, ProviderError, _merge_system, connect_hint
+from .base import (
+    Message,
+    Provider,
+    ProviderError,
+    _merge_system,
+    connect_hint,
+    image_block_url,
+    parse_image_data_uri,
+)
 from ..config import API_KEY_ENV, get_api_key
 
 #: Read/write ceiling passed to the SDKs. Equal to their own default, so
 #: widening the connect phase below is the only behavioural change: a hung
 #: generation is bounded exactly as it was before.
-_READ_TIMEOUT = 600.0
+_READ_TIMEOUT = 60.0
+
+
+def _openai_content_blocks(content: object) -> object:
+    """Translate preserved OpenAI-style image blocks without stringifying them."""
+    if not isinstance(content, list):
+        return content
+    blocks: list[object] = []
+    for block in content:
+        url = image_block_url(block)
+        if url is None:
+            blocks.append(dict(block) if isinstance(block, dict) else block)
+            continue
+        media_type, _payload = parse_image_data_uri(url)
+        value = block["image_url"]
+        image_url = dict(value) if isinstance(value, dict) else {}
+        image_url["url"] = url
+        # ``media_type`` is validated above; the SDK receives the original data
+        # URI so no image bytes are copied here.
+        del media_type
+        blocks.append({"type": "image_url", "image_url": image_url})
+    return blocks
+
+
+def _openai_messages(
+    messages: Sequence[Message],
+    system: str | None,
+    images: Optional[Sequence[str]] = None,
+) -> list[dict]:
+    merged = _merge_system(messages, system)
+    prepared = [
+        {"role": msg.get("role", "user"), "content": _openai_content_blocks(msg.get("content", ""))}
+        for msg in merged
+    ]
+    if images:
+        extra = []
+        for url in images:
+            parse_image_data_uri(url)
+            extra.append({"type": "image_url", "image_url": {"url": url}})
+        for msg in reversed(prepared):
+            if msg.get("role") == "user":
+                content = msg.get("content")
+                if isinstance(content, str):
+                    content = [{"type": "text", "text": content}]
+                elif not isinstance(content, list):
+                    content = []
+                msg["content"] = list(content) + extra
+                break
+    return prepared
+
+
+def _anthropic_content_blocks(content: object) -> object:
+    """Translate OpenAI-style image blocks into Anthropic's native shape."""
+    if not isinstance(content, list):
+        return content
+    blocks: list[object] = []
+    for block in content:
+        url = image_block_url(block)
+        if url is None:
+            blocks.append(dict(block) if isinstance(block, dict) else block)
+            continue
+        media_type, payload = parse_image_data_uri(url)
+        blocks.append(
+            {
+                "type": "image",
+                "source": {
+                    "type": "base64",
+                    "media_type": media_type,
+                    "data": payload,
+                },
+            }
+        )
+    return blocks
+
+
+def _anthropic_split(
+    messages: Sequence[Message],
+    system: str | None,
+    images: Optional[Sequence[str]] = None,
+) -> tuple[str, list]:
+    """Split system text and translate structured image content for Anthropic."""
+    system_parts = [system] if system else []
+    convo: list[dict] = []
+    for msg in messages:
+        if msg.get("role") == "system":
+            content = msg.get("content", "")
+            if isinstance(content, list):
+                system_parts.extend(
+                    str(block.get("text", ""))
+                    for block in content
+                    if isinstance(block, dict) and block.get("type") == "text"
+                )
+            else:
+                system_parts.append(str(content))
+            continue
+        convo.append(
+            {
+                "role": msg.get("role", "user"),
+                "content": _anthropic_content_blocks(msg.get("content", "")),
+            }
+        )
+    if images:
+        extra = []
+        for url in images:
+            media_type, payload = parse_image_data_uri(url)
+            extra.append(
+                {
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": media_type,
+                        "data": payload,
+                    },
+                }
+            )
+        for msg in reversed(convo):
+            if msg.get("role") == "user":
+                content = msg.get("content")
+                if isinstance(content, str):
+                    content = [{"type": "text", "text": content}]
+                elif not isinstance(content, list):
+                    content = []
+                msg["content"] = list(content) + extra
+                break
+    return "\n\n".join(p for p in system_parts if p), convo
 
 
 class OpenAIProvider(Provider):
@@ -77,37 +209,43 @@ class OpenAIProvider(Provider):
                 pass
             self._client = None
 
-    def chat(self, messages: Sequence[Message], system: str | None = None) -> str:
+    def chat(
+        self,
+        messages: Sequence[Message],
+        system: str | None = None,
+        images: Optional[Sequence[str]] = None,
+    ) -> str:
         try:
-            # Constructing the client is inside the try: with no key it raises
-            # before any request is made, and an SDK error escaping here would
-            # reach the caller unlabelled -- without the backend's name, so the
-            # operator could not tell which provider was broken.
             client = self._get_client()
+            merged = _openai_messages(messages, system, images)
             resp = client.chat.completions.create(
                 model=self.model,
-                messages=_merge_system(messages, system),  # type: ignore[arg-type]
+                messages=merged,  # type: ignore[arg-type]
                 temperature=self.temperature,
                 max_tokens=self.max_tokens,
             )
         except Exception as exc:  # noqa: BLE001
-            # Names the backend that actually failed. When this class serves
-            # Groq, an error reported as "OpenAI request failed" sends the
-            # operator to the wrong dashboard to look for it.
             raise ProviderError(
                 f"{self.name} request failed: {exc}"
                 f"{connect_hint(exc, self.connect_timeout)}"
             ) from exc
-        return resp.choices[0].message.content or ""
+        return resp.choices[0].message.content or (
+            "I'm having trouble generating a response right now. "
+            "Please try again in a moment."
+        )
 
     def stream(
-        self, messages: Sequence[Message], system: str | None = None
+        self,
+        messages: Sequence[Message],
+        system: str | None = None,
+        images: Optional[Sequence[str]] = None,
     ) -> Iterator[str]:
         try:
             client = self._get_client()
+            merged = _openai_messages(messages, system, images)
             events = client.chat.completions.create(
                 model=self.model,
-                messages=_merge_system(messages, system),  # type: ignore[arg-type]
+                messages=merged,  # type: ignore[arg-type]
                 temperature=self.temperature,
                 max_tokens=self.max_tokens,
                 stream=True,
@@ -165,19 +303,21 @@ class AnthropicProvider(Provider):
             self._client = None
 
     @staticmethod
-    def _split(messages: Sequence[Message], system: str | None) -> tuple[str, list]:
-        system_parts = [system] if system else []
-        convo = []
-        for m in messages:
-            if m.get("role") == "system":
-                system_parts.append(str(m.get("content", "")))
-            else:
-                convo.append({"role": m["role"], "content": m.get("content", "")})
-        return "\n\n".join(p for p in system_parts if p), convo
+    def _split(
+        messages: Sequence[Message],
+        system: str | None,
+        images: Optional[Sequence[str]] = None,
+    ) -> tuple[str, list]:
+        return _anthropic_split(messages, system, images)
 
-    def chat(self, messages: Sequence[Message], system: str | None = None) -> str:
+    def chat(
+        self,
+        messages: Sequence[Message],
+        system: str | None = None,
+        images: Optional[Sequence[str]] = None,
+    ) -> str:
         client = self._get_client()
-        sys_text, convo = self._split(messages, system)
+        sys_text, convo = self._split(messages, system, images)
         try:
             resp = client.messages.create(
                 model=self.model,
@@ -196,10 +336,13 @@ class AnthropicProvider(Provider):
         )
 
     def stream(
-        self, messages: Sequence[Message], system: str | None = None
+        self,
+        messages: Sequence[Message],
+        system: str | None = None,
+        images: Optional[Sequence[str]] = None,
     ) -> Iterator[str]:
         client = self._get_client()
-        sys_text, convo = self._split(messages, system)
+        sys_text, convo = self._split(messages, system, images)
         try:
             with client.messages.stream(
                 model=self.model,

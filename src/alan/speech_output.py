@@ -18,6 +18,8 @@ import threading
 import time
 from typing import Optional
 
+from .audio_coordinator import AudioCoordinator
+from .audio_engine import AudioEngine
 from .config import VoiceSettings
 from .voice import say as _say  # existing: never-raises, (bool, str)
 
@@ -40,13 +42,20 @@ class SpeechOutput:
     health checks) is built on top of that guarantee.
     """
 
-    def __init__(self, settings: VoiceSettings | None = None) -> None:
+    def __init__(
+        self,
+        settings: VoiceSettings | None = None,
+        coordinator: AudioCoordinator | None = None,
+        engine: AudioEngine | None = None,
+    ) -> None:
         self._settings = settings or VoiceSettings()
         self._lock = threading.Lock()
         self._queue: list[tuple[str, int, float]] = []  # (text, priority, timestamp)
         self._in_progress: bool = False
         self._stop_evt = threading.Event()
         self._thread: Optional[threading.Thread] | None = None
+        self._coordinator = coordinator  # AudioCoordinator for TTS gating
+        self._engine = engine  # AudioEngine for TTS reference capture
 
     def speak(self, text: str, priority: int = 0) -> bool:
         """Speak *text* with the given *priority*.
@@ -122,6 +131,23 @@ class SpeechOutput:
         }
 
     def _dispatch(self) -> None:
+        """Run the queue, clearing the busy flag even on an unexpected error.
+
+        The neon mic guards read ``is_playing()``. If a synth/player failure
+        escaped the loop, that flag would stay true forever and the mic would
+        never recover, so the failure is contained here and the queue cleared.
+        """
+        try:
+            self._dispatch_loop()
+        except Exception:
+            logger.exception("speech dispatch failed; clearing speech queue")
+            with self._lock:
+                self._queue.clear()
+        finally:
+            with self._lock:
+                self._in_progress = False
+
+    def _dispatch_loop(self) -> None:
         """Pop items from the queue and play them one at a time."""
         while True:
             with self._lock:
@@ -136,7 +162,29 @@ class SpeechOutput:
                 text, priority, _ = self._queue.pop(0)
                 play_priority = priority
 
-            ok, note = _say(self._settings, text)
+            # Reserve the TTS side of the audio resource before actual
+            # playback so microphone capture cannot overlap.  The reservation
+            # is held only around _say() (which performs synchronous
+            # winsound.PlaySound), never around the queue lock.
+            token = None
+            if self._coordinator is not None:
+                while not self._stop_evt.is_set():
+                    token = self._coordinator.reserve_tts(timeout=0.1)
+                    if token is not None:
+                        break
+                if token is None:
+                    # Stop was requested while waiting for the audio resource.
+                    # Put the item back and exit cleanly.
+                    with self._lock:
+                        self._queue.insert(0, (text, priority, time.monotonic()))
+                        self._in_progress = False
+                    return
+
+            try:
+                ok, note = _say(self._settings, text, engine=self._engine)
+            finally:
+                if token is not None:
+                    self._coordinator.release_tts(token)
             if ok:
                 logger.info("spoke %d chars: %s", len(text), note)
             else:

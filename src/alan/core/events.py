@@ -35,14 +35,19 @@ class Events:
     EFFECT_FAILED = "effect.failed"
     EFFECT_INTERRUPTED = "effect.interrupted"
     MEMORY_RETRIEVED = "memory.retrieved"
+    RECALL_COMPLETED = "recall.completed"
     MEMORY_CREATED = "memory.created"
     MEMORY_UPDATED = "memory.updated"
     MEMORY_FORGOTTEN = "memory.forgotten"
+    MEMORY_DECIDED = "memory.decided"
     PERMISSION_REQUESTED = "permission.requested"
     PERMISSION_GRANTED = "permission.granted"
     PERMISSION_DENIED = "permission.denied"
     MODEL_STARTED = "model.started"
+    MODEL_ROUTED = "model.routed"
     MODEL_FINISHED = "model.finished"
+    MODEL_COMPLETED = "model.completed"
+    MODEL_COMPLETION_FAILED = "model.completion.failed"
     MODEL_FAILED = "model.failed"
     SUBAGENT_STARTED = "subagent.started"
     SUBAGENT_FINISHED = "subagent.finished"
@@ -201,8 +206,41 @@ class EventBus:
             self._history.clear()
 
 
+#: Fields safe to persist in diagnostic traces. User messages, API keys,
+#: memory contents, and raw tool arguments are intentionally excluded.
+SAFE_EVENT_FIELDS: frozenset[str] = frozenset({
+    "model", "local", "category", "recalled_count", "hits", "discarded",
+    "writes", "ok", "error", "step", "action", "intent", "complexity",
+    "notes", "fallback", "retry_count", "provider",
+})
+
+
+def _safe_event_dict(event: Event) -> dict[str, Any]:
+    """Create a privacy-safe dict from an event for persistent tracing.
+
+    Only base event metadata and fields in :data:`SAFE_EVENT_FIELDS` are
+    included. Never persists prompts, credentials, memory contents, or raw
+    tool arguments.
+    """
+    d: dict[str, Any] = {
+        "name": event.name,
+        "trace_id": event.trace_id,
+        "session_id": event.session_id,
+        "agent": event.agent,
+        "duration_ms": event.duration_ms,
+        "timestamp": event.timestamp,
+    }
+    for key, value in event.fields.items():
+        if key in SAFE_EVENT_FIELDS:
+            d[key] = value
+    return d
+
+
 class JsonlTrace:
-    """Appends events to a JSONL file so traces outlive the process."""
+    """Appends events to a JSONL file so traces outlive the process.
+
+    Only privacy-safe event fields are persisted; see :data:`SAFE_EVENT_FIELDS`.
+    """
 
     def __init__(self, path: Path) -> None:
         self.path = Path(path)
@@ -211,7 +249,7 @@ class JsonlTrace:
     def __call__(self, event: Event) -> None:
         try:
             with self.path.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps(event.to_dict(), default=str) + "\n")
+                fh.write(json.dumps(_safe_event_dict(event), default=str) + "\n")
         except OSError:
             pass  # tracing is best-effort
 

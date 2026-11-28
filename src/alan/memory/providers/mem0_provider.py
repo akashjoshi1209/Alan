@@ -26,6 +26,12 @@ from typing import Any, Sequence
 from ...config import DATA_DIR, MemorySettings
 from ...interfaces.memory import MemoryProvider, MemoryUnavailable
 from ...interfaces.types import MemoryItem, MemoryLevel, MemoryType, Privacy, utcnow
+from ..access import MemoryAccessContext, _can_write, _determine_item_scope
+
+
+#: Sentinel to distinguish "no context passed" (legacy mode) from
+#: "context=None explicitly" (fail-closed).
+_NO_CONTEXT = object()
 
 
 class Mem0Provider(MemoryProvider):
@@ -122,7 +128,36 @@ class Mem0Provider(MemoryProvider):
         )
 
     # -- MemoryProvider ------------------------------------------------
-    def remember(self, item: MemoryItem) -> MemoryItem:
+    def remember(self, item: MemoryItem, context: MemoryAccessContext | None = _NO_CONTEXT) -> MemoryItem:
+        # Legacy mode: no context passed, write without access control.
+        if context is _NO_CONTEXT:
+            memory = self._build()
+            try:
+                result = memory.add(
+                    [{"role": "user", "content": item.content}],
+                    user_id=self.user_id,
+                    metadata={
+                        "level": int(item.level),
+                        "type": item.type.value,
+                        "importance": item.importance,
+                        "privacy": item.privacy.value,
+                    },
+                )
+            except Exception as exc:
+                raise MemoryUnavailable(f"mem0 write failed: {exc}") from exc
+            if isinstance(result, dict):
+                for record in result.get("results", []) or []:
+                    if isinstance(record, dict):
+                        item.id = item.id or str(record.get("id", ""))
+            item.timestamp = utcnow()
+            return item
+        # Fail-closed: missing context denies all writes.
+        if context is None:
+            return None
+        scope = _determine_item_scope(item)
+        if not context.administrative:
+            if not _can_write(context, scope, item):
+                return None
         memory = self._build()
         try:
             result = memory.add(
@@ -144,20 +179,29 @@ class Mem0Provider(MemoryProvider):
         item.timestamp = utcnow()
         return item
 
-    def update(self, item_id: str, item: MemoryItem) -> bool:
+    def update(self, item_id: str, item: MemoryItem, context: MemoryAccessContext | None = _NO_CONTEXT) -> bool:
+        # Fail-closed: missing context denies updates.
+        if context is None or context is _NO_CONTEXT:
+            return False
         memory = self._build()
         try:
             memory.update(memory_id=item_id, data=item.content)
         except Exception:
             # No update path: remove then re-add so the text is current.
-            self.forget(item_id)
-            self.remember(item)
+            self.forget(item_id, context=context)
+            self.remember(item, context=context)
         return True
 
-    def forget(self, item_id: str | None = None, *, everything: bool = False) -> int:
+    def forget(self, item_id: str | None = None, *, everything: bool = False, context: MemoryAccessContext | None = _NO_CONTEXT) -> int:
+        # Fail-closed: missing context denies bulk deletion.
+        if context is None or context is _NO_CONTEXT:
+            if everything:
+                return 0
         memory = self._build()
         try:
             if everything:
+                if not context.administrative:
+                    return 0
                 memory.delete_all(user_id=self.user_id)
                 return -1  # mem0 does not report a count
             if item_id is None:

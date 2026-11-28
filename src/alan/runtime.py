@@ -19,7 +19,15 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .agents.standard import standard_agents
-from .config import DATA_DIR, HOME, LOG_DIR, PROVIDER_NAMES, Settings, load_settings
+from .config import (
+    DATA_DIR,
+    HOME,
+    LOG_DIR,
+    PROVIDER_NAMES,
+    Settings,
+    load_custom_providers,
+    load_settings,
+)
 from .core.events import EventBus, JsonlTrace
 from .core.orchestrator import Orchestrator, OrchestratorConfig
 from .core.planner import HeuristicPlanner
@@ -30,11 +38,21 @@ from .interfaces.memory import MemoryProvider
 from .interfaces.model import as_model_provider
 from .interfaces.types import PermissionRequest, RiskLevel, ToolSpec
 from .knowledge import KnowledgeStore, NullEmbedder, build_embedder
-from .llm import _construct, known_providers
+from .llm import _construct, _to_categories, known_providers
 from .llm.base import ProviderError
 from .memory.providers import DEFAULT_BACKEND, build_memory_provider
 from .memory.observer import MemoryObserver
+from .models import ami_state
 from .models.router import ModelRouter
+from .models.provider_registry import ProviderRegistry
+from .models.model_registry import ModelRegistry
+from .models.capability_manager import CapabilityManager
+from .models.selection_manager import SelectionManager
+from .models.cost_authorization import CostAuthorization
+from .models.routing_intelligence import RoutingIntelligence
+from .models.model_knowledge import ModelKnowledge
+from .core.model_intent_resolver import ModelIntentResolver
+from .models.performance_learner import PerformanceLearner
 from .permissions.gate import PermissionGate, Policy, default_gate
 from .permissions.queue import ApprovalQueue
 from .permissions.rules import parse_rules
@@ -44,6 +62,9 @@ from .tools.coding import LocalCoding
 from .tools.cua import CUATools
 from .tools.execution import LocalExecution
 from .tools.multica import MulticaTools
+from .tools.phone import PhoneSafeEventBus, PhoneTools
+from .tools.phone_autonomy import PhoneControl, PhoneTaskExecutor, PhoneTaskTools
+from .tools.phone_transport import PhoneTransport
 from .tools.internet import Internet
 from .tools.knowledge import KnowledgeTools
 from .tools.music import MusicTools
@@ -51,6 +72,7 @@ from .tools.registry import ToolRegistry
 from .tools.schedule import ScheduleTools
 from .tools.standard import StandardTools
 from .tools.vibecoder import VibecoderTools
+from .tools.vision import VisionTools
 
 _RISK_NAMES = {level.name: level for level in RiskLevel}
 
@@ -75,8 +97,16 @@ class AlanRuntime:
     browser: BrowserProvider | None = None
     #: Computer-use automation: window inspection, input, media, cursor.
     cua: CUATools | None = None
+    #: Pinned-phone tools on scrcpy's hidden display; None when disabled.
+    phone: PhoneTools | None = None
+    #: Global pause/kill state for phone tools and bounded phone tasks.
+    phone_control: PhoneControl | None = None
+    #: Bounded phone task executor; None when phone tools are disabled.
+    phone_autonomy: PhoneTaskExecutor | None = None
     #: Multica agent management: delegate tasks to multica-managed agents.
     multica: MulticaTools | None = None
+    #: Vision tools: camera capture and vision analysis.
+    vision: VisionTools | None = None
     #: Zero-config web backends (Exa + Jina Reader) behind the web.* tools.
     internet: Internet | None = None
     #: The second brain: a local, citable knowledge store. ``None`` when
@@ -107,8 +137,19 @@ class AlanRuntime:
     #: ECC catalog state for ``alan doctor``: counts and root when loaded,
     #: why not when it isn't. Empty means tools were not registered at all.
     ecc_note: str = ""
+    #: Alan Model Intelligence components, wired in build_runtime.
+    provider_registry: Any = None
+    model_registry: Any = None
+    capability_manager: Any = None
+    selection_manager: Any = None
+    cost_authorization: Any = None
+    routing_intelligence: Any = None
+    model_knowledge: Any = None
+    performance_learner: Any = None
     trace_path: Path | None = None
     _closeables: list[Any] = field(default_factory=list)
+    _unsubscribers: list[Callable[[], None]] = field(default_factory=list)
+    _closed: bool = False
 
     # -- introspection -------------------------------------------------
     def tools(self) -> list[ToolSpec]:
@@ -200,6 +241,7 @@ class AlanRuntime:
                 if self.settings.cua
                 else {"enabled": False}
             ),
+            "phone": self._phone_status(),
             # Reported separately from the microphone: two switches, two costs,
             # and doctor has to be able to say "hearing works, speech is off"
             # rather than collapsing both into one row's verdict.
@@ -232,7 +274,147 @@ class AlanRuntime:
             ),
             "events": len(self.bus.history()),
             "trace_file": str(self.trace_path) if self.trace_path else None,
+            "ami": self._ami_status(),
+            "reliability": self._reliability_status(),
         }
+
+    def _reliability_status(self) -> dict[str, Any]:
+        """Read-only health snapshot from components already owned here.
+
+        This performs no probe, starts no thread or process, and changes no
+        state. Components outside the runtime's ownership are reported as
+        unavailable rather than guessed from unrelated files or processes.
+        """
+        scheduler_snapshot: dict[str, Any] = {"enabled": False}
+        if self.scheduler is not None:
+            if hasattr(self.scheduler, "health_snapshot"):
+                scheduler_snapshot = self.scheduler.health_snapshot()
+            else:
+                scheduler_snapshot = {"enabled": True, "note": "legacy scheduler"}
+
+        transport = getattr(self.phone, "transport", None)
+        phone_snapshot: dict[str, Any] | None = None
+        if transport is not None and hasattr(transport, "health_snapshot"):
+            phone_snapshot = transport.health_snapshot()
+
+        vision_snapshot: dict[str, Any] | None = None
+        if self.vision is not None and hasattr(self.vision, "health_snapshot"):
+            vision_snapshot = self.vision.health_snapshot()
+
+        return {
+            "runtime_closed": self._closed,
+            "scheduler": scheduler_snapshot,
+            "phone_transport": phone_snapshot,
+            "vision": vision_snapshot,
+            "daemon": {
+                "available": False,
+                "note": "not owned by AlanRuntime; daemon CLI reports its own state",
+            },
+            "supervisor": {
+                "available": False,
+                "note": "not owned by AlanRuntime; supervisor CLI reports its own state",
+            },
+        }
+
+    def _phone_status(self) -> dict[str, Any]:
+        """Operator-facing phone autonomy state for ``doctor`` and chat."""
+        settings = self.settings.phone
+        base: dict[str, Any] = {
+            "enabled": settings.enabled,
+            "autonomy_enabled": settings.autonomy_enabled,
+            "control": self.phone_control.status() if self.phone_control else None,
+        }
+        if self.phone_autonomy is None:
+            return {**base, "note": "phone tools disabled"}
+        return {
+            **base,
+            "note": "bounded executor ready",
+            "log_path": str(self.phone_autonomy.logger.path),
+            "budgets": {
+                "max_actions_per_task": settings.max_actions_per_task,
+                "max_actions_per_minute": settings.max_actions_per_minute,
+                "max_task_duration_seconds": settings.max_task_duration_seconds,
+                "max_consecutive_failures": settings.max_consecutive_failures,
+                "max_repeated_actions": settings.max_repeated_actions,
+                "max_recovery_attempts": settings.max_recovery_attempts,
+            },
+            "observation_max_window_seconds": settings.observation_max_window_seconds,
+            "require_action_verification": settings.require_action_verification,
+        }
+
+    def phone_pause(self) -> dict[str, Any]:
+        """Pause new phone actions. Operator-only; not exposed as a tool."""
+        if self.phone_control is None:
+            return {"ok": False, "reason": "phone_unavailable"}
+        return {"ok": True, **self.phone_control.pause()}
+
+    def phone_kill(self) -> dict[str, Any]:
+        """Stop the active phone task and refuse new ones until resume."""
+        if self.phone_control is None:
+            return {"ok": False, "reason": "phone_unavailable"}
+        return {"ok": True, **self.phone_control.kill()}
+
+    def phone_resume(self) -> dict[str, Any]:
+        """Explicitly clear pause/kill. The only way back to running."""
+        if self.phone_control is None:
+            return {"ok": False, "reason": "phone_unavailable"}
+        return {"ok": True, **self.phone_control.resume()}
+
+    def phone_control_status(self) -> dict[str, Any]:
+        return self._phone_status()
+
+    def _ami_status(self) -> dict[str, Any]:
+        """Alan Model Intelligence status for the desktop model panel."""
+        ami: dict[str, Any] = {
+            "enabled": self.routing_intelligence is not None,
+            "selection_mode": "automatic",
+            "local_only": False,
+            "cloud_only": False,
+            "selected_provider": None,
+            "selected_model": None,
+            "providers": [],
+            "models": [],
+        }
+        if self.selection_manager is not None:
+            ami["local_only"] = self.selection_manager.get_local_only()
+            ami["cloud_only"] = self.selection_manager.get_cloud_only()
+        if self.provider_registry is not None:
+            for pid, profile in self.provider_registry.all().items():
+                ami["providers"].append(
+                    {
+                        "provider_id": profile.stable_id,
+                        "display_name": profile.display_name,
+                        "locality": profile.provider_locality,
+                        "priority": profile.priority,
+                        "credential_env_name": profile.credential_env_name,
+                        "endpoint_ref": profile.endpoint_ref,
+                        "status": profile.status,
+                    }
+                )
+        if self.model_registry is not None:
+            for profile in self.model_registry.all().values():
+                ami["models"].append(
+                    {
+                        "stable_id": profile.stable_id,
+                        "provider_id": profile.provider_id,
+                        "model_id": profile.model_id,
+                        "display_name": profile.display_name,
+                        "locality": profile.model_locality,
+                        "status": profile.status,
+                        "measured_toks_per_s": profile.measured_toks_per_s,
+                        "measured_latency_s": profile.measured_latency_s,
+                        "cost_per_1k_tokens": profile.cost_per_1k_tokens,
+                        "capabilities": {
+                            "tool_calling": profile.capabilities.tool_calling,
+                            "vision": profile.capabilities.vision,
+                            "audio": profile.capabilities.audio,
+                            "reasoning": profile.capabilities.reasoning,
+                            "streaming": profile.capabilities.streaming,
+                            "structured_output": profile.capabilities.structured_output,
+                        },
+                    }
+                )
+        return ami
 
     # -- always-on operation ---------------------------------------------
     def scheduler_state(self) -> dict[str, Any]:
@@ -354,8 +536,22 @@ class AlanRuntime:
 
     def close(self) -> None:
         # The scheduler first: no new work may start while tools are being
-        # torn down underneath it.
+        # torn down underneath it. A kill flag stops phone tasks at their next
+        # checkpoint; it never kills an unrelated process or an ADB subprocess
+        # that is already inside its tool timeout.
+        if self._closed:
+            return
+        self._closed = True
         self.stop_scheduler()
+        if self.phone_control is not None:
+            self.phone_control.kill()
+        # Detach bus listeners before tearing their owners down, so no close
+        # event can be mistaken for live work by the trace or memory observer.
+        for unsubscribe in reversed(self._unsubscribers):
+            try:
+                unsubscribe()
+            except Exception:
+                continue
         for closeable in reversed(self._closeables):
             try:
                 closeable.close()
@@ -448,6 +644,9 @@ def build_router(settings: Settings) -> tuple[ModelRouter, str]:
                     temperature=settings.temperature,
                     max_tokens=settings.max_tokens,
                     priority=int(c.get("priority", 0)),
+                    # Explicit operator categories only. A custom model id that
+                    # happens to contain "vl" never becomes VISION by itself.
+                    categories=_to_categories(c.get("categories", ())),
                 )
             else:
                 provider = _construct(name, settings)
@@ -483,6 +682,7 @@ _START_COMMAND = {
 def _route_confirmer(
     user_confirmer: Callable[[PermissionRequest], bool] | None,
     approvals: ApprovalQueue,
+    auto_confirm: bool = False,
 ) -> Callable[[PermissionRequest], bool]:
     """One approval channel that serves both interactive and scheduled runs.
 
@@ -496,7 +696,25 @@ def _route_confirmer(
     * every other session goes to the interactive confirmer, or fails closed
       when there is none -- exactly the behaviour of passing ``None``, so
       scripts and tests are unaffected.
+
+    ``auto_confirm`` is the operator's opt-out of being asked at all. The gate
+    already auto-allows tool capabilities in that mode; this covers the
+    confirmations that do not go through the gate (paid inference and queued
+    scheduled-task approvals).
     """
+    if auto_confirm:
+        def auto_route(request: PermissionRequest) -> bool:
+            # Tool confirmations never reach this channel: the gate has already
+            # auto-allowed them. These are the two questions that bypass it.
+            if request.capability == "paid_inference":
+                return True
+            if (request.session_id or "").startswith("sched-"):
+                return True
+            # Keep every other caller fail-closed, as it is with the gate off.
+            return False
+
+        return auto_route
+
     def route(request: PermissionRequest) -> bool:
         session = request.session_id or ""
         if session.startswith("sched-"):
@@ -506,6 +724,84 @@ def _route_confirmer(
         return False
 
     return route
+
+
+def _build_ami_components(settings: Settings, previous_selection: Any = None) -> dict[str, Any]:
+    """Rebuild every AMI projection from the same live configuration snapshot.
+
+    Provider and model registries must be constructed together: each declares
+    capabilities from the same normalized settings/custom-provider data, then
+    the capability manager applies validated persistent overrides. Rebuilding
+    only the router leaves those projections describing an older config, which
+    is how a prepared decision could outlive an explicit VISION declaration.
+    """
+    state = ami_state.load()
+    custom = load_custom_providers()
+    provider_registry = ProviderRegistry(custom, settings)
+    provider_profiles = provider_registry.all()
+    model_registry = ModelRegistry(provider_profiles, settings, custom)
+    model_profiles = model_registry.all()
+    capability_manager = CapabilityManager(
+        provider_profiles, model_profiles, state.capability_overrides
+    )
+    selection_manager = SelectionManager(provider_profiles, model_profiles)
+    if previous_selection is not None and hasattr(previous_selection, "snapshot"):
+        selection_manager.load_from_snapshot(previous_selection.snapshot())
+    cost_authorization = CostAuthorization(
+        max_cost_per_request=state.cost_policy.get("max_cost_per_request")
+    )
+    routing_intelligence = RoutingIntelligence(
+        provider_registry,
+        model_registry,
+        capability_manager,
+        selection_manager,
+        cost_authorization,
+    )
+    model_intent_resolver = ModelIntentResolver(
+        provider_registry,
+        model_registry,
+    )
+    model_knowledge = ModelKnowledge(
+        provider_registry, model_registry, capability_manager, selection_manager
+    )
+    performance_learner = PerformanceLearner.from_dict(state.performance)
+    return {
+        "provider_registry": provider_registry,
+        "model_registry": model_registry,
+        "capability_manager": capability_manager,
+        "selection_manager": selection_manager,
+        "cost_authorization": cost_authorization,
+        "routing_intelligence": routing_intelligence,
+        "model_intent_resolver": model_intent_resolver,
+        "model_knowledge": model_knowledge,
+        "performance_learner": performance_learner,
+    }
+
+
+def _attach_ami_components(runtime: AlanRuntime, components: dict[str, Any]) -> None:
+    """Attach one consistent AMI snapshot to the runtime, router and tools."""
+    for name, component in components.items():
+        setattr(runtime, name, component)
+
+    router = getattr(runtime, "router", None)
+    if router is not None:
+        router.provider_registry = components["provider_registry"]
+        router.model_registry = components["model_registry"]
+        router.capability_manager = components["capability_manager"]
+        router.cost_authorization = components["cost_authorization"]
+        router.model_intent_resolver = components["model_intent_resolver"]
+
+    orchestrator = getattr(runtime, "orchestrator", None)
+    if orchestrator is not None:
+        orchestrator.routing = components["routing_intelligence"]
+        orchestrator.router = router
+
+    vision_tools = getattr(runtime, "vision", None)
+    if vision_tools is not None:
+        vision_tools.router = router
+        engine = getattr(vision_tools, "_vision", None)
+        if engine is not None:
+            engine.router = router
 
 
 def build_runtime(
@@ -535,11 +831,19 @@ def build_runtime(
     """
     settings = settings or load_settings()
 
-    bus = EventBus()
+    # Phone text can be a password or a private message. The narrow bus subclass
+    # masks only phone tool arguments in tool.started, before a JSONL trace can
+    # persist them; every other event and tool keeps the normal behaviour.
+    bus = (
+        PhoneSafeEventBus()
+        if (register_tools and settings.phone.enabled)
+        else EventBus()
+    )
+    unsubscribers: list[Callable[[], None]] = []
     trace_path: Path | None = None
     if attach_trace:
         trace = JsonlTrace(LOG_DIR / trace_name)
-        trace.attach(bus)
+        unsubscribers.append(trace.attach(bus))
         trace_path = trace.path
 
     gate = build_gate(settings)
@@ -548,6 +852,20 @@ def build_runtime(
     # Let routed models emit their own model.* events on the shared bus.
     for provider in router.providers:
         provider._bus = bus  # type: ignore[attr-defined]
+
+    # Alan Model Intelligence components. They are built from the same live
+    # settings snapshot as the router, so explicit capability declarations are
+    # visible to every layer before any request can be routed.
+    ami_components = _build_ami_components(settings)
+    provider_registry = ami_components["provider_registry"]
+    model_registry = ami_components["model_registry"]
+    capability_manager = ami_components["capability_manager"]
+    selection_manager = ami_components["selection_manager"]
+    cost_authorization = ami_components["cost_authorization"]
+    routing_intelligence = ami_components["routing_intelligence"]
+    model_intent_resolver = ami_components["model_intent_resolver"]
+    model_knowledge = ami_components["model_knowledge"]
+    performance_learner = ami_components["performance_learner"]
 
     if memory is None:
         memory, memory_note = build_memory_provider(
@@ -650,9 +968,76 @@ def build_runtime(
         else None
     )
 
+    # Constructing the phone tools is cheap and starts no process: ADB is only
+    # invoked when a phone tool is actually called. With [phone] disabled Alan
+    # starts exactly as before, with no phone specs and no transport to close.
+    phone_tools = (
+        PhoneTools(
+            settings.phone,
+            bus=bus,
+            transport=PhoneTransport(
+                adb_path=settings.phone.adb_path,
+                serial=settings.phone.serial,
+                scrcpy_path=settings.phone.scrcpy_path,
+                command_timeout=settings.phone.command_timeout,
+                screenshot_timeout=settings.phone.screenshot_timeout,
+                collector_timeout=settings.phone.collector_timeout,
+                virtual_display_required=settings.phone.virtual_display_required,
+            ),
+        )
+        if register_tools and settings.phone.enabled
+        else None
+    )
+    # The control object exists whenever phone tools do, even when autonomy is
+    # off, so `alan doctor` and the chat surface can always report (and set)
+    # the global gate. The bounded executor is registered as a tool only when
+    # the operator has explicitly enabled autonomy.
+    phone_control = (
+        PhoneControl(paused=settings.phone.global_pause)
+        if phone_tools is not None
+        else None
+    )
+    phone_autonomy = (
+        PhoneTaskExecutor(
+            registry,
+            bus,
+            settings.phone,
+            phone_control,
+            # Phase 3D-C: the executor consumes validated collector payloads
+            # from the exact transport instance exposed through PhoneTools.
+            collector_transport=phone_tools.transport,
+        )
+        if phone_tools is not None and phone_control is not None
+        else None
+    )
+    phone_task_tools = (
+        PhoneTaskTools(phone_autonomy)
+        if phone_autonomy is not None and settings.phone.autonomy_enabled
+        else None
+    )
+
     multica_tools = (
         MulticaTools(settings.multica)
         if register_tools and settings.multica.enabled
+        else None
+    )
+
+    vision_tools = (
+        VisionTools(
+            router,
+            bus,
+            camera_index=None if not settings.camera.camera_index else int(settings.camera.camera_index),
+            width=settings.camera.width,
+            height=settings.camera.height,
+            fps=settings.camera.fps,
+            prefer_provider=settings.vision.prefer_provider,
+            prefer_model=settings.vision.prefer_model,
+            sample_interval_seconds=settings.vision.sample_interval_seconds,
+            min_sample_gap_seconds=settings.vision.min_sample_gap_seconds,
+            keep_frames=settings.vision.keep_frames,
+            timeout_seconds=settings.vision.timeout,
+        )
+        if register_tools and settings.vision.enabled and settings.camera.enabled
         else None
     )
 
@@ -668,8 +1053,16 @@ def build_runtime(
         )
         if cua_tools is not None:
             registry.register_provider(cua_tools)
+        if phone_tools is not None:
+            registry.register_provider(phone_tools)
+            closeables.append(phone_tools)
+            if phone_task_tools is not None:
+                registry.register_provider(phone_task_tools)
         if multica_tools is not None:
             registry.register_provider(multica_tools)
+        if vision_tools is not None:
+            registry.register_provider(vision_tools)
+            closeables.append(vision_tools)
         if coding is not None:
             _register_coding_tools(registry, coding)
         vibecoder_note = _register_vibecoder_tools(registry, settings)
@@ -709,6 +1102,10 @@ def build_runtime(
         gate=gate,
         bus=bus,
         planner=HeuristicPlanner(skills=ecc_catalog),
+        routing=routing_intelligence,
+        model_intent_resolver=model_intent_resolver,
+        model_knowledge=model_knowledge,
+        performance_learner=performance_learner,
         music_tools=music_tools,
         config=OrchestratorConfig(
             system_prompt=system_prompt,
@@ -721,11 +1118,14 @@ def build_runtime(
             auto_recall=settings.memory.auto_recall,
             auto_remember=settings.memory.auto_remember,
             local_only=settings.permissions.local_only,
-            confirmer=_route_confirmer(confirmer, approvals),
+            confirmer=_route_confirmer(
+                confirmer, approvals, settings.permissions.auto_confirm
+            ),
             # The one wiring with an operator behind it, so this is where
             # remembering failures switches on: a hand-built orchestrator keeps
             # the default (off) and writes nothing to shared state.
             learn=True,
+            user_id=settings.memory.dataset,
         ),
         agents=standard_agents(coding),
     )
@@ -739,7 +1139,7 @@ def build_runtime(
     observer: MemoryObserver | None = None
     if memory is not None:
         observer = MemoryObserver(memory, registry=registry if register_tools else None)
-        observer.attach(bus)
+        unsubscribers.append(observer.attach(bus))
         closeables.append(observer)
 
     # The approval queue decides, the scheduler reacts: approving re-queues the
@@ -785,6 +1185,9 @@ def build_runtime(
         coding=coding,
         browser=browser,
         internet=internet,
+        phone=phone_tools,
+        phone_control=phone_control,
+        phone_autonomy=phone_autonomy,
         approvals=approvals,
         scheduler=scheduler,
         memory_note=memory_note,
@@ -795,13 +1198,18 @@ def build_runtime(
         knowledge=knowledge,
         knowledge_embedder=knowledge_embedder,
         trace_path=trace_path,
+        _unsubscribers=unsubscribers,
         vibecoder_note=vibecoder_note,
         ecc_note=ecc_note,
         knowledge_note=knowledge_note,
+        vision=vision_tools,
     )
     runtime._closeables = closeables
     if memory is not None:
         runtime._closeables.append(memory)
+
+    # Store one consistent AMI snapshot for desktop UI, router and tools.
+    _attach_ami_components(runtime, ami_components)
 
     # The Telegram bridge is built (subscribing to the bus) but never started
     # here: start_telegram belongs to chat, exactly like the scheduler. It is

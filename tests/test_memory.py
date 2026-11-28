@@ -20,6 +20,7 @@ from alan.llm.base import Provider
 from alan.memory.cognee_client import CogneeMemory, _entry_text
 from alan.memory.providers import build_memory_provider
 from alan.memory.providers.json_store import JsonMemory
+from alan.memory.access import MemoryAccessContext
 from alan.runtime import build_runtime
 
 
@@ -57,7 +58,7 @@ class _StubProvider(Provider):
     model = "stub"
     reply = "stub reply"
 
-    def chat(self, messages, system=None):  # type: ignore[override]
+    def chat(self, messages, system=None, images=None):  # type: ignore[override]
         return self.reply
 
 
@@ -441,16 +442,19 @@ class ItemsContractTest(unittest.TestCase):
         root = tempfile.mkdtemp()
         try:
             store = JsonMemory(root)
+            ctx = MemoryAccessContext(administrative=True)
             # Explicit timestamps: insertion order is not a guarantee of the
             # contract, and racing two `remember()` calls makes an ordering
             # test pass alone and fail under load with nothing wrong.
             store.remember(MemoryItem(content="first note written",
                                       level=MemoryLevel.L4_USER,
-                                      timestamp=utcnow().replace(microsecond=1)))
+                                      timestamp=utcnow().replace(microsecond=1)),
+                           context=ctx)
             store.remember(MemoryItem(content="second note written",
                                       level=MemoryLevel.L2_SESSION,
-                                      timestamp=utcnow().replace(microsecond=2)))
-            listed = store.items()
+                                      timestamp=utcnow().replace(microsecond=2)),
+                           context=ctx)
+            listed = store.items(context=ctx)
             self.assertEqual(len(listed), 2)
             self.assertEqual([i.content for i in listed],
                              ["first note written", "second note written"],
@@ -464,7 +468,9 @@ class ItemsContractTest(unittest.TestCase):
 
         root = tempfile.mkdtemp()
         try:
-            self.assertEqual(JsonMemory(root).items(), [])
+            store = JsonMemory(root)
+            ctx = MemoryAccessContext(administrative=True)
+            self.assertEqual(store.items(context=ctx), [])
         finally:
             shutil.rmtree(root, ignore_errors=True)
 

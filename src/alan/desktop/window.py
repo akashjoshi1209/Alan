@@ -1,20 +1,58 @@
 """Main window for Alan Desktop."""
+from __future__ import annotations
+
+import subprocess
 from pathlib import Path
 import os
 
-from PySide6.QtCore import Slot
+from PySide6.QtCore import QThread, Signal, Slot
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QMainWindow
 
 from alan.assistant import Alan
+from alan.config import HOME, load_settings
+from alan.speech_output import SpeechOutput
+from alan.audio_engine import AudioEngine, SessionMode
+from alan.audio_coordinator import AudioCoordinator
 from alan.tools.music import MusicTools
 from .bridge import AlanBridge
 from .confirmer import ThreadSafeConfirmer
 from .credentials import configure_provider_from_message, provider_setup_requested
 from alan.interfaces.types import MemoryItem, MemoryLevel, MemoryType
 from .terminal import TerminalWidget
-from alan.config import load_settings
 import alan.voice as voice_mod
+
+
+class VoiceCaptureWorker(QThread):
+    """Worker thread for single-utterance voice capture.
+
+    Runs ``voice.listen_via_engine()`` off the Qt UI thread so microphone
+    capture never blocks the desktop.  Emits the transcript on completion
+    (or empty string on failure/cancellation).
+    """
+
+    transcript_ready = Signal(str)
+    error_occurred = Signal(str)
+
+    def __init__(self, settings, engine) -> None:
+        super().__init__()
+        self._settings = settings
+        self._engine = engine
+        self._cancelled = False
+
+    def run(self) -> None:
+        try:
+            transcript = voice_mod.listen_via_engine(
+                self._settings, self._engine,
+            )
+            if self._cancelled:
+                return
+            self.transcript_ready.emit(transcript or "")
+        except Exception as exc:  # noqa: BLE001
+            self.error_occurred.emit(str(exc))
+
+    def cancel(self) -> None:
+        self._cancelled = True
 
 
 class AlanDesktopWindow(QMainWindow):
@@ -37,6 +75,10 @@ class AlanDesktopWindow(QMainWindow):
         self.terminal.command_entered.connect(self.handle_command)
         self.terminal.new_chat_requested.connect(self.start_new_chat)
         self.terminal.provider_keys_saved.connect(self.reload_provider)
+        # Voice capture: mic button and transcript delivery.
+        self.terminal.composer.mic_requested.connect(self._on_mic_requested)
+        self.terminal.composer.mic_cancelled.connect(self._on_mic_cancelled)
+        self.terminal.composer.transcript_received.connect(self._on_transcript_received)
         # Make Memory button show conversations/sessions
         try:
             if hasattr(self.terminal, 'nav_buttons'):
@@ -63,11 +105,48 @@ class AlanDesktopWindow(QMainWindow):
         self.voice_on = False
         self.voice_settings = None
         self._active_bubble = None
+        # Voice capture worker (single-utterance push-to-talk).
+        self._voice_worker = None
+        self._voice_cancelled = False
+        # Audio sidecar lifecycle (owned by this window).
+        self._audio_proc = None
+        self._audio_job = None
+        self._audio_log = None
+        self._audio_engine = None
+        self._audio_coordinator = None
         # Project tracking
         self.current_project = None
         self.current_project_path = None
 
+        # Speech output for spoken responses (wired to audio engine + coordinator).
+        self.speech_output = SpeechOutput(
+            load_settings().voice,
+            coordinator=self._audio_coordinator,
+            engine=self._audio_engine,
+        )
+        self._tts_proc = None
+
         self.init_alan()
+        if self.alan:
+            self.terminal.alan = self.alan
+            self.terminal.model_panel.refresh()
+            # Initialize audio engine + coordinator for voice capture / TTS playback.
+            try:
+                self._audio_coordinator = AudioCoordinator()
+                self._audio_engine = AudioEngine(coordinator=self._audio_coordinator)
+                self._audio_engine.start(SessionMode.EXCLUSIVE)
+            except Exception as exc:
+                print(f"[audio] engine init failed: {exc}")
+                self._audio_engine = None
+                self._audio_coordinator = None
+            # Wire the engine/coordinator into SpeechOutput (created earlier with None).
+            self.speech_output._engine = self._audio_engine
+            self.speech_output._coordinator = self._audio_coordinator
+            # Enable mic button only when voice input is configured and reachable.
+            ok, _note = self._voice_ready()
+            self.terminal.composer.set_mic_available(ok)
+        self._start_tts_sidecar()
+        self._start_audio_sidecar()
 
         # Start scheduler and telegram like in chat
         if self.alan:
@@ -94,6 +173,233 @@ class AlanDesktopWindow(QMainWindow):
 
     def print_welcome(self):
         self.terminal.focus_input()
+
+    def _start_tts_sidecar(self):
+        """Start the TTS sidecar so Alan can speak his replies aloud."""
+        script = HOME / "scripts" / "tts-serve.ps1"
+        if not script.is_file():
+            print("[TTS] sidecar script not found:", script)
+            return
+        exe = HOME / "env" / "tts" / "python" / "python.exe"
+        if not exe.is_file():
+            print("[TTS] python interpreter not found:", exe)
+            return
+        try:
+            self._tts_proc = subprocess.Popen(
+                ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                 "-File", str(script)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                stdin=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
+            )
+            print(f"[TTS] sidecar started (pid={self._tts_proc.pid})")
+        except Exception as exc:
+            print(f"[TTS] failed to start sidecar: {exc}")
+            self._tts_proc = None
+
+    def _stop_tts_sidecar(self):
+        """Stop the TTS sidecar started by _start_tts_sidecar."""
+        proc = self._tts_proc
+        if proc is None:
+            return
+        try:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3.0)
+            except Exception:
+                proc.kill()
+        except Exception:
+            pass
+        self._tts_proc = None
+        print("[TTS] sidecar stopped")
+
+    def _start_audio_sidecar(self) -> bool:
+        """Start the dedicated Audio I/O sidecar so Alan can own physical audio devices.
+
+        The sidecar runs under env\\audio\\python and owns the microphone and
+        speaker via PyAudio.  It serves a loopback WebSocket on port 8183 for
+        control and PCM transport from the main process.  Mirrors
+        _start_tts_sidecar.  Returns True when the sidecar was started (or is
+        already up).
+        """
+        script = HOME / "scripts" / "audio-serve.ps1"
+        if not script.is_file():
+            print("[audio] sidecar script not found:", script)
+            return False
+        exe = HOME / "env" / "audio" / "python" / "python.exe"
+        if not exe.is_file():
+            print("[audio] python interpreter not found:", exe)
+            return False
+
+        if self._audio_proc is not None:
+            print("[audio] sidecar already running (pid=%s)" % self._audio_proc.pid)
+            return True
+
+        import ctypes
+        import struct
+        from datetime import datetime
+
+        job = None
+        try:
+            kernel32 = ctypes.windll.kernel32
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+
+            job = kernel32.CreateJobObjectW(None, None)
+            if job:
+                buf = ctypes.create_string_buffer(48)
+                ctypes.memmove(
+                    ctypes.addressof(buf) + 16,
+                    struct.pack("<I", JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE),
+                    4,
+                )
+                kernel32.SetInformationJobObject(job, 6, buf, ctypes.sizeof(buf))
+
+            creation_flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+
+            log_path = HOME / "data" / "logs" / "audio-sidecar.log"
+            log_handle = None
+            try:
+                log_path.parent.mkdir(parents=True, exist_ok=True)
+                log_handle = open(log_path, "a", encoding="utf-8", buffering=1)
+                stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                log_handle.write(f"{stamp} sidecar start\n")
+                log_handle.flush()
+            except Exception:
+                if log_handle is not None:
+                    try:
+                        log_handle.close()
+                    except Exception:
+                        pass
+                log_handle = None
+            self._audio_log = log_handle
+            log_target = log_handle if log_handle is not None else subprocess.DEVNULL
+
+            self._audio_proc = subprocess.Popen(
+                ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                 "-File", str(script)],
+                stdout=log_target,
+                stderr=log_target,
+                stdin=subprocess.DEVNULL,
+                creationflags=creation_flags,
+            )
+            if job:
+                kernel32.AssignProcessToJobObject(job, self._audio_proc.pid)
+                self._audio_job = job
+
+            print(
+                "[audio] sidecar started (pid=%s, job=%s)"
+                % (self._audio_proc.pid, bool(job)),
+            )
+            return True
+        except Exception as exc:
+            print("[audio] failed to start sidecar: %s" % exc)
+            self._audio_proc = None
+            self._audio_job = None
+            if self._audio_log is not None:
+                try:
+                    self._audio_log.close()
+                except Exception:
+                    pass
+                self._audio_log = None
+            if job is not None:
+                try:
+                    ctypes.windll.kernel32.CloseHandle(job)
+                except Exception:
+                    pass
+            return False
+
+    def _stop_audio_sidecar(self):
+        """Stop the audio sidecar started by _start_audio_sidecar. Idempotent."""
+        job = getattr(self, "_audio_job", None)
+
+        if job is not None:
+            try:
+                import ctypes
+
+                ctypes.windll.kernel32.CloseHandle(job)
+            except Exception:
+                pass
+            self._audio_job = None
+
+        proc = self._audio_proc
+        if proc is None:
+            return
+
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3.0)
+                except Exception:
+                    proc.kill()
+        except Exception:
+            pass
+        self._audio_proc = None
+        if self._audio_log is not None:
+            try:
+                self._audio_log.close()
+            except Exception:
+                pass
+            self._audio_log = None
+        print("[audio] sidecar stopped")
+
+    # -- voice capture -------------------------------------------------------
+
+    def _voice_ready(self) -> tuple[bool, str]:
+        """Check whether voice input is configured and the Whisper sidecar is reachable."""
+        settings = load_settings().voice
+        self.voice_settings = settings
+        if not settings.enabled:
+            return False, "voice input is disabled (set [voice] enabled = true in settings.toml)"
+        ok, note = voice_mod.ready(settings)
+        if not ok:
+            return False, f"Whisper sidecar not ready: {note}"
+        return True, note
+
+    def _on_mic_requested(self) -> None:
+        """User clicked the mic button: start single-utterance capture."""
+        if self._voice_worker is not None and self._voice_worker.isRunning():
+            # Already capturing; ignore repeated clicks.
+            return
+        ok, note = self._voice_ready()
+        if not ok:
+            self.terminal.composer.set_mic_error()
+            self.terminal.append_text(f"[red]Voice unavailable: {note}[/red]\n")
+            return
+        self._voice_cancelled = False
+        self._voice_worker = VoiceCaptureWorker(self.voice_settings, self._audio_engine)
+        self._voice_worker.transcript_ready.connect(self._on_transcript_received)
+        self._voice_worker.error_occurred.connect(self._on_voice_error)
+        self._voice_worker.finished.connect(self._on_voice_worker_finished)
+        self._voice_worker.start()
+
+    def _on_mic_cancelled(self) -> None:
+        """User clicked the mic button while listening: cancel capture."""
+        self._voice_cancelled = True
+        if self._voice_worker is not None:
+            self._voice_worker.cancel()
+        self.terminal.composer._set_mic_state("idle")
+        self.terminal.append_text("[dim]voice capture cancelled[/dim]\n")
+
+    def _on_transcript_received(self, transcript: str) -> None:
+        """Whisper returned a transcript: deliver it to the composer input."""
+        self.terminal.composer.set_transcript(transcript)
+        if transcript.strip():
+            self.terminal.append_text(f"[dim]heard: {transcript}[/dim]\n")
+        else:
+            self.terminal.append_text("[dim]heard nothing[/dim]\n")
+
+    def _on_voice_error(self, error: str) -> None:
+        """Voice capture failed: report and reset UI."""
+        self.terminal.composer.set_mic_error()
+        self.terminal.append_text(f"[red]voice capture failed: {error}[/red]\n")
+
+    def _on_voice_worker_finished(self) -> None:
+        """Capture worker thread finished: clear reference."""
+        self._voice_worker = None
+
+    # -- /voicemode command --------------------------------------------------
 
     def handle_command(self, user_input: str):
         user = user_input.strip()
@@ -214,18 +520,7 @@ class AlanDesktopWindow(QMainWindow):
 
         # Voice mode
         if user == "/voicemode":
-            if self.voice_on:
-                self.voice_on = False
-                self.terminal.append_text("[dim]voice mode off - typing again[/dim]\n")
-            else:
-                voice_settings = load_settings().voice
-                can_start, note = voice_mod.mode_status(voice_settings)
-                if not can_start:
-                    self.terminal.append_text(f"[red]{note}[/red]\n")
-                else:
-                    self.voice_on = True
-                    self.terminal.append_text(f"[green]voice mode on[/green] [dim]- {note}[/dim]\n")
-                    self.terminal.append_text("[dim]speak; say stop listening, or Ctrl+C, to type again[/dim]\n")
+            self._on_mic_requested()
             self.terminal.set_enabled(True)
             return
 
@@ -822,6 +1117,10 @@ always-on
 /approve ID          decide a pending approval
 /reject ID           decide a pending approval
 /telegram            phone bridge state
+/phone status        phone autonomy state
+/phone pause         pause new phone actions
+/phone kill          stop active task until resume
+/phone resume        clear pause/kill
 /schedule            list scheduled tasks
 /schedule add TEXT   schedule a task
 /schedule cancel ID  cancel task
@@ -870,6 +1169,22 @@ memory
         self._active_bubble = None
         self.terminal.set_enabled(True)
         self.terminal.focus_input()
+        # Update ModelPanel with actual responder metadata from this response.
+        if self.alan is not None:
+            meta = getattr(self.alan, "_last_response_meta", {})
+            if meta:
+                self.terminal.model_panel.set_actual_responder(
+                    provider=meta.get("provider"),
+                    model=meta.get("model_name"),
+                    local=meta.get("local"),
+                    fallback=meta.get("fallback", False),
+                )
+        # Speak the reply if non-empty; swallow speech failures gracefully
+        if reply and self.speech_output:
+            try:
+                self.speech_output.speak(reply)
+            except Exception:
+                pass
 
     @Slot(str)
     def on_error(self, error):
@@ -879,6 +1194,8 @@ memory
         self.terminal.focus_input()
 
     def closeEvent(self, event):
+        self._stop_tts_sidecar()
+        self._stop_audio_sidecar()
         if self.alan:
             try:
                 self.alan.stop_scheduler()

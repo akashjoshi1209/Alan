@@ -33,7 +33,7 @@ from .config import HOME
 #: Kept for the doctor and for the opt-in cognee launcher, which still probe
 #: this port when ``[memory] backend = "cognee"`` is configured.
 COGNEE_PORT = 8012
-OLLAMA_PORT = 11435
+OLLAMA_PORT = 11434
 
 #: A sidecar that has not answered within this window is assumed dead and is
 #: started again; until then, one boot in flight holds off the next. Five

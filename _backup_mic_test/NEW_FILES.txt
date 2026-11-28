@@ -1,0 +1,2 @@
+﻿# New files added by the per-device microphone test task (delete on rollback):
+src\test_audio_device.py

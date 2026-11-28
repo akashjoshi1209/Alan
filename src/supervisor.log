@@ -1,0 +1,104 @@
+2026-11-23T00:15:31 | INFO | [SUPERVISOR] | runtime already stopped (polled) | {"child_pid": "", "exit_code": 1}
+2026-11-23T00:15:31 | INFO | [SUPERVISOR] | runtime exited unexpectedly | {"child_pid": "", "exit_code": 1}
+2026-11-23T00:16:03 | INFO | [SUPERVISOR] | runtime already stopped (polled) | {"child_pid": "", "exit_code": 1}
+2026-11-23T00:16:03 | INFO | [SUPERVISOR] | runtime exited unexpectedly | {"child_pid": "", "exit_code": 1}
+2026-11-23T00:21:41 | INFO | [SUPERVISOR] | runtime already stopped (polled) | {"child_pid": "", "exit_code": 1}
+2026-11-23T00:21:41 | INFO | [SUPERVISOR] | runtime exited unexpectedly | {"child_pid": "", "exit_code": 1}
+2026-11-23T00:57:01 | INFO | [SUPERVISOR] | runtime already stopped (polled) | {"child_pid": "", "exit_code": 1}
+2026-11-23T00:57:01 | INFO | [SUPERVISOR] | runtime exited unexpectedly | {"child_pid": "", "exit_code": 1}
+2026-11-23T01:04:55 | INFO | [SUPERVISOR] | runtime already stopped (polled) | {"child_pid": "", "exit_code": 1}
+2026-11-23T01:04:55 | INFO | [SUPERVISOR] | runtime exited unexpectedly | {"child_pid": "", "exit_code": 1}
+2026-11-23T01:16:26 | INFO | [SUPERVISOR] | runtime already stopped (polled) | {"child_pid": "", "exit_code": 1}
+2026-11-23T01:16:26 | INFO | [SUPERVISOR] | runtime exited unexpectedly | {"child_pid": "", "exit_code": 1}
+2026-11-23T01:29:16 | INFO | [SUPERVISOR] | runtime already stopped (polled) | {"child_pid": "", "exit_code": 1}
+2026-11-23T01:29:16 | INFO | [SUPERVISOR] | runtime exited unexpectedly | {"child_pid": "", "exit_code": 1}
+2026-11-23T09:19:52 | INFO | [SUPERVISOR] | runtime already stopped (polled) | {"child_pid": "", "exit_code": 1}
+2026-11-23T09:19:52 | INFO | [SUPERVISOR] | runtime exited unexpectedly | {"child_pid": "", "exit_code": 1}
+2026-11-23T09:33:23 | INFO | [SUPERVISOR] | runtime already stopped (polled) | {"child_pid": "", "exit_code": 1}
+2026-11-23T09:33:23 | INFO | [SUPERVISOR] | runtime exited unexpectedly | {"child_pid": "", "exit_code": 1}
+2026-11-23T09:34:37 | INFO | [SUPERVISOR] | runtime already stopped (polled) | {"child_pid": "", "exit_code": 1}
+2026-11-23T09:34:37 | INFO | [SUPERVISOR] | runtime exited unexpectedly | {"child_pid": "", "exit_code": 1}
+2026-11-23T09:35:25 | INFO | [SUPERVISOR] | runtime already stopped (polled) | {"child_pid": "", "exit_code": 1}
+2026-11-23T09:35:25 | INFO | [SUPERVISOR] | runtime exited unexpectedly | {"child_pid": "", "exit_code": 1}
+2026-11-23T09:35:36 | INFO | [SUPERVISOR] | runtime already stopped (polled) | {"child_pid": "", "exit_code": 1}
+2026-11-23T09:35:36 | INFO | [SUPERVISOR] | runtime exited unexpectedly | {"child_pid": "", "exit_code": 1}
+2026-11-23T09:47:01 | INFO | [SUPERVISOR] | runtime already stopped (polled) | {"child_pid": "", "exit_code": 1}
+2026-11-23T09:47:01 | INFO | [SUPERVISOR] | runtime exited unexpectedly | {"child_pid": "", "exit_code": 1}
+2026-11-23T09:50:06 | INFO | [SUPERVISOR] | runtime already stopped (polled) | {"child_pid": "", "exit_code": 1}
+2026-11-23T09:50:06 | INFO | [SUPERVISOR] | runtime exited unexpectedly | {"child_pid": "", "exit_code": 1}
+2026-11-23T09:52:32 | INFO | [SUPERVISOR] | runtime already stopped (polled) | {"child_pid": "", "exit_code": 1}
+2026-11-23T09:52:32 | INFO | [SUPERVISOR] | runtime exited unexpectedly | {"child_pid": "", "exit_code": 1}
+2026-11-23T09:52:34 | INFO | [SUPERVISOR] | runtime already stopped (polled) | {"child_pid": "", "exit_code": 1}
+2026-11-23T09:52:34 | INFO | [SUPERVISOR] | runtime exited unexpectedly | {"child_pid": "", "exit_code": 1}
+2026-11-23T09:56:31 | INFO | [SUPERVISOR] | runtime already stopped (polled) | {"child_pid": "", "exit_code": 1}
+2026-11-23T09:56:31 | INFO | [SUPERVISOR] | runtime exited unexpectedly | {"child_pid": "", "exit_code": 1}
+2026-11-23T10:01:10 | INFO | [SUPERVISOR] | runtime already stopped (polled) | {"child_pid": "", "exit_code": 1}
+2026-11-23T10:01:10 | INFO | [SUPERVISOR] | runtime exited unexpectedly | {"child_pid": "", "exit_code": 1}
+2026-11-23T10:07:39 | INFO | [SUPERVISOR] | runtime already stopped (polled) | {"child_pid": "", "exit_code": 1}
+2026-11-23T10:07:39 | INFO | [SUPERVISOR] | runtime exited unexpectedly | {"child_pid": "", "exit_code": 1}
+2026-11-23T12:00:16 | INFO | [SUPERVISOR] | runtime already stopped (polled) | {"child_pid": "", "exit_code": 1}
+2026-11-23T12:00:16 | INFO | [SUPERVISOR] | runtime exited unexpectedly | {"child_pid": "", "exit_code": 1}
+2026-11-23T12:01:24 | INFO | [SUPERVISOR] | runtime already stopped (polled) | {"child_pid": "", "exit_code": 1}
+2026-11-23T12:01:24 | INFO | [SUPERVISOR] | runtime exited unexpectedly | {"child_pid": "", "exit_code": 1}
+2026-11-23T12:08:50 | INFO | [SUPERVISOR] | runtime already stopped (polled) | {"child_pid": "", "exit_code": 1}
+2026-11-23T12:08:50 | INFO | [SUPERVISOR] | runtime exited unexpectedly | {"child_pid": "", "exit_code": 1}
+2026-11-23T12:35:25 | INFO | [SUPERVISOR] | runtime already stopped (polled) | {"child_pid": "", "exit_code": 1}
+2026-11-23T12:35:25 | INFO | [SUPERVISOR] | runtime exited unexpectedly | {"child_pid": "", "exit_code": 1}
+2026-11-23T12:38:44 | INFO | [SUPERVISOR] | runtime already stopped (polled) | {"child_pid": "", "exit_code": 1}
+2026-11-23T12:38:44 | INFO | [SUPERVISOR] | runtime exited unexpectedly | {"child_pid": "", "exit_code": 1}
+2026-11-23T12:52:55 | INFO | [SUPERVISOR] | runtime already stopped (polled) | {"child_pid": "", "exit_code": 1}
+2026-11-23T12:52:55 | INFO | [SUPERVISOR] | runtime exited unexpectedly | {"child_pid": "", "exit_code": 1}
+2026-11-23T12:58:43 | INFO | [SUPERVISOR] | runtime already stopped (polled) | {"child_pid": "", "exit_code": 1}
+2026-11-23T12:58:43 | INFO | [SUPERVISOR] | runtime exited unexpectedly | {"child_pid": "", "exit_code": 1}
+2026-11-23T13:02:01 | INFO | [SUPERVISOR] | runtime already stopped (polled) | {"child_pid": "", "exit_code": 1}
+2026-11-23T13:02:01 | INFO | [SUPERVISOR] | runtime exited unexpectedly | {"child_pid": "", "exit_code": 1}
+2026-11-23T13:05:19 | INFO | [SUPERVISOR] | runtime already stopped (polled) | {"child_pid": "", "exit_code": 1}
+2026-11-23T13:05:19 | INFO | [SUPERVISOR] | runtime exited unexpectedly | {"child_pid": "", "exit_code": 1}
+2026-11-23T13:10:13 | INFO | [SUPERVISOR] | runtime already stopped (polled) | {"child_pid": "", "exit_code": 1}
+2026-11-23T13:10:13 | INFO | [SUPERVISOR] | runtime exited unexpectedly | {"child_pid": "", "exit_code": 1}
+2026-11-23T13:16:06 | INFO | [SUPERVISOR] | runtime already stopped (polled) | {"child_pid": "", "exit_code": 1}
+2026-11-23T13:16:06 | INFO | [SUPERVISOR] | runtime exited unexpectedly | {"child_pid": "", "exit_code": 1}
+2026-11-23T13:21:04 | INFO | [SUPERVISOR] | runtime already stopped (polled) | {"child_pid": "", "exit_code": 1}
+2026-11-23T13:21:04 | INFO | [SUPERVISOR] | runtime exited unexpectedly | {"child_pid": "", "exit_code": 1}
+2026-11-23T13:21:29 | INFO | [SUPERVISOR] | runtime already stopped (polled) | {"child_pid": "", "exit_code": 1}
+2026-11-23T13:21:29 | INFO | [SUPERVISOR] | runtime exited unexpectedly | {"child_pid": "", "exit_code": 1}
+2026-11-23T13:22:32 | INFO | [SUPERVISOR] | runtime already stopped (polled) | {"child_pid": "", "exit_code": 1}
+2026-11-23T13:22:32 | INFO | [SUPERVISOR] | runtime exited unexpectedly | {"child_pid": "", "exit_code": 1}
+2026-11-23T13:22:42 | INFO | [SUPERVISOR] | runtime already stopped (polled) | {"child_pid": "", "exit_code": 1}
+2026-11-23T13:22:42 | INFO | [SUPERVISOR] | runtime exited unexpectedly | {"child_pid": "", "exit_code": 1}
+2026-11-23T13:24:21 | INFO | [SUPERVISOR] | runtime already stopped (polled) | {"child_pid": "", "exit_code": 1}
+2026-11-23T13:24:21 | INFO | [SUPERVISOR] | runtime exited unexpectedly | {"child_pid": "", "exit_code": 1}
+2026-11-23T13:31:03 | INFO | [SUPERVISOR] | runtime already stopped (polled) | {"child_pid": "", "exit_code": 1}
+2026-11-23T13:31:03 | INFO | [SUPERVISOR] | runtime exited unexpectedly | {"child_pid": "", "exit_code": 1}
+2026-11-23T13:31:44 | INFO | [SUPERVISOR] | runtime already stopped (polled) | {"child_pid": "", "exit_code": 1}
+2026-11-23T13:31:44 | INFO | [SUPERVISOR] | runtime exited unexpectedly | {"child_pid": "", "exit_code": 1}
+2026-11-23T13:36:39 | INFO | [SUPERVISOR] | runtime already stopped (polled) | {"child_pid": "", "exit_code": 1}
+2026-11-23T13:36:39 | INFO | [SUPERVISOR] | runtime exited unexpectedly | {"child_pid": "", "exit_code": 1}
+2026-11-23T14:21:44 | INFO | [SUPERVISOR] | runtime already stopped (polled) | {"child_pid": "", "exit_code": 1}
+2026-11-23T14:21:44 | INFO | [SUPERVISOR] | runtime exited unexpectedly | {"child_pid": "", "exit_code": 1}
+2026-11-23T14:52:45 | INFO | [SUPERVISOR] | runtime already stopped (polled) | {"child_pid": "", "exit_code": 1}
+2026-11-23T14:52:45 | INFO | [SUPERVISOR] | runtime exited unexpectedly | {"child_pid": "", "exit_code": 1}
+2026-11-23T14:56:09 | INFO | [SUPERVISOR] | runtime already stopped (polled) | {"child_pid": "", "exit_code": 1}
+2026-11-23T14:56:09 | INFO | [SUPERVISOR] | runtime exited unexpectedly | {"child_pid": "", "exit_code": 1}
+2026-11-23T14:59:31 | INFO | [SUPERVISOR] | runtime already stopped (polled) | {"child_pid": "", "exit_code": 1}
+2026-11-23T14:59:31 | INFO | [SUPERVISOR] | runtime exited unexpectedly | {"child_pid": "", "exit_code": 1}
+2026-11-23T20:33:53 | INFO | [SUPERVISOR] | runtime already stopped (polled) | {"child_pid": "", "exit_code": 1}
+2026-11-23T20:33:53 | INFO | [SUPERVISOR] | runtime exited unexpectedly | {"child_pid": "", "exit_code": 1}
+2026-11-28T12:00:53 | INFO | [SUPERVISOR] | runtime already stopped (polled) | {"child_pid": "", "exit_code": 1}
+2026-11-28T12:00:53 | INFO | [SUPERVISOR] | runtime exited unexpectedly | {"child_pid": "", "exit_code": 1}
+2026-11-28T12:06:02 | INFO | [SUPERVISOR] | runtime already stopped (polled) | {"child_pid": "", "exit_code": 1}
+2026-11-28T12:06:02 | INFO | [SUPERVISOR] | runtime exited unexpectedly | {"child_pid": "", "exit_code": 1}
+2026-11-28T12:13:26 | INFO | [SUPERVISOR] | runtime already stopped (polled) | {"child_pid": "", "exit_code": 1}
+2026-11-28T12:13:26 | INFO | [SUPERVISOR] | runtime exited unexpectedly | {"child_pid": "", "exit_code": 1}
+2026-11-28T12:21:41 | INFO | [SUPERVISOR] | runtime already stopped (polled) | {"child_pid": "", "exit_code": 1}
+2026-11-28T12:21:41 | INFO | [SUPERVISOR] | runtime exited unexpectedly | {"child_pid": "", "exit_code": 1}
+2026-11-28T12:28:46 | INFO | [SUPERVISOR] | runtime already stopped (polled) | {"child_pid": "", "exit_code": 1}
+2026-11-28T12:28:46 | INFO | [SUPERVISOR] | runtime exited unexpectedly | {"child_pid": "", "exit_code": 1}
+2026-11-28T12:56:31 | INFO | [SUPERVISOR] | runtime already stopped (polled) | {"child_pid": "", "exit_code": 1}
+2026-11-28T12:56:31 | INFO | [SUPERVISOR] | runtime exited unexpectedly | {"child_pid": "", "exit_code": 1}
+2026-11-28T13:00:28 | INFO | [SUPERVISOR] | runtime already stopped (polled) | {"child_pid": "", "exit_code": 1}
+2026-11-28T13:00:28 | INFO | [SUPERVISOR] | runtime exited unexpectedly | {"child_pid": "", "exit_code": 1}
+2026-11-28T13:17:02 | INFO | [SUPERVISOR] | runtime already stopped (polled) | {"child_pid": "", "exit_code": 1}
+2026-11-28T13:17:02 | INFO | [SUPERVISOR] | runtime exited unexpectedly | {"child_pid": "", "exit_code": 1}
+2026-11-28T13:37:50 | INFO | [SUPERVISOR] | runtime already stopped (polled) | {"child_pid": "", "exit_code": 1}
+2026-11-28T13:37:50 | INFO | [SUPERVISOR] | runtime exited unexpectedly | {"child_pid": "", "exit_code": 1}

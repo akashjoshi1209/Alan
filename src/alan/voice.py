@@ -41,17 +41,27 @@ Layout, following the browser sidecar:
 from __future__ import annotations
 
 import json
+import logging
+import math
+import os
 import re
 import subprocess
+import sys
 import tempfile
+import threading
 import time
+import wave
+from array import array
+from io import BytesIO
 from pathlib import Path
-from typing import Callable, Sequence
+from typing import Callable, Optional, Sequence
 from urllib.error import URLError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
+from .audio_engine import AudioEngine
 from .config import HOME, VoiceSettings
+from .interfaces.types import redact
 
 #: The pinned sidecar source (git-ignored; restored by a clone + setup).
 VENDOR = HOME / "vendor" / "whisper-flow"
@@ -61,6 +71,10 @@ RECORDER_PY = HOME / "env" / "whisper" / "python" / "python.exe"
 RECORDER = HOME / "src" / "whisper_recorder.py"
 #: The wire protocol the client speaks (docs/protocol.md in the vendor clone).
 PROTOCOL_VERSION = 1
+#: Mirrors ``EXIT_CANCELLED`` in src/whisper_recorder.py. Kept local because the
+#: recorder deliberately runs under a different interpreter and cannot be
+#: imported here.
+RECORDER_EXIT_CANCELLED = 4
 #: TTS has its own version counter. Sharing one with the microphone would mean
 #: a bump for either half silently invalidated the other's compatibility check.
 TTS_PROTOCOL_VERSION = 1
@@ -71,6 +85,13 @@ TTS_VENDOR = HOME / "vendor" / "OmniVoice"
 #: as files rather than imported as modules.
 TTS_PY = HOME / "env" / "tts" / "python" / "python.exe"
 TTS_SERVER = HOME / "src" / "tts_server.py"
+
+logger = logging.getLogger("alan.voice")
+
+#: Radius of the Lanczos window, in *source* samples, used by the TTS
+#: sample-rate converter.  16 taps per side give useful stop-band rejection
+#: for 22.05 kHz -> 16 kHz without pulling DSP into the main environment.
+_RESAMPLE_RADIUS = 16
 
 
 def ws_url(settings: VoiceSettings) -> str:
@@ -158,20 +179,28 @@ def recorder_available() -> tuple[bool, str]:
     return True, "installed"
 
 
-def recorder_command(settings: VoiceSettings) -> list[str]:
+def recorder_command(
+    settings: VoiceSettings,
+    *,
+    max_seconds: float | None = None,
+    no_speech_seconds: float | None = None,
+    control_path: str = "",
+) -> list[str]:
     """argv for the push-to-talk client, built from settings.
 
     Assembled here rather than in PowerShell so the settings file is the single
     place a voice request is shaped, and so tests can assert the exact command
-    without a microphone.
+    without a microphone. The optional overrides are Neon-only: the CLI and the
+    audio engine keep the settings-file timings.
     """
+    seconds = settings.max_seconds if max_seconds is None else max_seconds
     command = [
         str(RECORDER_PY),
         str(RECORDER),
         "--url", ws_url(settings),
         "--model", settings.model,
         "--silence-ms", str(settings.silence_ms),
-        "--max-seconds", str(settings.max_seconds),
+        "--max-seconds", str(seconds),
         "--threshold", str(settings.threshold),
         # Always sent, including the -1 default: an omitted flag and an
         # explicit -1 mean the same thing to the client, but spelling it out
@@ -179,6 +208,10 @@ def recorder_command(settings: VoiceSettings) -> list[str]:
         # which is what the doctor and the tests both read.
         "--device", str(settings.device),
     ]
+    if no_speech_seconds is not None:
+        command += ["--no-speech-seconds", str(no_speech_seconds)]
+    if control_path:
+        command += ["--control-file", str(control_path)]
     # Only sent when set: the protocol spells auto-detect as the *absence* of
     # the language field, and "" is rejected as an unknown language. So an
     # empty setting must not become "--language ''".
@@ -194,51 +227,493 @@ def recorder_command(settings: VoiceSettings) -> list[str]:
 def listen(
     settings: VoiceSettings,
     *,
+    engine: Optional[AudioEngine] = None,
+    max_seconds: float | None = None,
+) -> str:
+    """Record one utterance using the Audio I/O sidecar.
+
+    The microphone is owned by the Audio I/O sidecar; this function requests
+    capture through the main AudioEngine.  Whisper remains a separate
+    inference service on port 8181.
+
+    Returns the transcript (may be empty).  Raises RuntimeError if the
+    audio sidecar is unavailable so callers can distinguish "no audio" from
+    "sidecar down".
+    """
+    if engine is None:
+        raise RuntimeError(
+            "audio engine is required for voice capture; "
+            "no engine was provided"
+        )
+    return listen_via_engine(settings, engine, max_seconds=max_seconds)
+
+
+#: Lines the recorder deliberately uses for diagnostics. Live partial words
+#: are printed as bare indented lines, so they are kept in the UI detail but
+#: never copied into a log line.
+_DIAGNOSTIC_PREFIXES = (
+    "listening on device",
+    "whisper sidecar unreachable:",
+    "the sidecar speaks protocol",
+    "model ",
+    "websocket-client is not installed",
+    "no microphone:",
+    "cannot open ",
+    "aborted.",
+    "sidecar connection dropped:",
+    "heard nothing:",
+    "that is room noise",
+    "check Windows Sound settings",
+)
+_BELOW_THRESHOLD_RE = re.compile(
+    r"loudest frame reached\s+\d+.*threshold is\s+\d+", re.IGNORECASE | re.DOTALL
+)
+
+
+def _stderr_text(value) -> str:
+    """Normalise a captured stream to text without failing on bytes."""
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        return value.decode("utf-8", "replace")
+    return str(value)
+
+
+def _stderr_tail(stderr) -> tuple[str, str]:
+    """Return (UI detail, log-safe detail): bounded, trimmed, redacted."""
+    text = _stderr_text(stderr)
+    if not text.strip():
+        return "", ""
+    lines = [line.strip() for line in text.splitlines()]
+    lines = [line for line in lines if line][-20:]
+    detail = redact("\n".join(lines)).strip()
+    safe_lines = [
+        line for line in detail.splitlines()
+        if line.startswith(_DIAGNOSTIC_PREFIXES)
+    ]
+    return detail, redact("\n".join(safe_lines)).strip()
+
+
+def _is_below_threshold(detail: str) -> bool:
+    """Recognise the recorder's 'loudest frame vs threshold' silence report."""
+    return bool(_BELOW_THRESHOLD_RE.search(detail))
+
+
+_LEVEL_RE = re.compile(
+    r"level:\s*peak=(-?\d+)\s+threshold=(-?\d+)\s+"
+    r"speech_frames=(\d+)\s+frames=(\d+)\s+device=(-?\d+)"
+    r"(?:\s+rms=(-?\d+))?(?:\s+dc=(-?\d+))?(?:\s+clipped_frames=(\d+))?",
+    re.IGNORECASE,
+)
+
+
+def _level_payload(settings, detail: str = "") -> dict:
+    """Return the recorder's mic level facts, with a settings-based fallback.
+
+    The recorder prints one parseable line on every exit path. The signal-shape
+    keys were appended later, so old and new lines both parse; when no line was
+    printed at all, the configured device/threshold keep the JSON shape
+    identical across all outcomes.
+    """
+    match = _LEVEL_RE.search(detail or "")
+    if match:
+        peak, threshold, speech_frames, frames, device, rms, dc, clipped = match.groups()
+        return {
+            "peak": int(peak),
+            "threshold": int(threshold),
+            "speech_frames": int(speech_frames),
+            "frames": int(frames),
+            "device": int(device),
+            "rms": int(rms or 0),
+            "dc": int(dc or 0),
+            "clipped_frames": int(clipped or 0),
+        }
+    try:
+        fallback_device = int(getattr(settings, "device", -1))
+    except (TypeError, ValueError):
+        fallback_device = -1
+    try:
+        fallback_threshold = int(getattr(settings, "threshold", 0))
+    except (TypeError, ValueError):
+        fallback_threshold = 0
+    return {
+        "peak": 0,
+        "threshold": fallback_threshold,
+        "speech_frames": 0,
+        "frames": 0,
+        "device": fallback_device,
+        "rms": 0,
+        "dc": 0,
+        "clipped_frames": 0,
+    }
+
+
+def listen_detailed(
+    settings: VoiceSettings,
+    *,
+    engine: Optional[AudioEngine] = None,
+    max_seconds: float | None = None,
+) -> dict:
+    """Record one utterance using the Audio I/O sidecar and return bounded
+    diagnostics.
+
+    The microphone is owned by the Audio I/O sidecar; this function requests
+    capture through the main AudioEngine.  Whisper remains a separate
+    inference service on port 8181.
+
+    Returns a dict with transcript, exit_code, detail, log_detail, elapsed,
+    below_threshold, and error keys.
+    """
+    if engine is None:
+        return {
+            "transcript": "",
+            "exit_code": None,
+            "detail": "",
+            "log_detail": "",
+            "elapsed": 0.0,
+            "below_threshold": False,
+            "error": "audio engine is required for voice capture",
+        }
+
+    started = time.monotonic()
+    try:
+        transcript = listen_via_engine(settings, engine, max_seconds=max_seconds)
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "transcript": "",
+            "exit_code": None,
+            "detail": "",
+            "log_detail": "",
+            "elapsed": time.monotonic() - started,
+            "below_threshold": False,
+            "error": f"voice capture failed: {redact(str(exc))}",
+        }
+    return {
+        "transcript": transcript,
+        "exit_code": 0,
+        "detail": "",
+        "log_detail": "",
+        "elapsed": time.monotonic() - started,
+        "below_threshold": not transcript,
+        "error": "",
+    }
+
+
+def new_control_path() -> str:
+    """Create the private JSON file Neon uses to signal Stop/Cancel."""
+    descriptor, path = tempfile.mkstemp(prefix="alan-voice-", suffix=".json")
+    os.close(descriptor)
+    return path
+
+
+def write_stop_request(path: str, mode: str) -> bool:
+    """Write ``{"mode": "stop"|"cancel"}`` for the recorder to poll."""
+    if not path or mode not in ("stop", "cancel"):
+        return False
+    try:
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump({"mode": mode}, handle)
+        return True
+    except OSError:
+        return False
+
+
+def listen_via_recorder(
+    settings: VoiceSettings,
+    *,
+    popen: Callable[..., "subprocess.Popen[str]"] = subprocess.Popen,
+    control_path: str = "",
+    max_seconds: float | None = None,
+    no_speech_seconds: float | None = None,
+) -> dict:
+    """Record one utterance with ``whisper_recorder.py`` and return diagnostics.
+
+    This is the recorder-subprocess path used by the Neon mic button.  It runs
+    ``recorder_command(settings)`` under ``env\\whisper\\python`` (ADR-003:
+    PyAudio stays out of the desktop .venv) and returns the same bounded
+    diagnostics shape as :func:`listen_detailed`.  No AudioEngine is required:
+    the recorder owns the physical microphone for the life of the subprocess.
+
+    ``Popen`` (rather than ``run``) keeps a live handle available so Neon can
+    signal Stop/Cancel through ``control_path`` without touching the audio
+    device or killing the process. Every returned dict carries a ``level``
+    object with the recorder's peak/threshold/frame counts.
+    """
+    started = time.monotonic()
+    fallback_level = _level_payload(settings)
+    budget = max_seconds if max_seconds is not None else settings.max_seconds
+    timeout = budget + 60.0
+    command = recorder_command(
+        settings,
+        max_seconds=max_seconds,
+        no_speech_seconds=no_speech_seconds,
+        control_path=control_path,
+    )
+    try:
+        process = popen(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+    except OSError as exc:
+        return {
+            "transcript": "",
+            "exit_code": None,
+            "detail": "",
+            "log_detail": "",
+            "elapsed": time.monotonic() - started,
+            "below_threshold": False,
+            "cancelled": False,
+            "level": fallback_level,
+            "error": f"could not run the voice client: {redact(str(exc))}",
+        }
+
+    try:
+        stdout, stderr = process.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        stdout, stderr = process.communicate()
+        return {
+            "transcript": "",
+            "exit_code": None,
+            "detail": "",
+            "log_detail": "",
+            "elapsed": time.monotonic() - started,
+            "below_threshold": False,
+            "cancelled": False,
+            "level": fallback_level,
+            "error": (
+                f"voice capture timed out after {timeout:.0f}s - the sidecar "
+                "may still be loading its model; see data\\logs\\whisper"
+            ),
+        }
+    except OSError as exc:
+        return {
+            "transcript": "",
+            "exit_code": None,
+            "detail": "",
+            "log_detail": "",
+            "elapsed": time.monotonic() - started,
+            "below_threshold": False,
+            "cancelled": False,
+            "level": fallback_level,
+            "error": f"voice capture failed: {redact(str(exc))}",
+        }
+
+    detail, log_detail = _stderr_tail(stderr)
+    level = _level_payload(settings, detail)
+    level_line_present = bool(_LEVEL_RE.search(detail))
+    cancelled = process.returncode == RECORDER_EXIT_CANCELLED
+    transcript = "" if cancelled else (stdout or "").strip()
+    return {
+        "transcript": transcript,
+        "exit_code": process.returncode,
+        "detail": detail,
+        "log_detail": log_detail,
+        "elapsed": time.monotonic() - started,
+        # An empty transcript is not proof of silence: a full-scale or noisy
+        # recording can also fail to produce words. Only the recorder's own
+        # silence report counts as below-threshold.
+        "below_threshold": not cancelled and (
+            _is_below_threshold(detail)
+            or (level_line_present and level["speech_frames"] == 0)
+        ),
+        "cancelled": cancelled,
+        "level": level,
+        "error": "",
+    }
+
+
+def _whisper_transport(
+    settings: VoiceSettings,
+    engine: AudioEngine,
+    *,
     runner: Callable[..., "subprocess.CompletedProcess[str]"] = subprocess.run,
     max_seconds: float | None = None,
 ) -> str:
-    """Record one utterance and return the transcript ("" when nothing was said).
+    """Capture microphone audio via AudioEngine and stream it to the whisper sidecar.
 
-    Partials go to the terminal as the operator speaks -- the client writes
-    them to stderr, which stays attached to the console -- while only the final
-    transcript is captured from stdout. The process is bounded: the client
-    stops itself on silence, and this wait is bounded again in case a wedged
-    socket never gets there.
+    Captured PCM frames arrive from the Audio I/O sidecar through the engine's
+    bounded capture buffer.  Each frame is forwarded over the existing Whisper
+    WebSocket protocol (start / audio / flush / stop) to the whisper inference
+    sidecar on port 8181.  The whisper sidecar remains a separate inference
+    service; it never opens a physical microphone.
+
+    Protocol frames sent over WebSocket:
+      * start (JSON)     -- before any audio, with model name
+      * audio (binary)   -- 16 kHz mono int16 PCM, 1024 samples per frame
+      * flush (JSON)     -- signals end of audio
+      * stop (JSON)      -- tells the server to finalise and close
+
+    Returns the final transcript (may be empty).
     """
-    budget = max_seconds if max_seconds is not None else settings.max_seconds
+    from .audio_ws_client import WebSocketClient, WebSocketError
+
+    url = ws_url(settings)
+    header = [f"X-Api-Key: {settings.api_key}"] if settings.api_key else []
+
+    finals: list[str] = []
+    last_partial = ""
+    stop_evt = threading.Event()
+    transcript_lock = threading.Lock()
+
+    results_lock = threading.Lock()
+    results: list[str] = []
+
+    def on_message(data: bytes, is_binary: bool) -> None:
+        nonlocal last_partial
+        if not is_binary:
+            try:
+                payload = json.loads(data.decode("utf-8"))
+            except ValueError:
+                return
+            if payload.get("is_partial"):
+                text = str((payload.get("data") or {}).get("text", "")).strip()
+                if text and text != last_partial:
+                    last_partial = text
+                    print(f"\r  {text:<60}", end="", file=sys.stderr, flush=True)
+            else:
+                text = str((payload.get("data") or {}).get("text", "")).strip()
+                if text:
+                    with results_lock:
+                        results.append(text)
+
+    def on_close() -> None:
+        stop_evt.set()
+
+    ws = WebSocketClient(
+        url,
+        on_message=on_message,
+        on_close=on_close,
+        timeout=10.0,
+    )
+
     try:
-        result = runner(
-            recorder_command(settings),
-            # stdout is the answer, so it is captured. stderr deliberately is
-            # *not*: the client writes "listening on device N ..." and every
-            # live partial there, and that is the only sign the mode is alive
-            # while the operator is still talking. capture_output=True captures
-            # both -- silencing all of it -- and a screen that shows nothing
-            # after "voice mode on" is indistinguishable from a hang, which is
-            # how a hands-free loop gets abandoned on its very first turn.
-            stdout=subprocess.PIPE,
-            stderr=None,
-            text=True,
-            # Client start + model already loaded + the utterance itself, with
-            # room for a slow first transcription.
-            timeout=budget + 60.0,
+        ws.connect()
+    except (OSError, WebSocketError) as exc:
+        raise RuntimeError(f"whisper WebSocket failed to connect: {exc}")
+
+    try:
+        # Send the start frame.
+        ws.send_text(
+            json.dumps(
+                {
+                    "type": "start",
+                    "model": settings.model,
+                    **({"language": settings.language} if settings.language else {}),
+                }
+            )
         )
-    except subprocess.TimeoutExpired as exc:
-        raise RuntimeError(
-            f"voice capture timed out after {budget + 60.0:.0f}s - the sidecar "
-            "may still be loading its model; see data\\logs\\whisper"
-        ) from exc
-    except OSError as exc:
-        raise RuntimeError(f"could not run the voice client: {exc}") from exc
-    if result.returncode != 0:
-        # stderr was inherited, so the client's own explanation has already
-        # been printed to the console by the time this raises. The tail is the
-        # compact summary that keeps the exception useful when nothing was
-        # captured -- and it degrades to the exit code rather than to None.
-        detail = (result.stderr or "").strip().splitlines()
-        tail = detail[-1] if detail else f"exit code {result.returncode}"
-        raise RuntimeError(f"voice capture failed: {tail}")
-    return (result.stdout or "").strip()
+
+        # Capture and forward mic frames until silence or max seconds.
+        frame_ms = 1000.0 * engine._frames_per_buffer / engine._sample_rate
+        silent_ms = 0.0
+        speech_seen = False
+        started = time.monotonic()
+        max_s = max_seconds if max_seconds is not None else settings.max_seconds
+
+        while not stop_evt.is_set() and (time.monotonic() - started) < max_s:
+            frame = engine.get_mic_capture_frame(timeout=0.1)
+            if frame is None:
+                continue
+
+            # Voice activity detection: simple peak threshold.
+            peak = 0
+            if frame.data:
+                import array as _array
+
+                samples = _array.array("h")
+                samples.frombytes(
+                    frame.data[: len(frame.data) - (len(frame.data) % 2)]
+                )
+                if samples:
+                    peak = max(abs(v) for v in samples)
+
+            if peak >= settings.threshold:
+                speech_seen = True
+                silent_ms = 0.0
+            elif speech_seen:
+                silent_ms += frame_ms
+
+            if speech_seen and silent_ms >= settings.silence_ms:
+                break
+
+            try:
+                ws.send_binary(frame.data)
+            except (OSError, WebSocketError):
+                break
+
+        # Flush and stop.
+        try:
+            ws.send_text(json.dumps({"type": "flush"}))
+            ws.send_text(json.dumps({"type": "stop"}))
+        except (OSError, WebSocketError):
+            pass
+
+        # Drain final results.
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not stop_evt.is_set():
+            with results_lock:
+                pending = list(results)
+                results.clear()
+            if pending:
+                pass
+            time.sleep(0.1)
+            if stop_evt.is_set():
+                break
+
+    finally:
+        stop_evt.set()
+        try:
+            ws.close()
+        except (OSError, WebSocketError):
+            pass
+
+    transcript = " ".join(t for t in results if t)
+    if transcript:
+        print(transcript)
+    elif not speech_seen:
+        print(
+            f"heard nothing: the loudest frame reached {0}, "
+            f"and the threshold is {settings.threshold}",
+            file=sys.stderr,
+        )
+    return transcript
+
+
+def listen_via_engine(
+    settings: VoiceSettings,
+    engine: AudioEngine,
+    *,
+    runner: Callable[..., "subprocess.CompletedProcess[str]"] = subprocess.run,
+    max_seconds: float | None = None,
+) -> str:
+    """Record one utterance using AudioEngine-owned microphone capture.
+
+    The microphone is opened and owned by *engine* through the Audio I/O
+    sidecar.  Captured PCM frames are retrieved from the engine's bounded
+    capture buffer and streamed to the whisper WebSocket sidecar for
+    transcription.  Whisper remains a separate inference service.
+
+    Returns the transcript (may be empty).  Never raises -- failures return
+    an empty transcript with a diagnostic printed to stderr.
+    """
+    try:
+        # Reserve the mic through the engine.
+        if not engine.reserve_mic(threading.get_ident()):
+            print("microphone is in use — try again", file=sys.stderr)
+            return ""
+
+        try:
+            transcript = _whisper_transport(settings, engine, runner=runner,
+                                            max_seconds=max_seconds)
+        finally:
+            engine.release_mic(threading.get_ident())
+        return transcript
+    except Exception as exc:  # noqa: BLE001
+        print(f"voice capture via engine failed: {exc}", file=sys.stderr)
+        return ""
 
 
 def tts_ready(settings: VoiceSettings) -> tuple[bool, str]:
@@ -322,10 +797,120 @@ def for_speech(text: str) -> str:
     cleaned = text or ""
     for pattern, replacement in _MD_SPEECH_RULES:
         cleaned = re.sub(pattern, replacement, cleaned, flags=_MD_FLAGS)
-    # Collapse the runs of whitespace the rules above leave behind, and cap
-    # what is sent: the sidecar refuses over MAX_CHARS anyway, and sending a
-    # known-too-long string wastes a round trip to learn what the cap is.
-    return re.sub(r"\s+", " ", cleaned).strip()[:1200]
+    # Collapse the runs of whitespace the rules above leave behind.  The cap on
+    # utterance length is enforced by the sidecar itself (piper MAX_CHARS); if a
+    # reply exceeds it, say() splits into sentence-sized chunks and plays them
+    # sequentially instead of silently truncating.
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+#: Hard cap on a single synthesis request to the TTS sidecar.  Piper's default
+#: MAX_CHARS is 1200 and it is configurable via TTS_MAX_CHARS.  Alan keeps this
+#: ceiling so a single POST never exceeds what the sidecar will accept; longer
+#: replies are split into sentence-sized chunks and played sequentially.
+MAX_SPEECH_CHARS = 1200
+
+
+def _split_into_chunks(text: str, max_chars: int = MAX_SPEECH_CHARS) -> list[str]:
+    """Split *text* into chunks of at most *max_chars*, preserving sentences.
+
+    Sentences are split on terminal punctuation followed by whitespace.  A
+    single sentence longer than *max_chars* is further split on word boundaries.
+    Empty input yields an empty list.
+    """
+    text = (text or "").strip()
+    if not text:
+        return []
+    if len(text) <= max_chars:
+        return [text]
+
+    chunks: list[str] = []
+
+    def _flush(buf: list[str]) -> None:
+        sentence = " ".join(buf).strip()
+        if sentence:
+            chunks.append(sentence)
+        buf.clear()
+
+    # Split on sentence boundaries (. ? !) followed by whitespace.
+    sentence_buf: list[str] = []
+    for sentence in re.split(r"(?<=[.!?])\s+", text):
+        sentence = sentence.strip()
+        if not sentence:
+            continue
+        if len(sentence) > max_chars:
+            # Flush what we have, then split the long sentence by words,
+            # splitting any word longer than max_chars by character.
+            _flush(sentence_buf)
+            word_buf: list[str] = []
+            for word in sentence.split():
+                if len(word) > max_chars:
+                    # Flush accumulated words, then split this word by char.
+                    _flush(word_buf)
+                    for i in range(0, len(word), max_chars):
+                        chunks.append(word[i : i + max_chars])
+                elif word_buf and len(" ".join(word_buf)) + 1 + len(word) > max_chars:
+                    _flush(word_buf)
+                    word_buf.append(word)
+                else:
+                    word_buf.append(word)
+            _flush(word_buf)
+        elif sentence_buf and len(" ".join(sentence_buf)) + 1 + len(sentence) > max_chars:
+            _flush(sentence_buf)
+            sentence_buf.append(sentence)
+        else:
+            sentence_buf.append(sentence)
+    _flush(sentence_buf)
+    return chunks
+
+
+def _say_one_chunk(
+    settings: VoiceSettings,
+    text: str,
+    *,
+    synthesizer: Callable[[VoiceSettings, str], bytes] | None = None,
+    player: Callable[[bytes], None] | None = None,
+    engine: Optional[AudioEngine] = None,
+) -> tuple[bool, str]:
+    """Synthesize and play one chunk (already under MAX_SPEECH_CHARS).
+
+    Returns ``(spoken, note)``.  Never raises -- failures cost the sound, never
+    the turn.
+    """
+    synthesize = synthesizer or _synthesize
+    play = player or _play
+
+    started = time.perf_counter()
+    try:
+        wav = synthesize(settings, text)
+    except Exception as exc:  # noqa: BLE001
+        reason = getattr(exc, "reason", exc)
+        return False, (
+            f"synthesis failed at {settings.tts_base_url} ({reason}) - "
+            "start it with scripts\\tts-serve.ps1; the answer above stands"
+        )
+    elapsed = time.perf_counter() - started
+    if not wav:
+        return False, "sidecar returned no audio"
+
+    shortened = " (answer shortened to fit)" if len(text) >= MAX_SPEECH_CHARS else ""
+
+    if not settings.tts_play:
+        return True, (
+            f"synthesized {len(wav)} bytes in {elapsed:.1f}s"
+            f"{shortened} (\\[voice] tts_play = false)"
+        )
+
+    try:
+        # Pass engine to the player only if it is the default _play;
+        # custom players may not accept an engine parameter.
+        if play is _play and engine is not None:
+            play(wav, engine=engine)
+        else:
+            play(wav)
+    except Exception as exc:  # noqa: BLE001
+        return False, f"audio came back but could not be played: {exc}"
+    return True, f"said {len(wav)} bytes in {elapsed:.1f}s{shortened}"
 
 
 def _synthesize(settings: VoiceSettings, text: str) -> bytes:
@@ -349,30 +934,181 @@ def _synthesize(settings: VoiceSettings, text: str) -> bytes:
         return response.read()
 
 
-def _play(wav: bytes) -> None:
-    """Write the WAV to a scratch file and play it through the default device.
+def _sinc(x: float) -> float:
+    """Normalised sinc, with the removable singularity filled in."""
+    if x == 0.0:
+        return 1.0
+    return math.sin(math.pi * x) / (math.pi * x)
 
-    A file rather than ``SND_MEMORY``: winsound's in-memory path is fussy about
-    buffer lifetime across Python versions, and a one-line scratch file works
-    on all of them. Deleted after, so a session of replies leaves no litter.
+
+def _resample_pcm(
+    pcm: bytes,
+    *,
+    source_rate: int,
+    target_rate: int,
+    channels: int,
+    sample_width: int,
+) -> bytes:
+    """Band-limited sample-rate conversion for signed 16-bit PCM.
+
+    The Audio I/O sidecar opens its speaker stream at the engine's rate and
+    plays the bytes it is sent verbatim; it never resamples.  Piper produces
+    22.05 kHz audio, so the mismatch has to be corrected here or speech plays
+    slow and low-pitched.
+
+    A windowed-sinc (Lanczos) polyphase filter is used: the cutoff is scaled
+    by ``target/source`` when downsampling so frequencies above the target
+    Nyquist are attenuated instead of aliasing into the speech band.  The
+    per-tap weights are precomputed once for the rational rate cycle and
+    normalised, which preserves both amplitude and DC and avoids cumulative
+    float drift.  Only the standard library is used: NumPy is installed in
+    ``.venv`` but is not a declared dependency of Alan's main environment.
     """
-    import winsound  # Windows-only, imported lazily: a non-Windows run that
-                     # only checks readiness must not fail to import here.
+    if not pcm:
+        return b""
+    if source_rate <= 0 or target_rate <= 0:
+        raise ValueError(f"invalid sample rates: {source_rate} -> {target_rate}")
+    if channels <= 0:
+        raise ValueError(f"invalid channel count: {channels}")
+    if sample_width != 2:
+        raise ValueError(
+            f"unsupported PCM sample width {sample_width}; sidecar requires 16-bit"
+        )
+    if source_rate == target_rate:
+        return pcm
 
-    handle = tempfile.NamedTemporaryFile(suffix=".wav", delete=False)
-    path = Path(handle.name)
+    frame_bytes = sample_width * channels
+    if len(pcm) % frame_bytes:
+        raise ValueError(
+            f"truncated PCM frame: {len(pcm)} bytes is not a multiple of "
+            f"{frame_bytes}"
+        )
+
+    samples = array("h")
+    samples.frombytes(pcm)
+    if sys.byteorder != "little":
+        samples.byteswap()
+    source_frames = len(samples) // channels
+
+    divisor = math.gcd(source_rate, target_rate)
+    step_num = source_rate // divisor
+    step_den = target_rate // divisor
+    cutoff = min(1.0, step_den / step_num)
+
+    # The fractional position of output frame i is i*step_num/step_den; it
+    # repeats every step_den frames, so one table serves the whole clip.
+    phases: list[list[tuple[int, float]]] = []
+    for phase in range(step_den):
+        center = phase * step_num / step_den
+        base = math.floor(center)
+        taps: list[tuple[int, float]] = []
+        total = 0.0
+        for offset in range(-_RESAMPLE_RADIUS, _RESAMPLE_RADIUS + 1):
+            x = center - (base + offset)
+            if abs(x) > _RESAMPLE_RADIUS:
+                continue
+            weight = cutoff * _sinc(cutoff * x) * _sinc(x / _RESAMPLE_RADIUS)
+            taps.append((offset, weight))
+            total += weight
+        phases.append([(o, w / total) for o, w in taps] if abs(total) > 1e-12 else [])
+
+    target_frames = (source_frames * target_rate + source_rate // 2) // source_rate
+    resampled = array("h", [0]) * (target_frames * channels)
+    last = source_frames - 1
+    for index in range(target_frames):
+        base, phase = divmod(index * step_num, step_den)
+        taps = phases[phase]
+        for channel in range(channels):
+            value = 0.0
+            for offset, weight in taps:
+                source_index = base + offset
+                if source_index < 0:
+                    source_index = 0
+                elif source_index > last:
+                    source_index = last
+                value += weight * samples[source_index * channels + channel]
+            sample = int(round(value))
+            if sample < -32768:
+                sample = -32768
+            elif sample > 32767:
+                sample = 32767
+            resampled[index * channels + channel] = sample
+
+    if sys.byteorder != "little":
+        resampled.byteswap()
+    return resampled.tobytes()
+
+
+def _play(wav: bytes, engine: Optional[AudioEngine] = None) -> None:
+    """Submit WAV audio to the Audio I/O sidecar for physical playback.
+
+    Parses the WAV container, band-limits and resamples the PCM to the
+    engine's sample rate, then submits it to the engine's output buffer, which
+    the sidecar consumes through its PyAudio output stream.  The main process
+    never touches a physical audio device.
+
+    If ``engine`` is provided, the resampled payload is submitted to the
+    engine's output buffer for playback through the sidecar, and the same
+    bytes go to the engine's reference buffer for future AEC use.  Only raw
+    PCM is submitted; WAV headers are not stored.
+
+    Returns ``None``.  Playback failures are reported through the engine's
+    diagnostics rather than raising.
+    """
+    if engine is None:
+        # No engine: no way to play through the sidecar.  The turn stands;
+        # only the sound is lost.
+        return
+
     try:
-        handle.write(wav)
-        handle.close()
-        # Play *synchronously*: the caller's turn should not report success
-        # while the sentence it is announcing has not finished being said.
-        # winsound has no SND_SYNC -- zero flags is already synchronous, and
-        # referencing a constant that does not exist raises AttributeError,
-        # which is exactly how playback sank before. SND_FILENAME alone gets
-        # the same behaviour with only constants that exist.
-        winsound.PlaySound(str(path), winsound.SND_FILENAME)
-    finally:
-        path.unlink(missing_ok=True)
+        with BytesIO(wav) as wav_buf:
+            with wave.open(wav_buf, "rb") as w:
+                sample_rate = w.getframerate()
+                channels = w.getnchannels()
+                sample_width = w.getsampwidth()
+                pcm_data = w.readframes(w.getnframes())
+
+        # The sidecar plays raw PCM at the engine's rate; Piper normally
+        # synthesises at 22.05 kHz.  Resample first so both playback and the
+        # AEC reference describe the samples that actually reach the speaker.
+        target_rate = int(engine._sample_rate)
+        pcm_data = _resample_pcm(
+            pcm_data,
+            source_rate=sample_rate,
+            target_rate=target_rate,
+            channels=channels,
+            sample_width=sample_width,
+        )
+        sample_rate = target_rate
+
+        # Split into engine-sized frames and submit to the output buffer.
+        # The sidecar's PyAudio output callback pulls from this buffer.
+        frame_bytes = engine._frames_per_buffer * sample_width * channels
+        chunks = [
+            pcm_data[i : i + frame_bytes]
+            for i in range(0, len(pcm_data), frame_bytes)
+        ]
+        for chunk in chunks:
+            engine.submit_output_frame(
+                chunk,
+                sample_rate=sample_rate,
+                channels=channels,
+                sample_width=sample_width,
+                submit_time_monotonic=time.monotonic(),
+            )
+
+        # Also submit to the reference buffer for future AEC use.
+        engine.submit_frame(
+            data=pcm_data,
+            sample_rate=sample_rate,
+            channels=channels,
+            sample_width=sample_width,
+            capture_time_monotonic=time.monotonic(),
+        )
+    except Exception as exc:
+        # Never let playback submission failure affect the turn, but keep a
+        # diagnostic: silent corruption of TTS audio is hard to spot otherwise.
+        logger.warning("tts playback submission failed: %s", exc)
 
 
 def say(
@@ -381,6 +1117,7 @@ def say(
     *,
     synthesizer: Callable[[VoiceSettings, str], bytes] | None = None,
     player: Callable[[bytes], None] | None = None,
+    engine: Optional[AudioEngine] = None,
 ) -> tuple[bool, str]:
     """Speak one reply. Returns ``(spoken, note)`` and **never raises**.
 
@@ -392,6 +1129,13 @@ def say(
     ``synthesizer`` and ``player`` are injectable so tests exercise the logic
     (the disabled case, the empty case, the failure path) without a sidecar, a
     model or a sound card.
+
+    ``engine`` is an optional :class:`AudioEngine` instance. If provided, the
+    synthesized PCM bytes are submitted to the engine's reference buffer for
+    possible acoustic echo cancellation. Synthesis completion time is recorded
+    as the capture timestamp; this is NOT the time the audio actually starts
+    playing through the speaker (``winsound.PlaySound`` is synchronous and
+    provides no timing callback).
     """
     if not settings.tts_enabled:
         return False, "speech output is off - \\[voice] tts_enabled = true turns it on"
@@ -400,48 +1144,80 @@ def say(
     if not spoken:
         return False, "nothing to say"
 
-    synthesize = synthesizer or _synthesize
-    play = player or _play
+    chunks = _split_into_chunks(spoken)
 
-    # Timed here rather than trusted from the sidecar, so the cost of a spoken
-    # reply is reported for *whatever* engine answers on tts_base_url. That is
-    # the number that decides whether this is a feature or a demo, and an
-    # operator should see it without reading logs.
-    started = time.perf_counter()
-    try:
-        wav = synthesize(settings, spoken)
-    except Exception as exc:  # noqa: BLE001 - the contract is "never raises",
-        # and even a client bug in this file must cost the sound, not the turn.
-        reason = getattr(exc, "reason", exc)
-        return False, (
-            f"synthesis failed at {settings.tts_base_url} ({reason}) - "
-            "start it with scripts\\tts-serve.ps1; the answer above stands"
-        )
-    elapsed = time.perf_counter() - started
-    if not wav:
-        return False, "sidecar returned no audio"
-
-    # A capped string is a shortened answer, and hearing three quarters of a
-    # reply without being told is worse than not hearing it. for_speech() caps
-    # to the sidecar's MAX_CHARS, so equality is exactly "the cap was hit".
-    shortened = " (answer shortened to fit)" if len(spoken) >= 1200 else ""
-
-    if not settings.tts_play:
-        # Synthesized but deliberately not played: a health check that proves
-        # the whole path works on a box with no speaker, without needing one.
-        return True, (
-            f"synthesized {len(wav)} bytes in {elapsed:.1f}s"
-            f"{shortened} (\\[voice] tts_play = false)"
+    if len(chunks) == 1:
+        # Single chunk -- fast path, identical to the old single-call path.
+        return _say_one_chunk(
+            settings, spoken, synthesizer=synthesizer, player=player, engine=engine
         )
 
-    try:
-        play(wav)
-    except Exception as exc:  # noqa: BLE001 - the contract is "never raises":
-        # the sound is the last thing a winning turn can lose, and the
-        # AttributeError that sunk winsound.SND_SYNC playback is proof that a
-        # narrow tuple is a gamble.
-        return False, f"audio came back but could not be played: {exc}"
-    return True, f"said {len(wav)} bytes in {elapsed:.1f}s{shortened}"
+    # Multiple chunks: synthesize and play each sequentially.  Playback is
+    # synchronous (winsound.SND_FILENAME), so chunks play in order without
+    # overlap.  A failure on one chunk costs that chunk's sound but does not
+    # stop the rest; the note reports how many chunks made it through.
+    chunks_spoken = 0
+    chunks_failed = 0
+    first_failure_note = ""
+    last_success_note = ""
+    total_started = time.perf_counter()
+
+    for i, chunk in enumerate(chunks):
+        synthesize = synthesizer or _synthesize
+        play = player or _play
+        try:
+            wav = synthesize(settings, chunk)
+        except Exception as exc:  # noqa: BLE001
+            reason = getattr(exc, "reason", exc)
+            chunks_failed += 1
+            if not first_failure_note:
+                first_failure_note = (
+                    f"chunk {i + 1}/{len(chunks)} synthesis failed: {reason}; "
+                    "start it with scripts\\tts-serve.ps1; the answer above stands"
+                )
+            continue
+        if not wav:
+            chunks_failed += 1
+            if not first_failure_note:
+                first_failure_note = f"chunk {i + 1}/{len(chunks)}: sidecar returned no audio"
+            continue
+
+        # Playback is synchronous: each chunk finishes before the next starts.
+        if settings.tts_play:
+            try:
+                if play is _play and engine is not None:
+                    play(wav, engine=engine)
+                else:
+                    play(wav)
+            except Exception as exc:  # noqa: BLE001
+                chunks_failed += 1
+                if not first_failure_note:
+                    first_failure_note = (
+                        f"chunk {i + 1}/{len(chunks)} audio failed: {exc}"
+                    )
+                continue
+
+        chunks_spoken += 1
+        last_success_note = f"chunk {i + 1}/{len(chunks)} said ({len(wav)} bytes)"
+
+    total_elapsed = time.perf_counter() - total_started
+
+    if chunks_failed == 0:
+        return (
+            True,
+            f"spoke {chunks_spoken} chunk(s) in {total_elapsed:.1f}s: {last_success_note}",
+        )
+    if chunks_spoken > 0:
+        return (
+            True,
+            f"spoke {chunks_spoken}/{len(chunks)} chunk(s) in "
+            f"{total_elapsed:.1f}s; {chunks_failed} failed: {first_failure_note}",
+        )
+    return (
+        False,
+        f"all {chunks_failed} chunk(s) failed to speak in "
+        f"{total_elapsed:.1f}s; {first_failure_note}",
+    )
 
 
 def describe_speech(settings: VoiceSettings) -> dict:

@@ -8,6 +8,7 @@ external library.
 
 from __future__ import annotations
 
+import re
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -24,6 +25,28 @@ def new_id(prefix: str = "") -> str:
     """Short unique id, optionally prefixed (``mem_3f9a...``)."""
     raw = uuid.uuid4().hex[:12]
     return f"{prefix}{raw}" if prefix else raw
+
+
+#: Explicit "no tools" requests. Kept in one place so the chat boundary, the
+#: planner and the deterministic provider shortcuts agree on what the user
+#: forbade. A negation must stay in the same clause as the tool word.
+_TOOLS_FORBIDDEN = re.compile(
+    r"\b(?:do\s+not|don't|never)\b[^.?!\n]{0,60}?\b(?:use|invoke|call|run)\b"
+    r"[^.?!\n]{0,24}\b(?:any\s+)?(?:tools?|capabilit(?:y|ies))\b"
+    r"|\bno\s+tools?\b"
+    r"|\bwithout\s+(?:using\s+)?(?:any\s+)?tools?\b",
+    re.I,
+)
+
+
+def tools_disallowed(text: str) -> bool:
+    """Whether the request explicitly forbids tool use for this turn.
+
+    This is a hard constraint, not a hint: deterministic shortcuts (provider
+    inventory, provider setup) and planned tools must all stay silent when it
+    is set. Ordinary conversation is unaffected.
+    """
+    return bool(_TOOLS_FORBIDDEN.search(text or ""))
 
 
 class RiskLevel(IntEnum):
@@ -359,12 +382,31 @@ def redact(text: str) -> str:
         r"\1: ***",
         out,
     )
-    # key-shaped tokens (sk-..., ghp_..., AKIA...)
+    # A named credential with an explicit separator. This catches "api key:
+    # <value>" style errors that do not carry a vendor prefix.
     out = re.sub(
-        r"\b(sk-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{12,}"
+        r"(?i)\b(api[_ -]?key|access[_ -]?token|secret|bearer)\b"
+        r"(\s*(?:is|was|:|=)\s*)(['\"]?)([A-Za-z0-9._~+/-]{12,})\3",
+        r"\1\2\3***\3",
+        out,
+    )
+    # key-shaped tokens (sk-..., ghp_..., AKIA...). Keep this list aligned with
+    # desktop.credentials._API_KEY_PATTERNS: every shape the setup detector can
+    # recognise must also be masked before it reaches a prompt, a log or chat.
+    out = re.sub(
+        r"\b(sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{20,}"
+        r"|AKIA[0-9A-Z]{12,}"
         r"|gsk_[A-Za-z0-9]{16,}"      # groq
         r"|sk-or-v1-[A-Za-z0-9]{16,}"  # openrouter
-        r"|xai-[A-Za-z0-9]{16,})"      # xai
+        r"|xai-[A-Za-z0-9]{16,}"      # xai
+        r"|nvapi-[A-Za-z0-9_-]{16,}"  # nvidia
+        r"|hf_[A-Za-z0-9]{16,}"       # hugging face
+        r"|tvly-[A-Za-z0-9_-]{16,}"   # tavily
+        r"|jina_[A-Za-z0-9]{16,}"     # jina
+        r"|pplx-[A-Za-z0-9]{16,}"     # perplexity
+        r"|csk-[A-Za-z0-9]{16,}"      # custom
+        r"|AIza[A-Za-z0-9_-]{30,}"    # google
+        r"|xox[baprs]-[A-Za-z0-9-]{16,})"  # slack
         r"\b",
         "***",
         out,

@@ -31,6 +31,7 @@ from alan.core.events import EventBus, Events
 from alan.interfaces.memory import MemoryProvider
 from alan.interfaces.types import MemoryItem, MemoryLevel, MemoryType, utcnow
 from alan.memory.observer import MemoryObserver
+from alan.memory.access import MemoryAccessContext
 from alan.memory.providers.local_store import LocalMemory, derive_kind
 
 
@@ -89,6 +90,7 @@ class LocalMemoryContractTest(unittest.TestCase):
     def setUp(self) -> None:
         self.root = _tmp()
         self.mem = LocalMemory(self.root, embedder=None)
+        self.ctx = MemoryAccessContext(administrative=True)
 
     def tearDown(self) -> None:
         self.mem.close()
@@ -112,61 +114,61 @@ class LocalMemoryContractTest(unittest.TestCase):
         self.assertIn("checked on first search", reason)
 
     def test_remember_and_search(self) -> None:
-        self.mem.remember(MemoryItem(content="User prefers dark mode"))
-        hits = self.mem.search("dark mode preference")
+        self.mem.remember(MemoryItem(content="User prefers dark mode"), context=self.ctx)
+        hits = self.mem.search("dark mode preference", context=self.ctx)
         self.assertEqual(len(hits), 1)
         self.assertIn("dark mode", hits[0].content)
 
     def test_blank_content_is_not_stored(self) -> None:
-        item = self.mem.remember(MemoryItem(content="   "))
+        item = self.mem.remember(MemoryItem(content="   "), context=self.ctx)
         self.assertEqual(item.content, "   ")
         self.assertEqual(self.mem.stats()["total"], 0)
 
     def test_retrieve_returns_the_item_and_freshness(self) -> None:
-        written = self.mem.remember(MemoryItem(content="deploy is scripts\\deploy.ps1"))
-        found = self.mem.retrieve(written.id)
+        written = self.mem.remember(MemoryItem(content="deploy is scripts\\deploy.ps1"), context=self.ctx)
+        found = self.mem.retrieve(written.id, context=self.ctx)
         self.assertIsNotNone(found)
         self.assertEqual(found.content, written.content)
 
     def test_retrieve_unknown_is_none(self) -> None:
-        self.assertIsNone(self.mem.retrieve("mem_nope"))
+        self.assertIsNone(self.mem.retrieve("mem_nope", context=self.ctx))
 
     def test_update_replaces_and_keeps_the_id(self) -> None:
-        written = self.mem.remember(MemoryItem(content="old text"))
-        ok = self.mem.update(written.id, MemoryItem(content="new text"))
+        written = self.mem.remember(MemoryItem(content="old text"), context=self.ctx)
+        ok = self.mem.update(written.id, MemoryItem(content="new text"), context=self.ctx)
         self.assertTrue(ok)
-        self.assertEqual(self.mem.retrieve(written.id).content, "new text")
+        self.assertEqual(self.mem.retrieve(written.id, context=self.ctx).content, "new text")
         self.assertEqual(self.mem.stats()["total"], 1)
 
     def test_update_unknown_id_is_false(self) -> None:
-        self.assertFalse(self.mem.update("mem_missing", MemoryItem(content="x")))
+        self.assertFalse(self.mem.update("mem_missing", MemoryItem(content="x"), context=self.ctx))
 
     def test_forget_one_and_forget_everything(self) -> None:
-        a = self.mem.remember(MemoryItem(content="alpha"))
-        self.mem.remember(MemoryItem(content="beta"))
-        self.assertEqual(self.mem.forget(a.id), 1)
+        a = self.mem.remember(MemoryItem(content="alpha"), context=self.ctx)
+        self.mem.remember(MemoryItem(content="beta"), context=self.ctx)
+        self.assertEqual(self.mem.forget(a.id, context=self.ctx), 1)
         self.assertEqual(self.mem.stats()["total"], 1)
-        self.assertEqual(self.mem.forget(), 0, "forget(None) must not wipe the store")
-        self.assertEqual(self.mem.forget(everything=True), 1)
+        self.assertEqual(self.mem.forget(context=self.ctx), 0, "forget(None) must not wipe the store")
+        self.assertEqual(self.mem.forget(everything=True, context=self.ctx), 1)
         self.assertEqual(self.mem.stats()["total"], 0)
 
     def test_summarize_groups_by_level(self) -> None:
         self.mem.remember(
             MemoryItem(content="prefers metric", level=MemoryLevel.L4_USER)
-        )
+        , context=self.ctx)
         self.mem.remember(
             MemoryItem(content="ran tests", level=MemoryLevel.L2_SESSION,
                        type=MemoryType.EPISODE)
-        )
-        summary = self.mem.summarize("metric")
+        , context=self.ctx)
+        summary = self.mem.summarize("metric", context=self.ctx)
         self.assertIn("prefers metric", summary)
 
     def test_promote_moves_to_user_scope(self) -> None:
         item = self.mem.remember(
             MemoryItem(content="temp note", level=MemoryLevel.L2_SESSION,
                        type=MemoryType.EPISODE)
-        )
-        promoted = self.mem.promote_to_long_term(item)
+        , context=self.ctx)
+        promoted = self.mem.promote_to_long_term(item, context=self.ctx)
         self.assertEqual(promoted.level, MemoryLevel.L4_USER)
         self.assertEqual(promoted.type, MemoryType.FACT)
 
@@ -178,24 +180,24 @@ class LocalMemoryContractTest(unittest.TestCase):
         self.mem.remember(
             MemoryItem(content="ephemeral detail",
                        expires=utcnow() - timedelta(seconds=1))
-        )
-        self.assertEqual(self.mem.search("ephemeral detail"), [])
+        , context=self.ctx)
+        self.assertEqual(self.mem.search("ephemeral detail", context=self.ctx), [])
 
     def test_min_confidence_filters(self) -> None:
-        self.mem.remember(MemoryItem(content="uncertain guess", confidence=0.2))
+        self.mem.remember(MemoryItem(content="uncertain guess", confidence=0.2), context=self.ctx)
         self.assertEqual(
-            self.mem.search("uncertain guess", min_confidence=0.5), []
+            self.mem.search("uncertain guess", min_confidence=0.5, context=self.ctx), []
         )
-        self.assertEqual(len(self.mem.search("uncertain guess")), 1)
+        self.assertEqual(len(self.mem.search("uncertain guess", context=self.ctx)), 1)
 
     def test_level_filter(self) -> None:
         self.mem.remember(
             MemoryItem(content="durable fact", level=MemoryLevel.L4_USER)
-        )
+        , context=self.ctx)
         self.mem.remember(
             MemoryItem(content="session step", level=MemoryLevel.L2_SESSION)
-        )
-        hits = self.mem.search("durable session", levels=[MemoryLevel.L4_USER])
+        , context=self.ctx)
+        hits = self.mem.search("durable session", levels=[MemoryLevel.L4_USER], context=self.ctx)
         self.assertEqual([h.content for h in hits], ["durable fact"])
 
 
@@ -204,6 +206,7 @@ class LocalMemoryPersistenceTest(unittest.TestCase):
 
     def setUp(self) -> None:
         self.root = _tmp()
+        self.ctx = MemoryAccessContext(administrative=True)
 
     def tearDown(self) -> None:
         shutil.rmtree(self.root, ignore_errors=True)
@@ -211,12 +214,12 @@ class LocalMemoryPersistenceTest(unittest.TestCase):
     def test_items_survive_a_new_instance(self) -> None:
         first = LocalMemory(self.root, embedder=None)
         first.remember(MemoryItem(content="server lives in Frankfurt",
-                                  level=MemoryLevel.L4_USER))
+                                  level=MemoryLevel.L4_USER), context=self.ctx)
         first.close()
 
         second = LocalMemory(self.root, embedder=None)
         try:
-            hits = second.search("where is the server")
+            hits = second.search("where is the server", context=self.ctx)
             self.assertEqual(len(hits), 1)
             self.assertEqual(second.stats()["total"], 1)
         finally:
@@ -226,7 +229,7 @@ class LocalMemoryPersistenceTest(unittest.TestCase):
         a = LocalMemory(self.root, embedder=None)
         b = LocalMemory(self.root, embedder=None)
         try:
-            a.remember(MemoryItem(content="written by a"))
+            a.remember(MemoryItem(content="written by a"), context=self.ctx)
             self.assertEqual(b.stats()["total"], 1)
         finally:
             a.close()
@@ -252,8 +255,8 @@ class LocalMemoryPersistenceTest(unittest.TestCase):
                     content=text,
                     level=MemoryLevel.L4_USER,
                     timestamp=utcnow().replace(microsecond=n),
-                ))
-            listed = store.items()
+                ), context=self.ctx)
+            listed = store.items(context=self.ctx)
             self.assertEqual([i.content for i in listed],
                              ["first written", "second written",
                               "third written"])
@@ -267,12 +270,12 @@ class LocalMemoryPersistenceTest(unittest.TestCase):
         store = LocalMemory(self.root, embedder=None)
         try:
             store.remember(MemoryItem(content="a durable fact",
-                                      level=MemoryLevel.L4_USER))
+                                      level=MemoryLevel.L4_USER), context=self.ctx)
             store.remember(MemoryItem(content="a tool episode",
                                       level=MemoryLevel.L2_SESSION,
                                       type=MemoryType.EPISODE,
-                                      session_id="s1"))
-            self.assertEqual(len(store.items()), 2)
+                                      session_id="s1"), context=self.ctx)
+            self.assertEqual(len(store.items(context=self.ctx)), 2)
         finally:
             store.close()
 
@@ -280,6 +283,7 @@ class LocalMemoryPersistenceTest(unittest.TestCase):
 class LocalMemoryRetrievalTest(unittest.TestCase):
     def setUp(self) -> None:
         self.root = _tmp()
+        self.ctx = MemoryAccessContext(administrative=True)
 
     def tearDown(self) -> None:
         shutil.rmtree(self.root, ignore_errors=True)
@@ -292,12 +296,12 @@ class LocalMemoryRetrievalTest(unittest.TestCase):
         mem = self._store()
         try:
             for i in range(300):
-                mem.remember(MemoryItem(content=f"note {i} about topic {i % 7}"))
+                mem.remember(MemoryItem(content=f"note {i} about topic {i % 7}"), context=self.ctx)
             # warm any one-off work, then measure a real query
-            mem.search("topic 3")
+            mem.search("topic 3", context=self.ctx)
             started = time.perf_counter()
             for _ in range(5):
-                mem.search("topic 3 about note")
+                mem.search("topic 3 about note", context=self.ctx)
             elapsed = (time.perf_counter() - started) / 5
             self.assertLess(elapsed, 0.25, f"search took {elapsed:.3f}s")
         finally:
@@ -307,9 +311,9 @@ class LocalMemoryRetrievalTest(unittest.TestCase):
         """No embedder means no socket is ever opened to reach a result."""
         mem = self._store()
         try:
-            mem.remember(MemoryItem(content="the deploy key lives in secrets"))
+            mem.remember(MemoryItem(content="the deploy key lives in secrets"), context=self.ctx)
             started = time.perf_counter()
-            block = mem.context_block("where is the deploy key")
+            block = mem.context_block("where is the deploy key", context=self.ctx)
             elapsed = time.perf_counter() - started
             self.assertIn("deploy key", block)
             self.assertLess(elapsed, 0.2, f"context_block took {elapsed:.3f}s")
@@ -322,7 +326,7 @@ class LocalMemoryRetrievalTest(unittest.TestCase):
         try:
             for _ in range(3):
                 mem.remember(MemoryItem(content="searched quantum battery",
-                                        session_id="s1"))
+                                        session_id="s1"), context=self.ctx)
             self.assertEqual(mem.stats()["total"], 1)
         finally:
             mem.close()
@@ -331,8 +335,8 @@ class LocalMemoryRetrievalTest(unittest.TestCase):
         """Dedupe is scoped: two sessions asking the same thing is history."""
         mem = self._store()
         try:
-            mem.remember(MemoryItem(content="ran the tests", session_id="s1"))
-            mem.remember(MemoryItem(content="ran the tests", session_id="s2"))
+            mem.remember(MemoryItem(content="ran the tests", session_id="s1"), context=self.ctx)
+            mem.remember(MemoryItem(content="ran the tests", session_id="s2"), context=self.ctx)
             self.assertEqual(mem.stats()["total"], 2)
         finally:
             mem.close()
@@ -340,8 +344,8 @@ class LocalMemoryRetrievalTest(unittest.TestCase):
     def test_stopwords_alone_do_not_raise(self) -> None:
         mem = self._store()
         try:
-            mem.remember(MemoryItem(content="anything at all"))
-            self.assertEqual(mem.search("what is it"), [])
+            mem.remember(MemoryItem(content="anything at all"), context=self.ctx)
+            self.assertEqual(mem.search("what is it", context=self.ctx), [])
         finally:
             mem.close()
 
@@ -350,6 +354,7 @@ class LocalMemorySessionTest(unittest.TestCase):
     def setUp(self) -> None:
         self.root = _tmp()
         self.mem = LocalMemory(self.root, embedder=None)
+        self.ctx = MemoryAccessContext(administrative=True)
 
     def tearDown(self) -> None:
         self.mem.close()
@@ -365,13 +370,13 @@ class LocalMemorySessionTest(unittest.TestCase):
         """
         self.mem.remember(MemoryItem(content="ran the build twice",
                                      session_id="s1",
-                                     level=MemoryLevel.L2_SESSION))
+                                     level=MemoryLevel.L2_SESSION), context=self.ctx)
         self.mem.remember(MemoryItem(content="ran the build last week",
                                      session_id="s0",
-                                     level=MemoryLevel.L2_SESSION))
+                                     level=MemoryLevel.L2_SESSION), context=self.ctx)
         self.mem.remember(MemoryItem(content="the build command is npm run build",
-                                     level=MemoryLevel.L4_USER))
-        hits = self.mem.search("run the build", top_k=3, session_id="s1")
+                                     level=MemoryLevel.L4_USER), context=self.ctx)
+        hits = self.mem.search("run the build", top_k=3, session_id="s1", context=self.ctx)
         contents = [h.content for h in hits]
         self.assertEqual(len(hits), 3, "nothing may be dropped by the hint")
         self.assertIn("the build command is npm run build", contents,
@@ -389,10 +394,10 @@ class LocalMemorySessionTest(unittest.TestCase):
         """It must not let a weak same-session match beat a strong one."""
         self.mem.remember(MemoryItem(content="build",
                                      session_id="s1",
-                                     level=MemoryLevel.L2_SESSION))
+                                     level=MemoryLevel.L2_SESSION), context=self.ctx)
         self.mem.remember(MemoryItem(content="how to run the build pipeline",
-                                     level=MemoryLevel.L4_USER))
-        hits = self.mem.search("run the build pipeline", top_k=2, session_id="s1")
+                                     level=MemoryLevel.L4_USER), context=self.ctx)
+        hits = self.mem.search("run the build pipeline", top_k=2, session_id="s1", context=self.ctx)
         self.assertEqual(hits[0].content, "how to run the build pipeline",
                          "lexical fit outranks the session boost")
 
@@ -416,18 +421,18 @@ class LocalMemorySessionTest(unittest.TestCase):
             content="filesystem.list(path=C:\\tmp\\older) failed: PermissionError",
             level=MemoryLevel.L2_SESSION, type=MemoryType.EPISODE,
             session_id="older", importance=0.7,
-        ))
+        ), context=self.ctx)
         self.mem.remember(MemoryItem(
             content="Ran filesystem.list(path=D:\\data\\current) -> budget-q4.md",
             level=MemoryLevel.L2_SESSION, type=MemoryType.EPISODE,
             session_id="current", importance=0.45,
-        ))
+        ), context=self.ctx)
         hits = self.mem.search("what folder did you just list",
-                               top_k=2, session_id="current")
+                               top_k=2, session_id="current", context=self.ctx)
         self.assertIn("budget-q4.md", hits[0].content,
                       "precondition: search must already rank this session first")
         block = self.mem.context_block("what folder did you just list",
-                                       top_k=2, session_id="current")
+                                       top_k=2, session_id="current", context=self.ctx)
         lines = [ln.strip()[3:] for ln in block.splitlines()
                  if ln.strip().startswith("- ")]
         self.assertEqual(len(lines), 2, "the older item must still be present")
@@ -435,44 +440,44 @@ class LocalMemorySessionTest(unittest.TestCase):
                       f"the block must not re-sort away from search, got: {lines}")
 
     def test_without_a_session_hint_ordering_is_pure_relevance(self) -> None:
-        self.mem.remember(MemoryItem(content="ran the build", session_id="s1"))
-        self.mem.remember(MemoryItem(content="ran the build", session_id="s2"))
-        hits = self.mem.search("run the build", top_k=2)
+        self.mem.remember(MemoryItem(content="ran the build", session_id="s1"), context=self.ctx)
+        self.mem.remember(MemoryItem(content="ran the build", session_id="s2"), context=self.ctx)
+        hits = self.mem.search("run the build", top_k=2, context=self.ctx)
         self.assertEqual(len(hits), 2)
 
     def test_recent_lists_a_session_newest_first(self) -> None:
-        self.mem.remember(MemoryItem(content="first", session_id="s1"))
-        self.mem.remember(MemoryItem(content="second", session_id="s1"))
-        self.mem.remember(MemoryItem(content="other", session_id="s2"))
-        recent = self.mem.recent(session_id="s1")
+        self.mem.remember(MemoryItem(content="first", session_id="s1"), context=self.ctx)
+        self.mem.remember(MemoryItem(content="second", session_id="s1"), context=self.ctx)
+        self.mem.remember(MemoryItem(content="other", session_id="s2"), context=self.ctx)
+        recent = self.mem.recent(session_id="s1", context=self.ctx)
         self.assertEqual([r.content for r in recent], ["second", "first"])
 
     def test_recent_filters_by_kind(self) -> None:
         self.mem.remember(MemoryItem(content="ran web_search",
                                      session_id="s1",
                                      type=MemoryType.EPISODE,
-                                     source="tool:web_search"))
+                                     source="tool:web_search"), context=self.ctx)
         self.mem.remember(MemoryItem(content="prefers dark mode",
                                      level=MemoryLevel.L4_USER,
-                                     type=MemoryType.PREFERENCE))
-        tools = self.mem.recent(kind="tool")
+                                     type=MemoryType.PREFERENCE), context=self.ctx)
+        tools = self.mem.recent(kind="tool", context=self.ctx)
         self.assertEqual([t.content for t in tools], ["ran web_search"])
 
     def test_forget_session_keeps_durable_facts(self) -> None:
         """Forgetting what we did last Tuesday must not forget who the user is."""
         self.mem.remember(MemoryItem(content="ran the tests",
                                      session_id="s1",
-                                     level=MemoryLevel.L2_SESSION))
+                                     level=MemoryLevel.L2_SESSION), context=self.ctx)
         self.mem.remember(MemoryItem(content="user prefers metric units",
-                                     level=MemoryLevel.L4_USER))
-        removed = self.mem.forget_session("s1")
+                                     level=MemoryLevel.L4_USER), context=self.ctx)
+        removed = self.mem.forget_session("s1", context=self.ctx)
         self.assertEqual(removed, 1)
         self.assertEqual(self.mem.stats()["total"], 1)
-        self.assertTrue(self.mem.search("prefers metric units"))
+        self.assertTrue(self.mem.search("prefers metric units", context=self.ctx))
 
     def test_stats_counts_sessions_and_levels(self) -> None:
-        self.mem.remember(MemoryItem(content="a", session_id="s1"))
-        self.mem.remember(MemoryItem(content="b", session_id="s2"))
+        self.mem.remember(MemoryItem(content="a", session_id="s1"), context=self.ctx)
+        self.mem.remember(MemoryItem(content="b", session_id="s2"), context=self.ctx)
         stats = self.mem.stats()
         self.assertEqual(stats["sessions"], 2)
         self.assertEqual(stats["total"], 2)
@@ -484,6 +489,7 @@ class LocalMemoryVectorTest(unittest.TestCase):
 
     def setUp(self) -> None:
         self.root = _tmp()
+        self.ctx = MemoryAccessContext(administrative=True)
         # Fake embedders are consulted live here. The shared probe cache keys
         # on ``(base_url, model)``, so it would happily hand one fake's verdict
         # to another -- and a test run has no business writing throwaway keys
@@ -499,7 +505,7 @@ class LocalMemoryVectorTest(unittest.TestCase):
         embedder = _FakeEmbedder()
         mem = LocalMemory(self.root, embedder=embedder)
         try:
-            mem.remember(MemoryItem(content="the database password is rotated"))
+            mem.remember(MemoryItem(content="the database password is rotated"), context=self.ctx)
             deadline = time.time() + 5.0
             while time.time() < deadline and mem.stats()["embedded"] == 0:
                 time.sleep(0.05)
@@ -514,7 +520,7 @@ class LocalMemoryVectorTest(unittest.TestCase):
         mem = LocalMemory(self.root, embedder=embedder)
         try:
             started = time.perf_counter()
-            mem.remember(MemoryItem(content="slow to embed"))
+            mem.remember(MemoryItem(content="slow to embed"), context=self.ctx)
             elapsed = time.perf_counter() - started
             self.assertLess(elapsed, 0.5, f"remember blocked for {elapsed:.3f}s")
         finally:
@@ -524,8 +530,8 @@ class LocalMemoryVectorTest(unittest.TestCase):
         embedder = _FakeEmbedder(available=False)
         mem = LocalMemory(self.root, embedder=embedder)
         try:
-            mem.remember(MemoryItem(content="the answer is forty two"))
-            self.assertTrue(mem.search("what is the answer"),
+            mem.remember(MemoryItem(content="the answer is forty two"), context=self.ctx)
+            self.assertTrue(mem.search("what is the answer", context=self.ctx),
                             "lexical recall must survive an unavailable model")
             self.assertEqual(mem.stats()["embedded"], 0)
             self.assertFalse(mem.stats()["vectors"])
@@ -541,14 +547,14 @@ class LocalMemoryVectorTest(unittest.TestCase):
             # request, because a single network blip must not silence vectors
             # for the rest of the process.
             for i in range(30):
-                mem.remember(MemoryItem(content=f"failure case {i}"))
+                mem.remember(MemoryItem(content=f"failure case {i}"), context=self.ctx)
             deadline = time.time() + 5.0
             while time.time() < deadline and not mem._vectors_dead:
                 time.sleep(0.05)
             self.assertTrue(mem._vectors_dead,
                             "a broken embedder must not be retried forever")
             before = len(embedder.calls)
-            mem.remember(MemoryItem(content="after the embedder died"))
+            mem.remember(MemoryItem(content="after the embedder died"), context=self.ctx)
             time.sleep(0.3)
             self.assertEqual(len(embedder.calls), before,
                              "no further embed attempts once declared dead")
@@ -560,9 +566,9 @@ class LocalMemoryVectorTest(unittest.TestCase):
         embedder = _FakeEmbedder(delay=2.0)
         mem = LocalMemory(self.root, embedder=embedder, vector_budget_ms=80)
         try:
-            mem.remember(MemoryItem(content="quick fact about latency"))
+            mem.remember(MemoryItem(content="quick fact about latency"), context=self.ctx)
             started = time.perf_counter()
-            hits = mem.search("latency fact")
+            hits = mem.search("latency fact", context=self.ctx)
             elapsed = time.perf_counter() - started
             self.assertTrue(hits, "lexical results must still come back")
             self.assertLess(elapsed, 0.6, f"search waited {elapsed:.3f}s on the model")
@@ -586,7 +592,7 @@ class LocalMemoryVectorTest(unittest.TestCase):
         try:
             for store in (plain, vector):
                 for text in texts:
-                    store.remember(MemoryItem(content=text))
+                    store.remember(MemoryItem(content=text), context=self.ctx)
             # Embeddings are written by the background worker, so the rows are
             # genuinely vector-less for a moment. Searching before it finishes
             # would assert on the lexical-only path and prove nothing.
@@ -595,8 +601,8 @@ class LocalMemoryVectorTest(unittest.TestCase):
                 time.sleep(0.05)
             self.assertEqual(vector.stats()["embedded"], 2)
             query = "the quarterly numbers that quarter"
-            a = plain.search(query, top_k=2)
-            b = vector.search(query, top_k=2)
+            a = plain.search(query, top_k=2, context=self.ctx)
+            b = vector.search(query, top_k=2, context=self.ctx)
             self.assertEqual([i.content for i in a], [i.content for i in b],
                              "vectors reorder, they do not invent results")
             self.assertGreater(b[0].score, a[0].score,
@@ -615,9 +621,9 @@ class LocalMemoryVectorTest(unittest.TestCase):
                 {"content": "", "level": 4},          # blank: skipped
                 {"content": "also migrated", "level": 2},
                 {"level": "not-a-real-level"},        # corrupt: skipped
-            ])
+            ], context=self.ctx)
             self.assertEqual(adopted, 2)
-            self.assertTrue(mem.search("migrated from"))
+            self.assertTrue(mem.search("migrated from", context=self.ctx))
         finally:
             mem.close()
 
@@ -658,8 +664,9 @@ class ObserverTest(unittest.TestCase):
     def setUp(self) -> None:
         self.root = _tmp()
         self.mem = LocalMemory(self.root, embedder=None)
+        self.ctx = MemoryAccessContext(administrative=True)
         self.bus = EventBus()
-        self.observer = MemoryObserver(self.mem, session_id="s1")
+        self.observer = MemoryObserver(self.mem, session_id="s1", context=self.ctx)
         self.observer.attach(self.bus)
 
     def tearDown(self) -> None:
@@ -686,7 +693,7 @@ class ObserverTest(unittest.TestCase):
 
     def test_a_finished_tool_is_recorded_with_its_arguments(self) -> None:
         self._tool(finished=True)
-        hits = self.mem.search("quantum battery")
+        hits = self.mem.search("quantum battery", context=self.ctx)
         self.assertEqual(len(hits), 1)
         self.assertIn("web_search_exa", hits[0].content)
         self.assertIn("quantum battery", hits[0].content)
@@ -694,7 +701,7 @@ class ObserverTest(unittest.TestCase):
 
     def test_a_tool_episode_is_session_scoped(self) -> None:
         self._tool(finished=True)
-        item = self.mem.recent()[0]
+        item = self.mem.recent(context=self.ctx)[0]
         self.assertEqual(item.level, MemoryLevel.L2_SESSION)
         self.assertEqual(item.session_id, "s1")
         self.assertEqual(item.source, "tool:web_search_exa")
@@ -702,7 +709,7 @@ class ObserverTest(unittest.TestCase):
 
     def test_a_failure_is_recorded_and_weighted_heavier(self) -> None:
         self._tool(failed=True)
-        item = self.mem.recent()[0]
+        item = self.mem.recent(context=self.ctx)[0]
         self.assertIn("failed: TimeoutError", item.content)
         self.assertEqual(item.metadata["ok"], False)
         self.assertGreater(item.importance, 0.5,
@@ -711,7 +718,7 @@ class ObserverTest(unittest.TestCase):
     def test_the_arguments_come_from_the_start_event(self) -> None:
         """`tool.finished` carries only the duration; the call needs both."""
         self._tool(finished=True)
-        item = self.mem.recent()[0]
+        item = self.mem.recent(context=self.ctx)[0]
         self.assertEqual(item.metadata["arguments"],
                          {"query": "quantum battery"})
 
@@ -734,12 +741,12 @@ class ObserverTest(unittest.TestCase):
     def test_an_unknown_tool_failure_still_records(self) -> None:
         self.bus.emit(Events.TOOL_FAILED, trace_id="tr2", tool="nope",
                       error="unknown tool")
-        self.assertEqual(len(self.mem.search("unknown tool nope")), 1)
+        self.assertEqual(len(self.mem.search("unknown tool nope", context=self.ctx)), 1)
 
     def test_an_agent_run_is_recorded(self) -> None:
         self.bus.emit(Events.AGENT_FINISHED, trace_id="tr3", agent="researcher",
                       session_id="s1")
-        item = self.mem.recent()[0]
+        item = self.mem.recent(context=self.ctx)[0]
         self.assertEqual(item.metadata["kind"], "agent")
         self.assertIn("researcher", item.content)
 
@@ -751,7 +758,7 @@ class ObserverTest(unittest.TestCase):
         self.bus.emit(Events.PERMISSION_DENIED, trace_id="tr4",
                       action="rm -rf /", reason="above the ceiling",
                       session_id="s1")
-        item = self.mem.recent()[0]
+        item = self.mem.recent(context=self.ctx)[0]
         self.assertEqual(item.metadata["kind"], "permission")
         self.assertGreater(item.importance, 0.5)
 
@@ -760,7 +767,7 @@ class ObserverTest(unittest.TestCase):
                       arguments={})
         self.bus.emit(Events.TOOL_FINISHED, trace_id="tr5", tool="mcp_github_list",
                       duration_ms=40.0, result="3 issues")
-        item = self.mem.recent()[0]
+        item = self.mem.recent(context=self.ctx)[0]
         self.assertEqual(item.metadata["kind"], "mcp")
         self.assertTrue(item.source.startswith("mcp:"))
 
@@ -772,14 +779,14 @@ class ObserverTest(unittest.TestCase):
             def spec(self, name):
                 return _Spec()
 
-        observer = MemoryObserver(self.mem, session_id="s1", registry=_Registry())
+        observer = MemoryObserver(self.mem, session_id="s1", registry=_Registry(), context=self.ctx)
         bus = EventBus()
         observer.attach(bus)
         bus.emit(Events.TOOL_STARTED, trace_id="tr6", tool="exa_web_search",
                  arguments={})
         bus.emit(Events.TOOL_FINISHED, trace_id="tr6", tool="exa_web_search",
                  duration_ms=10.0, result="ok")
-        item = self.mem.recent()[0]
+        item = self.mem.recent(context=self.ctx)[0]
         self.assertEqual(item.metadata["kind"], "mcp")
         observer.close()
 
@@ -789,7 +796,7 @@ class ObserverTest(unittest.TestCase):
                                  "blob": "x" * 5000})
         self.bus.emit(Events.TOOL_FINISHED, trace_id="tr7", tool="shell",
                       duration_ms=5.0, result="ok")
-        item = self.mem.recent()[0]
+        item = self.mem.recent(context=self.ctx)[0]
         self.assertNotIn("sk-abcdefghijklmnop", item.content)
         self.assertLess(len(item.content), 400,
                         "one tool call must not fill the store")
@@ -840,7 +847,7 @@ class ObserverTest(unittest.TestCase):
         observer.close()
 
     def test_detach_stops_recording(self) -> None:
-        detach = MemoryObserver(self.mem, session_id="s1")
+        detach = MemoryObserver(self.mem, session_id="s1", context=self.ctx)
         bus = EventBus()
         unsub = detach.attach(bus)
         bus.emit(Events.TOOL_FINISHED, trace_id="trA", tool="web_search",
@@ -858,10 +865,11 @@ class ObserverIntegrationTest(unittest.TestCase):
 
     def test_another_session_can_ask_what_was_done(self) -> None:
         root = _tmp()
+        ctx = MemoryAccessContext(administrative=True)
         try:
             first = LocalMemory(root, embedder=None)
             bus = EventBus()
-            observer = MemoryObserver(first, session_id="s1")
+            observer = MemoryObserver(first, session_id="s1", context=ctx)
             observer.attach(bus)
             bus.emit(Events.TOOL_STARTED, trace_id="tr1", session_id="s1",
                      tool="read_file", arguments={"path": "D:\\Alan\\README.md"})
@@ -872,7 +880,7 @@ class ObserverIntegrationTest(unittest.TestCase):
 
             second = LocalMemory(root, embedder=None)
             try:
-                hits = second.search("what file did you read", top_k=3)
+                hits = second.search("what file did you read", top_k=3, context=ctx)
                 self.assertTrue(hits, "the episode must survive the restart")
                 self.assertTrue(any("README" in h.content for h in hits))
             finally:

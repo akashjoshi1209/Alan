@@ -1,0 +1,8 @@
+CMD: C:\work\Alan\.venv\Scripts\python.exe -m pytest tests\test_neon_mic_flow.py tests\test_voice.py tests\test_whisper_transport.py tests\test_desktop_neon_speech.py -q -ra
+.................................................................. [ 28%]
+................................................................ [ 57%]
+........................................................... [ 82%]
+.......................................                                  [100%]
+228 passed, 27 subtests passed in 74.16s (0:01:14)
+
+FINAL_PYTEST_EXIT=0

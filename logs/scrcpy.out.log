@@ -1,0 +1,6 @@
+scrcpy 4.1 <https://github.com/Genymobile/scrcpy>
+INFO: ADB device found:
+INFO:     -->   (usb)  QCAENF75C65P8SPB                device  CPH1938
+[server] INFO: Device: [OPPO] OPPO CPH1938 (Android 11)
+INFO: Renderer: direct3d11
+[server] INFO: New display: 1080x2340/480 (id=12)

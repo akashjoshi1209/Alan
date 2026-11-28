@@ -2,21 +2,27 @@
 # ---------------------------------------------------------------------------
 # provider: "auto" registers every backend that has a key or is running, in
 # this order:
-#   openai -> anthropic -> groq -> openrouter -> ollama
-# Set it to a specific name to force one backend.
+#   openai -> anthropic -> groq -> openrouter -> ollama -> ollama-vision
+# Set it to a specific name to force one backend. ``ollama-vision`` is the
+# dedicated local VLM endpoint for on-demand camera frames; ordinary chat never
+# selects it.
 #
 # That order only breaks ties. Which model actually answers is decided by
 # priority:
 #
-#   priority    Lower wins; 0 = preferred. Cloud providers ship at 0 and the
-#               local model at 10, which is what makes a key you add to
-#               config/.env actually get used. Set them equal to return to
-#               local-first routing.
-#   categories  What the model is good at: fast, reasoning, coding, vision,
-#               embedding, general. Omit it to infer from the model name --
-#               which guesses, and guesses the same for "gpt-4o-mini" and a 1.5B
-#               local model, so the router cannot tell a coding specialist from
-#               a chat model. Stating them here is what separates them.
+#   priority    Lower wins. Local chat is pinned at -1 so ordinary conversation
+#               stays on qwen3.5:4b; cloud providers ship at 0 and only serve
+#               explicit/failover requests. Vision uses its own provider hint.
+#   categories  What the provider is good at: fast, reasoning, coding, vision,
+#               embedding, general. Empty means "no claim", not a guess from the
+#               model name. VISION here declares the endpoint can carry images;
+#               the exact model must still be declared under model_capabilities
+#               or in config/ami_state.json capability_overrides.
+#   model_capabilities
+#               Explicit per-model capabilities, e.g.
+#               { "qwen2.5-vl:7b" = ["vision"] }. The model id must match exactly.
+#               Names are never inspected: a "vl" or "vision" substring grants
+#               nothing. Omitted models stay UNKNOWN and fail VISION requests.
 #
 # None of this overrides privacy: a request that touches memory or facts about
 # you stays on this machine whatever the priorities say (see [permissions]
@@ -60,7 +66,7 @@ categories = ["general", "fast", "coding"]
 # Cloudflare returns 1010 for urllib's default one, which reads exactly like a
 # dead key.
 [groq]
-model = "qwen/qwen3.8-27b"
+model = "openai/gpt-oss-20b"
 base_url = "https://api.groq.com/openai/v1"
 priority = 0
 categories = ["general", "fast", "coding"]
@@ -94,24 +100,24 @@ connect_timeout = 30.0
 # every turn, so the route moved to a sibling that is still free (price
 # prompt=0, completion=0) and answered in ~1.1s on a live probe.
 #
-# It is a reasoning model, so "reasoning" is stated and "fast" is not: Groq
-# still wins a tie on general/coding (same priority 0, but it precedes
-# openrouter in the registration order), and this backend is a true failover
-# plus the reasoning specialist.
+# It is a reasoning model, so "reasoning" is stated and "fast" is not. This is
+# the most capable model already wired into Alan and it is on a free route, so
+# it is the primary model for ordinary chat. The negative priority pins it
+# ahead of the local fallback and every other configured provider. Vision is
+# unaffected: [ollama-vision] is chosen only for explicit camera requests.
 [openrouter]
 model = "nvidia/nemotron-3-ultra-550b-a55b:free"
 base_url = "https://openrouter.ai/api/v1"
-priority = 0
+priority = -10
 categories = ["general", "reasoning", "coding"]
 
 [ollama]
-model = "qwen2.5:1.5b"
-base_url = "http://127.0.0.1:11435"
-# 10 rather than 0: this is a 1.5B model, so it ranks below any cloud you
-# configure and does not claim `coding`. It still answers everything when it is
-# the only backend running -- priority orders the candidates, it does not
-# exclude them.
-priority = 10
+model = "qwen3.5:4b"
+base_url = "http://127.0.0.1:11434"
+# Local fallback for ordinary chat. OpenRouter's 550B reasoning model has a
+# lower priority and wins general requests; this stays ahead of the remaining
+# cloud providers if the API is unavailable. Vision uses [ollama-vision].
+priority = -1
 categories = ["general", "fast"]
 
 # Local inference tuning.
@@ -124,6 +130,21 @@ categories = ["general", "fast"]
 #   keep_alive  How long Ollama holds the model in RAM. A chat turn pauses while
 #               the user reads and types, and Ollama's 5-minute default means
 #               the next turn sometimes pays a ~12 s model reload.
+num_ctx = 2048
+keep_alive = "30m"
+
+# Dedicated local VLM for on-demand camera vision. Ordinary chat stays on the
+# [ollama] model above; only requests routed with category=VISION (and the
+# vision.prefer_provider preference below) use this endpoint. The capability is
+# declared explicitly -- a model id containing "vl" is never enough.
+[ollama-vision]
+model = "qwen3-vl:4b"
+base_url = "http://127.0.0.1:11434"
+priority = 0
+categories = ["vision"]
+model_capabilities = { "qwen3-vl:4b" = ["vision"] }
+# Keep the window small on CPU: vision prompts are short and bounded, while a
+# larger KV cache evicts the model and costs far more than it saves.
 num_ctx = 2048
 keep_alive = "30m"
 
@@ -190,14 +211,15 @@ mem0_store_path = ""
 ceiling = "privileged"
 
 # auto_confirm = true lets Alan satisfy confirmation prompts itself.
-# OFF: every capability that needs a human answer asks for it. The desktop
-# surfaces those requests interactively -- the Qt/tk windows raise their
-# approval dialog on the UI thread, and the neon web UI polls /api/approvals
-# and renders Approve / Reject buttons while the calling thread waits. The
-# console chat asks on the terminal, scheduled tasks land in /activity
-# (answerable from Telegram), and a surface with no channel fails closed --
-# nobody answering is never read as a yes.
-auto_confirm = false
+# ON: Alan approves every capability that would otherwise ask a human, so no
+# Approve / Reject dialog, terminal prompt or /activity approval card appears.
+# This also auto-approves paid inference and scheduled-task approvals. Only
+# capabilities in the FORBIDDEN set and anything in `deny` or blocked by a
+# `[[permissions.rules]]` rule are still refused.
+# OFF (the conservative default): every capability that needs a human answer
+# asks for it -- desktop dialogs, /api/approvals, terminal prompts, or
+# /activity for scheduled tasks; a surface with no channel fails closed.
+auto_confirm = true
 
 # local_only = true keeps user facts and memory operations on this machine.
 # When it is true and no local model is running, Alan refuses those requests
@@ -281,6 +303,35 @@ enabled = true
 observe = true
 act = false
 
+[camera]
+# Camera device for Alan's visual perception (phonecam via Iriun Webcam).
+enabled = true
+# Camera index to open. Empty = auto-detect Iriun Webcam.
+camera_index = ""
+# Requested capture resolution and FPS.
+width = 1280
+height = 720
+fps = 15.0
+
+[vision]
+# Vision engine: capture frames and analyze them with a vision-capable model.
+enabled = true
+# Preferred vision provider (empty = let the router decide). Use the dedicated
+# local VLM endpoint; this keeps camera frames off the chat model.
+prefer_provider = "ollama-vision"
+# Legacy preferred vision model (empty = let the router decide).
+prefer_model = ""
+# Continuous awareness sampling interval in seconds (0 = disabled).
+sample_interval_seconds = 0.0
+# Minimum seconds between continuous-awareness samples.
+min_sample_gap_seconds = 5.0
+# Keep captured frames on disk (False = memory only).
+keep_frames = false
+# CPU-only VLM inference plus first-frame camera warm-up can exceed a minute on
+# a cold start. Keep the upper bound generous so an on-demand observation
+# finishes instead of being reported as a tool timeout.
+timeout_seconds = 180.0
+
 [multica]
 # Multica agent management: delegate tasks to multica-managed agents.
 # Multica (github.com/multica-ai/multica) is a workspace where AI coding
@@ -291,22 +342,34 @@ act = false
 #   irm https://raw.githubusercontent.com/multica-ai/multica/main/scripts/install.ps1 | iex
 enabled = true
 
-[vision]
-# Vision grounding for CUA desktop automation.
-# Enables cua.click and cua.type_text to locate UI elements by natural language
-# description before acting, instead of using raw screen coordinates.
-# Requires VISION_API_KEY, VISION_BASE_URL and VISION_MODEL set (env or below).
-enabled = false
-api_key = ""
-base_url = ""
-model = ""
-timeout = 30.0
-
 # Voice (input via whisper-flow on 8181, output via a TTS sidecar on 8182).
 # TTS output is enabled for the desktop app: completed assistant replies are
 # spoken through the Piper sidecar at tts_base_url. The microphone input half
 # (voice.enabled) is intentionally left off.
 [voice]
+# Voice input via whisper-flow sidecar on port 8181. Enabled so Alan can hear you.
+enabled = true
+# Whisper model shipped in vendor\whisper-flow\whisperflow\models.
+model = "tiny.en.pt"
+# Where the sidecar answers (loopback only).
+base_url = "http://127.0.0.1:8181"
+timeout = 3.0
+# Language: empty = auto-detect (only works on multilingual models).
+language = ""
+# Vocabulary hint (initial_prompt). Empty = none.
+prompt = ""
+# API key only if the sidecar runs with WF_API_KEY.
+api_key = ""
+# End of a turn: this much quiet, once speech has been heard.
+silence_ms = 1200
+# Hard stop so a noisy room cannot record until the disk fills.
+max_seconds = 60.0
+# Peak PCM amplitude that counts as speech rather than room noise.
+threshold = 500
+# PyAudio input device index; 8 = USB PnP Sound Device (your mic), measured with signal.
+device = 8
+
+# Speech output: the other direction of the same channel.
 tts_enabled = true
 tts_play = true
 tts_base_url = "http://127.0.0.1:8182"

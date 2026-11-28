@@ -3,6 +3,8 @@ from __future__ import annotations
 import os
 import re
 
+from ..interfaces.types import tools_disallowed
+
 _API_KEY_PATTERNS = (
     re.compile(
         r"\b(?:sk-[A-Za-z0-9_-]{16,}|gsk_[A-Za-z0-9_-]{16,}|"
@@ -31,9 +33,22 @@ def provider_setup_requested(text: str) -> bool:
     Phrases like 'set up', 'configure', 'add key' etc. combined with
     provider-specific targets. Normal conversation containing these words
     should not activate the configuration workflow.
+
+    Negation is respected: "do not use provider setup" must not trigger.
+    Action words and config targets must appear in the same sentence.
     """
-    # Explicit action phrases for configuration - match action word
-    # followed by any config-related word (api, key, provider, model, etc.)
+    # Negation detection: if the user explicitly says NOT to set up a
+    # provider anywhere in the text, never trigger provider setup.
+    # Covers patterns like "do not use provider setup", "never configure
+    # provider", "no provider setup".
+    _NEGATION = re.compile(
+        r"\b(?:do\s+not|don't|never|no\s+provider)\b[^.?!]{0,80}?\bprovider\b",
+        re.I,
+    )
+    if _NEGATION.search(text) or tools_disallowed(text):
+        return False
+
+    # Explicit action phrases for configuration.
     explicit_actions = [
         r"\bset\s+up\b",
         r"\bconfigure\b",
@@ -47,30 +62,38 @@ def provider_setup_requested(text: str) -> bool:
         r"\buse\b",
     ]
 
-    # Check for explicit configuration action (action word anywhere in text)
-    has_explicit_action = any(
-        re.search(pattern, text, re.I) for pattern in explicit_actions
-    )
-
-    # Only if there's an explicit config action, verify it's not just
-    # a general conversation by checking for config targets nearby
-    if not has_explicit_action:
-        return False
-
-    # Config targets: look for provider-related words that appear after
-    # the action word in the same sentence/phrase
-    # We check for these key config target patterns
-    config_target_patterns = [
-        r"\b(?:api|key|provider|model)\b",
-        r"\b(?:set\s+up|configure|add|new|change|update|remove)\b",
+    # Config targets: provider-related words that must appear in the same
+    # sentence as an action word to count as a setup request.
+    config_targets = [
+        r"\bapi\b",
+        r"\bkey\b",
+        r"\bprovider\b",
+        r"\bmodel\b",
     ]
 
-    # Check for config targets in the text
-    has_config_target = any(
-        re.search(pattern, text, re.I) for pattern in config_target_patterns
-    )
+    # Check sentence by sentence: an action word and a config target must
+    # appear in the same sentence for this to be a provider setup request.
+    # This prevents false positives where "use" appears in one sentence
+    # and "provider" appears in another (e.g. a file path).
+    sentences = re.split(r'[.?!]+', text)
+    for sentence in sentences:
+        sentence = sentence.strip()
+        if not sentence:
+            continue
 
-    return has_explicit_action and has_config_target
+        has_action = any(
+            re.search(pattern, sentence, re.I) for pattern in explicit_actions
+        )
+        if not has_action:
+            continue
+
+        has_target = any(
+            re.search(pattern, sentence, re.I) for pattern in config_targets
+        )
+        if has_action and has_target:
+            return True
+
+    return False
 
 
 def _extract_provider(text: str, key: str) -> str | None:

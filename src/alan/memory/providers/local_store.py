@@ -64,6 +64,7 @@ from ...config import DATA_DIR
 from ...core.probecache import probe
 from ...interfaces.memory import MemoryProvider, render_block
 from ...interfaces.types import MemoryItem, MemoryLevel, MemoryType
+from ..access import _can_write, _determine_item_scope, _is_accessible, _scope_for_write, MemoryAccessContext
 from ..relevance import score as relevance_score
 from ..relevance import session_bonus
 from ..relevance import terms as query_terms
@@ -84,6 +85,32 @@ _VECTOR_SCAN_LIMIT = 4000
 
 #: Consecutive embed failures before the worker gives up for this process.
 _EMBED_FAILURE_LIMIT = 3
+
+#: Sentinel to distinguish "no context passed" (legacy mode) from
+#: "context=None explicitly" (fail-closed).
+_NO_CONTEXT = object()
+
+#: Module-level lock guarding one-time WAL initialization per database file.
+_wal_init_lock = threading.Lock()
+_wal_initialized_paths: set[str] = set()
+
+
+def _ensure_wal(path: Path) -> None:
+    """Run ``PRAGMA journal_mode=WAL`` exactly once per database file."""
+    path_key = str(path.resolve())
+    if path_key in _wal_initialized_paths:
+        return
+    with _wal_init_lock:
+        if path_key in _wal_initialized_paths:
+            return
+        tmp = sqlite3.connect(str(path), timeout=10.0)
+        try:
+            tmp.execute("PRAGMA busy_timeout=10000")
+            tmp.execute("PRAGMA journal_mode=WAL")
+        finally:
+            tmp.close()
+        _wal_initialized_paths.add(path_key)
+
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS memories (
@@ -291,9 +318,9 @@ class LocalMemory(MemoryProvider):
                 str(self.path), timeout=10.0, check_same_thread=False
             )
             conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("PRAGMA synchronous=NORMAL")
             conn.execute("PRAGMA busy_timeout=10000")
+            _ensure_wal(self.path)
+            conn.execute("PRAGMA synchronous=NORMAL")
             self._local.conn = conn
             self._schema(conn)
         self._migrate_legacy()
@@ -463,9 +490,25 @@ class LocalMemory(MemoryProvider):
         return box.get("vector")
 
     # -- MemoryProvider: write ----------------------------------------
-    def remember(self, item: MemoryItem) -> MemoryItem:
+    def remember(self, item: MemoryItem, context: MemoryAccessContext | None = _NO_CONTEXT) -> MemoryItem:
         if not item.content.strip():
             return item
+        if context is _NO_CONTEXT:
+            # Legacy mode: no context passed, write without access control.
+            pass
+        elif context is None:
+            return None
+        else:
+            scope = _determine_item_scope(item)
+            if not context.administrative:
+                if not _can_write(context, scope, item):
+                    return None
+            write_session_id, write_project = _scope_for_write(context)
+            item.session_id = write_session_id if write_session_id is not None else item.session_id
+            item.project = write_project if write_project is not None else item.project
+            metadata = dict(item.metadata or {})
+            metadata["scope"] = scope
+            item.metadata = metadata
         fingerprint = _fingerprint(item.content)
         kind = derive_kind(item)
         conn = self._conn()
@@ -528,23 +571,39 @@ class LocalMemory(MemoryProvider):
             self._queue.put(row["id"])
         return item
 
-    def update(self, item_id: str, item: MemoryItem) -> bool:
+    def update(self, item_id: str, item: MemoryItem, context: MemoryAccessContext | None = _NO_CONTEXT) -> bool:
         conn = self._conn()
         row = conn.execute(
-            "SELECT id FROM memories WHERE id = ?", (item_id,)
+            "SELECT * FROM memories WHERE id = ?", (item_id,)
         ).fetchone()
         if row is None:
             return False
+        if context is None or context is _NO_CONTEXT:
+            return False
+        if not context.administrative:
+            existing = _to_item(row)
+            if not _is_accessible(existing, context):
+                return False
+            if not _can_write(context, _determine_item_scope(existing), existing):
+                return False
+            # Also check the new item's scope to prevent escalation.
+            new_scope = _determine_item_scope(item)
+            if not _can_write(context, new_scope, item):
+                return False
         item.id = item_id
-        self.forget(item_id)
+        self.forget(item_id, context=context)
         item.id = item_id
-        self.remember(item)
+        self.remember(item, context=context)
         return True
 
-    def forget(self, item_id: str | None = None, *, everything: bool = False) -> int:
+    def forget(self, item_id: str | None = None, *, everything: bool = False, context: MemoryAccessContext | None = _NO_CONTEXT) -> int:
         conn = self._conn()
         with self._lock:
             if everything:
+                if context is None or context is _NO_CONTEXT:
+                    return 0
+                if not context.administrative:
+                    return 0
                 count = conn.execute("SELECT COUNT(*) c FROM memories").fetchone()["c"]
                 conn.execute("DELETE FROM memories")
                 conn.execute("DELETE FROM memories_fts")
@@ -552,6 +611,16 @@ class LocalMemory(MemoryProvider):
                 return int(count or 0)
             if item_id is None:
                 return 0
+            row = conn.execute(
+                "SELECT * FROM memories WHERE id = ?", (item_id,)
+            ).fetchone()
+            if row is None:
+                return 0
+            if context is None or context is _NO_CONTEXT:
+                return 0
+            if not context.administrative:
+                if not _is_accessible(_to_item(row), context):
+                    return 0
             conn.execute("DELETE FROM memories WHERE id = ?", (item_id,))
             conn.execute("DELETE FROM memories_fts WHERE fts_id = ?", (item_id,))
             changed = conn.total_changes
@@ -559,7 +628,10 @@ class LocalMemory(MemoryProvider):
             return 1 if changed else 0
 
     # -- MemoryProvider: read -----------------------------------------
-    def retrieve(self, item_id: str) -> MemoryItem | None:
+    def retrieve(self, item_id: str, context: MemoryAccessContext | None = _NO_CONTEXT) -> MemoryItem | None:
+        # Fail-closed: explicit context=None denies all reads.
+        if context is None:
+            return None
         conn = self._conn()
         row = conn.execute(
             "SELECT * FROM memories WHERE id = ?", (item_id,)
@@ -567,6 +639,8 @@ class LocalMemory(MemoryProvider):
         if row is None:
             return None
         item = _to_item(row)
+        if context is not _NO_CONTEXT and not context.administrative and not _is_accessible(item, context):
+            return None
         item.touched()
         self._touch(item_id)
         return item
@@ -591,11 +665,15 @@ class LocalMemory(MemoryProvider):
         levels: Sequence[MemoryLevel] | None = None,
         min_confidence: float = 0.0,
         session_id: str | None = None,
+        context: MemoryAccessContext | None = _NO_CONTEXT,
     ) -> list[MemoryItem]:
         terms = _terms(query)
         if not terms:
             return []
-        candidates = self._candidates(query, terms)
+        if context is None:
+            return []
+        ef_ctx = context if context is not _NO_CONTEXT else None
+        candidates = self._candidates(query, terms, context=ef_ctx)
         if not candidates:
             return []
         wanted = set(levels) if levels else None
@@ -610,6 +688,8 @@ class LocalMemory(MemoryProvider):
             if wanted is not None and wanted_level not in wanted:
                 continue
             item = _to_item(row)
+            if ef_ctx is not None and not ef_ctx.administrative and not _is_accessible(item, ef_ctx):
+                continue
             total = lexical + session_bonus(session_id, item)
             if query_vector and row["embedding"]:
                 cosine = _cosine(query_vector, _unpack(row["embedding"]))
@@ -644,6 +724,7 @@ class LocalMemory(MemoryProvider):
         max_chars: int = 2000,
         hits: Sequence[MemoryItem] | None = None,
         session_id: str | None = None,
+        context: MemoryAccessContext | None = _NO_CONTEXT,
     ) -> str:
         """Render already-gated hits without re-gating them.
 
@@ -654,14 +735,17 @@ class LocalMemory(MemoryProvider):
         unwanted.
         """
         if hits is None:
+            if context is None:
+                return ""
+            ef_ctx = context if context is not _NO_CONTEXT else None
             try:
-                hits = self.search(query, top_k=top_k, session_id=session_id)
+                hits = self.search(query, top_k=top_k, session_id=session_id, context=ef_ctx)
             except Exception:  # noqa: BLE001 - memory is an enhancement
                 return ""
         return render_block(hits, max_chars=max_chars)
 
     def _candidates(
-        self, query: str, terms: set[str]
+        self, query: str, terms: set[str], context: MemoryAccessContext | None = None
     ) -> list[tuple[sqlite3.Row, float]]:
         """FTS narrows the store; the shared scorer ranks what comes back."""
         conn = self._conn()
@@ -696,10 +780,13 @@ class LocalMemory(MemoryProvider):
                 out.append((row, value))
         return out
 
-    def summarize(self, query: str = "", *, top_k: int = 20) -> str:
+    def summarize(self, query: str = "", *, top_k: int = 20, context: MemoryAccessContext | None = _NO_CONTEXT) -> str:
+        if context is None:
+            return ""
+        ef_ctx = context if context is not _NO_CONTEXT else None
         conn = self._conn()
         if query:
-            items = self.search(query, top_k=top_k)
+            items = self.search(query, top_k=top_k, context=ef_ctx)
         else:
             rows = conn.execute(
                 "SELECT * FROM memories ORDER BY ts_epoch DESC LIMIT ?", (top_k,)
@@ -714,7 +801,7 @@ class LocalMemory(MemoryProvider):
             f"[{level}] " + "; ".join(by_level[level][:5]) for level in sorted(by_level)
         )
 
-    def promote_to_long_term(self, item: MemoryItem) -> MemoryItem:
+    def promote_to_long_term(self, item: MemoryItem, context: MemoryAccessContext | None = _NO_CONTEXT) -> MemoryItem:
         """Move to durable user scope.
 
         An episode that becomes durable is no longer an episode: "we ran the
@@ -722,10 +809,16 @@ class LocalMemory(MemoryProvider):
         The JSON store makes the same conversion, so the two cannot disagree
         about what promotion means.
         """
+        if context is None or context is _NO_CONTEXT:
+            return item
+        if not context.administrative:
+            scope = _determine_item_scope(item)
+            if not _can_write(context, scope, item):
+                return item
         item.level = MemoryLevel.L4_USER
         if item.type is MemoryType.EPISODE:
             item.type = MemoryType.FACT
-        return self.remember(item)
+        return self.remember(item, context=context)
 
     # -- extras the interface does not require -------------------------
     def recent(
@@ -734,8 +827,12 @@ class LocalMemory(MemoryProvider):
         session_id: str | None = None,
         kind: str | None = None,
         limit: int = 20,
+        context: MemoryAccessContext | None = _NO_CONTEXT,
     ) -> list[MemoryItem]:
         """Newest-first listing. What ``/memory`` renders without a query."""
+        if context is None:
+            return []
+        ef_ctx = context if context is not _NO_CONTEXT else None
         sql = "SELECT * FROM memories WHERE 1=1"
         params: list[Any] = []
         if session_id is not None:
@@ -761,13 +858,15 @@ class LocalMemory(MemoryProvider):
     #: and `--all` does not need the rows to delete them.
     _LIST_LIMIT = 5000
 
-    def items(self) -> list[MemoryItem]:
+    def items(self, context: MemoryAccessContext | None = _NO_CONTEXT) -> list[MemoryItem]:
         """Every stored item, oldest first.
 
         Ordering is chronological rather than ranked: this exists so `alan
         forget --list` can show what is stored, and what a person cleaning up
         wants to read is the sequence in which things were written.
         """
+        if context is None:
+            return []
         try:
             rows = self._conn().execute(
                 "SELECT * FROM memories ORDER BY ts_epoch ASC, id ASC LIMIT ?",
@@ -775,31 +874,49 @@ class LocalMemory(MemoryProvider):
             ).fetchall()
         except sqlite3.Error:
             return []
+        if context is _NO_CONTEXT:
+            return [_to_item(row) for row in rows]
+        if not context.administrative:
+            rows = [_to_item(row) for row in rows]
+            return [item for item in rows if _is_accessible(item, context)]
         return [_to_item(row) for row in rows]
 
-    def forget_session(self, session_id: str) -> int:
+    def forget_session(self, session_id: str, context: MemoryAccessContext | None = _NO_CONTEXT) -> int:
         """Drop everything recorded for one session.
 
         Cross-session facts are *not* dropped: forgetting "what we did last
         Tuesday" must not delete "the user prefers metric units".
         """
+        if context is None or context is _NO_CONTEXT:
+            return 0
         conn = self._conn()
         with self._lock:
-            ids = [
-                str(r["id"])
-                for r in conn.execute(
-                    "SELECT id FROM memories WHERE session_id = ?", (session_id,)
-                )
-            ]
-            if not ids:
+            rows = conn.execute(
+                "SELECT * FROM memories WHERE session_id = ?", (session_id,)
+            ).fetchall()
+            if not rows:
                 return 0
-            conn.execute("DELETE FROM memories WHERE session_id = ?", (session_id,))
-            for item_id in ids:
-                conn.execute(
-                    "DELETE FROM memories_fts WHERE fts_id = ?", (item_id,)
-                )
+            deletable_ids = []
+            for row in rows:
+                item = _to_item(row)
+                if context.administrative:
+                    deletable_ids.append(str(row["id"]))
+                elif _is_accessible(item, context) and _can_write(
+                    context, _determine_item_scope(item), item
+                ):
+                    deletable_ids.append(str(row["id"]))
+            if not deletable_ids:
+                return 0
+            placeholders = ",".join("?" for _ in deletable_ids)
+            conn.execute(
+                f"DELETE FROM memories WHERE id IN ({placeholders})", deletable_ids
+            )
+            conn.execute(
+                f"DELETE FROM memories_fts WHERE fts_id IN ({placeholders})",
+                deletable_ids,
+            )
             conn.commit()
-        return len(ids)
+        return len(deletable_ids)
 
     def stats(self) -> dict[str, Any]:
         conn = self._conn()
@@ -832,8 +949,10 @@ class LocalMemory(MemoryProvider):
         }
 
     # -- migration -----------------------------------------------------
-    def import_records(self, records: Iterable[dict[str, Any]]) -> int:
+    def import_records(self, records: Iterable[dict[str, Any]], context: MemoryAccessContext | None = _NO_CONTEXT) -> int:
         """Adopt items written by another backend. Idempotent by fingerprint."""
+        if context is None or context is _NO_CONTEXT:
+            return 0
         imported = 0
         for record in records:
             try:
@@ -842,7 +961,11 @@ class LocalMemory(MemoryProvider):
                 continue
             if not item.content.strip():
                 continue
-            self.remember(item)
+            scope = _determine_item_scope(item)
+            if not context.administrative:
+                if not _can_write(context, scope, item):
+                    continue
+            self.remember(item, context=context)
             imported += 1
         return imported
 

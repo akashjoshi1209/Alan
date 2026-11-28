@@ -49,7 +49,7 @@ def _to_categories(values) -> frozenset:
 def _construct(name: str, settings: Settings) -> Provider:
     from ..config import ProviderSettings
 
-    table = getattr(settings, name, None)
+    table = getattr(settings, name.replace("-", "_"), None)
     if not isinstance(table, ProviderSettings):
         raise ProviderError(f"Unknown provider: {name!r}")
 
@@ -65,12 +65,16 @@ def _construct(name: str, settings: Settings) -> Provider:
         # with a handshake ceiling other than what settings.toml asked for.
         "connect_timeout": table.connect_timeout,
     }
-    if name == "ollama":
+    if name in ("ollama", "ollama-vision"):
+        # Both ids speak Ollama's native API. The instance name must match the
+        # routing id because router preference and _provider_by_name compare
+        # provider.name, not the class name.
         return OllamaProvider(
             model=table.model,
             base_url=table.base_url,
             num_ctx=table.num_ctx,
             keep_alive=table.keep_alive,
+            provider_name=name,
             **common,
         )
     if name == "anthropic":
@@ -87,8 +91,10 @@ def _construct(name: str, settings: Settings) -> Provider:
 def build_provider(settings: Settings) -> Provider:
     """Resolve settings.provider into a ready-to-use Provider.
 
-    provider = "auto" picks the first available backend in ``_NAMES`` order:
-    openai -> anthropic -> groq -> openrouter -> ollama.
+    provider = "auto" picks the first available general-purpose backend in
+    ``_NAMES`` order: openai -> anthropic -> groq -> openrouter -> ollama.
+    ``ollama-vision`` is deliberately excluded from auto selection; it exists
+    for camera requests routed by ``vision.prefer_provider``, not for chat.
     """
     requested = (settings.provider or "auto").strip().lower()
 
@@ -98,7 +104,7 @@ def build_provider(settings: Settings) -> Provider:
         )
 
     if requested == "auto":
-        candidates = list(_NAMES)
+        candidates = [name for name in _NAMES if name != "ollama-vision"]
     else:
         candidates = [requested]
 

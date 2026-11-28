@@ -15,6 +15,8 @@ forever).
 
 from __future__ import annotations
 
+import ctypes
+import ctypes.wintypes as wintypes
 import json
 import re
 import threading
@@ -32,6 +34,72 @@ from ..interfaces.tools import ToolProvider
 from ..interfaces.types import RiskLevel, ToolSpec
 from . import opening
 from .youtube_api import YouTubeDataAPI
+
+user32 = ctypes.WinDLL("user32", use_last_error=True)
+
+# Virtual key codes for media control
+_VK_MEDIA_NEXT_TRACK = 0xB0
+_VK_MEDIA_PREV_TRACK = 0xB1
+_VK_MEDIA_STOP = 0xB2
+_VK_MEDIA_PLAY_PAUSE = 0xB3
+
+_INPUT_KEYBOARD = 1
+_KEYEVENTF_KEYUP = 0x0002
+
+
+class _KEYBDINPUT(ctypes.Structure):
+    _fields_ = [
+        ("wVk", wintypes.WORD),
+        ("wScan", wintypes.WORD),
+        ("dwFlags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", ctypes.POINTER(ctypes.c_ulong)),
+    ]
+
+
+class _INPUT(ctypes.Structure):
+    class _I(ctypes.Union):
+        _fields_ = [("ki", _KEYBDINPUT)]
+
+    _fields_ = [("type", wintypes.DWORD), ("_i", _I)]
+
+
+def _send_keys(vks: Sequence[int]) -> None:
+    """Press and release a sequence of virtual keys (a hotkey or single key)."""
+    extra = ctypes.c_ulong(0)
+    n = len(vks)
+    inputs = (_INPUT * (2 * n))()
+    for i, vk in enumerate(vks):
+        inputs[2 * i].type = _INPUT_KEYBOARD
+        inputs[2 * i]._i.ki = _KEYBDINPUT(vk, 0, 0, 0, ctypes.byref(extra))
+        inputs[2 * i + 1].type = _INPUT_KEYBOARD
+        inputs[2 * i + 1]._i.ki = _KEYBDINPUT(
+            vk, 0, _KEYEVENTF_KEYUP, 0, ctypes.byref(extra)
+        )
+    user32.SendInput(2 * n, ctypes.byref(inputs), ctypes.sizeof(_INPUT))
+
+
+def _media_command(action: str) -> bool:
+    """Send a media key to the foreground window.
+
+    Sends media play/pause, next, previous, or stop key to whatever window
+    has focus. Works with YouTube Music's player controls without needing
+    to search for a new track.
+    """
+    vk_map = {
+        "next": _VK_MEDIA_NEXT_TRACK,
+        "previous": _VK_MEDIA_PREV_TRACK,
+        "stop": _VK_MEDIA_STOP,
+        "play-pause": _VK_MEDIA_PLAY_PAUSE,
+    }
+    vk = vk_map.get(action)
+    if vk is None:
+        return False
+    try:
+        _send_keys([vk])
+        return True
+    except Exception:  # noqa: BLE001
+        return False
 
 
 _QUESTIONS = (
@@ -91,6 +159,9 @@ class MusicTools(ToolProvider):
             self._taste(), self._rate(), self._feedback(), self._status(),
             self._discover(), self._history_tool(), self._export_playlist(),
             self._publish_playlist(), self._play(),
+            self._next_track_tool(), self._previous_track_tool(),
+            self._skip_tool(), self._pause_tool(), self._stop_tool(),
+            self._queue_tool(),
         )
 
     def ensure_daily_discovery(self) -> str:
@@ -294,11 +365,20 @@ class MusicTools(ToolProvider):
         return queue
 
     def _start_session(self, query: str, profile: dict[str, Any]) -> dict[str, Any]:
-        """Begin a music session: build the queue, start the poller, play track 1."""
+        """Begin a music session: build the queue, start the poller, play track 1.
+
+        When ``query`` is a specific song request (not a generic "play music"),
+        that track is played first, then the rest of the taste-based queue
+        follows. When ``query`` is empty/generic, the queue starts from the
+        top-rated taste match.
+        """
         with self._lock:
             self._stop_session_locked()
             self._queue = self._build_queue(profile)
-            self._queue_index = 0
+            # Resume from where we left off across sessions instead of always
+            # starting at track 1. Wrap around if we've reached the end.
+            saved_index = int(profile.get("last_queue_index", 0))
+            self._queue_index = saved_index % len(self._queue) if self._queue else 0
             self._session = {
                 "active": True,
                 "started_at": _now(),
@@ -317,7 +397,69 @@ class MusicTools(ToolProvider):
         self._poller.start()
 
         # Play the first track now (outside the lock; play_music may block).
+        if query and not _is_personalized_request(query):
+            # Specific song requested: play it immediately, then continue queue.
+            return self._play_specific(query, profile)
         return self._play_next_track(profile)
+
+    def _play_specific(self, query: str, profile: dict[str, Any]) -> dict[str, Any]:
+        """Play a specific song request immediately, then continue the queue."""
+        if self.browser is None:
+            raise RuntimeError(
+                "automatic music playback needs Alan's browser sidecar. "
+                "Start it with scripts\\browser-serve.ps1 -MusicPlayback."
+            )
+        dislikes = list(
+            dict.fromkeys(
+                d for d in profile.get("dislikes", []) if d.strip()
+            )
+        )[:4]
+        try:
+            playback = self.browser.play_music(query, dislikes=dislikes)
+        except Exception as exc:  # noqa: BLE001
+            with self._lock:
+                self._session["current_track"] = None
+                self._save(profile)
+            return {"active": False, "error": f"playback failed: {exc}"}
+
+        if not playback.ok or not playback.data.get("playing"):
+            with self._lock:
+                self._session["current_track"] = None
+                self._save(profile)
+            return {"active": False, "error": playback.error or "YouTube Music did not confirm playback"}
+
+        title = str(playback.title or query)
+        url = str(playback.url or "")
+        with self._lock:
+            self._session["current_track"] = {
+                "title": title,
+                "url": url,
+                "query": query,
+                "started_at": _now(),
+            }
+            self._session["pending_review"] = None
+            profile = self._load()
+            history = profile.get("history", [])
+            history.append({
+                "title": title[:300],
+                "url": url,
+                "query": query[:240],
+                "played_at": _now(),
+                "reviewed": False,
+            })
+            profile["history"] = history[-500:]
+            profile["awaiting_feedback"] = True
+            self._save(profile)
+
+        return {
+            "active": True, "playing": True, "track": title, "url": url,
+            "query": query, "service": "youtube_music",
+            "follow_up": (
+                "Playing your requested track. "
+                "When it ends I'll continue with the queue. "
+                "Tell me what you thought, or say nothing and I'll keep going."
+            ),
+        }
 
     def _stop_session_locked(self) -> None:
         """Stop the background poller. Caller must hold self._lock."""
@@ -412,6 +554,7 @@ class MusicTools(ToolProvider):
             # A new track starts: the previous track's review window closes
             # (silence already meant "keep going").
             profile["pending_review"] = None
+            profile["last_queue_index"] = self._queue_index
             self._save(profile)
 
         if self.browser is None:
@@ -440,7 +583,7 @@ class MusicTools(ToolProvider):
 
         if not playback.ok or not playback.data.get("playing"):
             with self._lock:
-                session["current_track"] = None
+                self._stop_session_locked()
                 self._save(profile)
             return {"active": False, "error": playback.error or "YouTube Music did not confirm playback"}
 
@@ -478,6 +621,21 @@ class MusicTools(ToolProvider):
                 "what you thought of it -- or say nothing and I'll keep going."
             ),
         }
+
+    def _format_play_result(self, result: dict[str, Any]) -> str:
+        """Convert a play result dict into a natural-language spoken response."""
+        if not result.get("active"):
+            msg = result.get("error", "Couldn't start playback.")
+            if result.get("migrated"):
+                msg += " (your music profile was migrated to the new format.)"
+            return msg
+
+        track = result.get("track") or result.get("current_track", {}).get("title", "a track")
+        service = result.get("service", "YouTube Music")
+        service_name = {"youtube_music": "YouTube Music", "spotify": "Spotify"}.get(
+            service, service
+        )
+        return f"Now playing {track} on {service_name}."
 
     def _taste(self) -> ToolSpec:
         return ToolSpec(name="music.taste", description="Run or update the guided local music taste test.",
@@ -888,20 +1046,25 @@ class MusicTools(ToolProvider):
                 )
             result = self._start_session(query, profile)
             result["migrated"] = migrated
-            return result
+            return self._format_play_result(result)
 
         # Generic request: resume an active session, or start a new one.
         with self._lock:
             if self._session is not None:
-                state = self._session_state()
-                state["message"] = (
-                    "A music session is already playing. "
-                    f"Current: {state.get('current_track', {}).get('title', 'a track')}."
-                )
-                return state
+                # If the session has no current track (playback failed earlier),
+                # treat it as stale and start fresh.
+                if self._session.get("current_track") is not None:
+                    state = self._session_state()
+                    return (
+                        f"A music session is already playing. "
+                        f"Current: {state.get('current_track', {}).get('title', 'a track')}."
+                    )
+                # Stale session: clear it and fall through to start fresh.
+                self._stop_session_locked()
+                self._save(profile)
 
         if int(profile.get("taste_test_step", 0)) < len(_QUESTIONS):
-            return {"onboarding": True, "message": self._do_taste()}
+            return self._do_taste()
 
         # Playback needs the browser sidecar; fail fast here so the error is
         # clear even when the queue is empty.
@@ -911,7 +1074,345 @@ class MusicTools(ToolProvider):
                 "Start it with scripts\\browser-serve.ps1 -MusicPlayback."
             )
 
-        return self._start_session("", profile)
+        return self._format_play_result(self._start_session("", profile))
+
+    def _next_track(self) -> str:
+        """Skip to the next track in the current music session."""
+        with self._lock:
+            session = self._session
+            if session is None or not self._queue:
+                return "No music session active."
+            self._queue_index += 1
+            if self._queue_index >= len(self._queue):
+                self._queue_index = len(self._queue) - 1
+                session["active"] = False
+                session["current_track"] = None
+                self._save(self._load())
+                return "Reached the end of the queue. Ask me to play music for a new session."
+            entry = self._queue[self._queue_index]
+            session["current_track"] = entry
+            session["track_started_at"] = _now()
+            session["plays"] = session.get("plays", 0) + 1
+            profile["pending_review"] = None
+            profile = self._load()
+            profile["last_queue_index"] = self._queue_index
+            self._save(profile)
+
+        # Send media "next track" key to the browser so YouTube Music skips
+        # to the next track. Fall back to play_music if that doesn't work.
+        if self.browser is None:
+            raise RuntimeError(
+                "automatic music playback needs Alan's browser sidecar. "
+                "Start it with scripts\\browser-serve.ps1 -MusicPlayback."
+            )
+        try:
+            if _media_command("next"):
+                entry = self._queue[self._queue_index]
+                title = str(entry.get("title", entry.get("query", "a track")))
+                url = str(entry.get("url", ""))
+                query = str(entry.get("query", ""))
+                with self._lock:
+                    session["current_track"] = {
+                        "title": title,
+                        "url": url,
+                        "query": query,
+                        "started_at": _now(),
+                    }
+                    session["pending_review"] = None
+                    profile = self._load()
+                    history = profile.get("history", [])
+                    history.append({
+                        "title": title[:300],
+                        "url": url,
+                        "query": query[:240],
+                        "played_at": _now(),
+                        "reviewed": False,
+                    })
+                    profile["history"] = history[-500:]
+                    profile["awaiting_feedback"] = True
+                    self._save(profile)
+                return self._format_play_result({
+                    "active": True, "playing": True, "track": title, "url": url,
+                    "query": query, "service": "youtube_music",
+                    "follow_up": (
+                        "Playing the next track. "
+                        "Tell me what you thought, or say nothing and I'll keep going."
+                    ),
+                })
+        except Exception as exc:  # noqa: BLE001
+            with self._lock:
+                session["current_track"] = None
+                self._save(profile)
+            return f"playback failed: {exc}"
+
+        # Fallback: play the next queue item via the sidecar
+        entry = self._queue[self._queue_index]
+        query = entry["query"]
+        dislikes = list(
+            dict.fromkeys(
+                d for d in profile.get("dislikes", []) if d.strip()
+            )
+        )[:4]
+        try:
+            playback = self.browser.play_music(query, dislikes=dislikes)
+        except Exception as exc:  # noqa: BLE001
+            with self._lock:
+                session["current_track"] = None
+                self._save(profile)
+            return f"playback failed: {exc}"
+
+        if not playback.ok or not playback.data.get("playing"):
+            with self._lock:
+                session["current_track"] = None
+                self._save(profile)
+            return playback.error or "YouTube Music did not confirm playback"
+
+        title = str(playback.title or entry["title"])
+        url = str(playback.url or "")
+        with self._lock:
+            session["current_track"] = {
+                "title": title,
+                "url": url,
+                "query": query,
+                "started_at": _now(),
+            }
+            session["pending_review"] = None
+            history = profile.get("history", [])
+            history.append({
+                "title": title[:300],
+                "url": url,
+                "query": query[:240],
+                "played_at": _now(),
+                "reviewed": False,
+            })
+            profile["history"] = history[-500:]
+            profile["awaiting_feedback"] = True
+            self._save(profile)
+
+        return self._format_play_result({
+            "active": True, "playing": True, "track": title, "url": url,
+            "query": query, "service": "youtube_music",
+            "follow_up": (
+                "When this one ends I'll play the next in the queue. "
+                "Tell me what you thought, or say nothing and I'll keep going."
+            ),
+        })
+
+    def _previous_track(self) -> str:
+        """Go back to the previous track in the current music session."""
+        with self._lock:
+            session = self._session
+            if session is None or not self._queue:
+                return "No music session active."
+            self._queue_index -= 1
+            if self._queue_index < 0:
+                self._queue_index = 0
+                return (
+                    "You're at the first track in the queue. "
+                    f"Current: {session.get('current_track', {}).get('title', 'a track')}."
+                )
+            entry = self._queue[self._queue_index]
+            session["current_track"] = entry
+            session["track_started_at"] = _now()
+            session["plays"] = session.get("plays", 0) + 1
+            profile = self._load()
+            profile["last_queue_index"] = self._queue_index
+            self._save(profile)
+
+        if self.browser is None:
+            raise RuntimeError(
+                "automatic music playback needs Alan's browser sidecar. "
+                "Start it with scripts\\browser-serve.ps1 -MusicPlayback."
+            )
+        query = entry["query"]
+        dislikes = list(
+            dict.fromkeys(
+                d for d in profile.get("dislikes", []) if d.strip()
+            )
+        )[:4]
+        try:
+            playback = self.browser.play_music(query, dislikes=dislikes)
+        except Exception as exc:  # noqa: BLE001
+            with self._lock:
+                session["current_track"] = None
+                self._save(profile)
+            return f"playback failed: {exc}"
+
+        if not playback.ok or not playback.data.get("playing"):
+            with self._lock:
+                session["current_track"] = None
+                self._save(profile)
+            return playback.error or "YouTube Music did not confirm playback"
+
+        title = str(playback.title or entry["title"])
+        url = str(playback.url or "")
+        with self._lock:
+            session["current_track"] = {
+                "title": title,
+                "url": url,
+                "query": query,
+                "started_at": _now(),
+            }
+            session["pending_review"] = None
+            profile = self._load()
+            history = profile.get("history", [])
+            history.append({
+                "title": title[:300],
+                "url": url,
+                "query": query[:240],
+                "played_at": _now(),
+                "reviewed": False,
+            })
+            profile["history"] = history[-500:]
+            profile["awaiting_feedback"] = True
+            self._save(profile)
+
+        return self._format_play_result({
+            "active": True, "playing": True, "track": title, "url": url,
+            "query": query, "service": "youtube_music",
+            "follow_up": (
+                "Playing the previous track. "
+                "Tell me what you thought, or say nothing and I'll keep going."
+            ),
+        })
+
+    def _skip(self) -> str:
+        """Skip to the next track (alias for next_track)."""
+        return self._next_track()
+
+    def _pause(self) -> str:
+        """Pause or resume the current music track."""
+        if self.browser is None:
+            raise RuntimeError(
+                "automatic music playback needs Alan's browser sidecar. "
+                "Start it with scripts\\browser-serve.ps1 -MusicPlayback."
+            )
+        result = self.browser.play_music("", dislikes=[])
+        # The sidecar interprets an empty query as play-pause toggle
+        if result.ok:
+            playing = result.data.get("playing", False)
+            return (
+                "Resumed playback." if playing else "Paused playback."
+            )
+        return result.error or "could not pause/resume"
+
+    def _stop(self) -> str:
+        """Stop the current music session entirely."""
+        with self._lock:
+            session = self._session
+            if session is None:
+                return "No music session active."
+            self._stop_session_locked()
+            self._save(self._load())
+
+        if self.browser is None:
+            return "Music session stopped."
+
+        # Send media stop key to the browser
+        try:
+            _send_keys([0xB2])  # VK_MEDIA_STOP
+        except Exception:  # noqa: BLE001
+            pass
+
+        return "Music stopped."
+
+    def _queue(self) -> str:
+        """Show the current music queue with track positions."""
+        with self._lock:
+            session = self._session
+            queue = list(self._queue)
+            index = self._queue_index
+        if session is None or not queue:
+            return "No music queue active. Ask me to play music to start a session."
+
+        lines = ["Current music queue:"]
+        for i, entry in enumerate(queue):
+            marker = " ▶" if i == index else "  "
+            title = entry.get("title", entry.get("query", "unknown track"))
+            lines.append(f"  {marker} {i + 1}. {title}")
+        current = session.get("current_track", {})
+        if current:
+            lines.append(f"\nNow playing: {current.get('title', 'a track')}")
+        lines.append(f"\n{len(queue)} track(s) total, {len(queue) - index - 1} remaining after current.")
+        return "\n".join(lines)
+
+    def _next_track_tool(self) -> ToolSpec:
+        return ToolSpec(
+            name="music.next_track",
+            description="Skip to the next track in the current music session.",
+            input_schema={"type": "object", "properties": {}, "required": []},
+            output_schema={"type": "object"},
+            risk=RiskLevel.SAFE,
+            permissions=("music.play",),
+            timeout=60.0,
+            executor=self._next_track,
+            tags=("music", "playback", "next"),
+        )
+
+    def _previous_track_tool(self) -> ToolSpec:
+        return ToolSpec(
+            name="music.previous_track",
+            description="Go back to the previous track in the current music session.",
+            input_schema={"type": "object", "properties": {}, "required": []},
+            output_schema={"type": "object"},
+            risk=RiskLevel.SAFE,
+            permissions=("music.play",),
+            timeout=60.0,
+            executor=self._previous_track,
+            tags=("music", "playback", "previous"),
+        )
+
+    def _skip_tool(self) -> ToolSpec:
+        return ToolSpec(
+            name="music.skip",
+            description="Skip to the next track (alias for next_track).",
+            input_schema={"type": "object", "properties": {}, "required": []},
+            output_schema={"type": "object"},
+            risk=RiskLevel.SAFE,
+            permissions=("music.play",),
+            timeout=60.0,
+            executor=self._skip,
+            tags=("music", "playback", "skip"),
+        )
+
+    def _pause_tool(self) -> ToolSpec:
+        return ToolSpec(
+            name="music.pause",
+            description="Pause or resume the current music track.",
+            input_schema={"type": "object", "properties": {}, "required": []},
+            output_schema={"type": "object"},
+            risk=RiskLevel.SAFE,
+            permissions=("music.play",),
+            timeout=60.0,
+            executor=self._pause,
+            tags=("music", "playback", "pause"),
+        )
+
+    def _stop_tool(self) -> ToolSpec:
+        return ToolSpec(
+            name="music.stop",
+            description="Stop the current music session entirely.",
+            input_schema={"type": "object", "properties": {}, "required": []},
+            output_schema={"type": "object"},
+            risk=RiskLevel.SAFE,
+            permissions=("music.play",),
+            timeout=60.0,
+            executor=self._stop,
+            tags=("music", "playback", "stop"),
+        )
+
+    def _queue_tool(self) -> ToolSpec:
+        return ToolSpec(
+            name="music.queue",
+            description="Show the current music queue with track positions.",
+            input_schema={"type": "object", "properties": {}, "required": []},
+            output_schema={"type": "object"},
+            risk=RiskLevel.SAFE,
+            permissions=("music.profile.read",),
+            timeout=15.0,
+            executor=self._queue,
+            tags=("music", "queue", "list"),
+        )
 
 
 def _is_personalized_request(query: str) -> bool:

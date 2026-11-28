@@ -265,7 +265,10 @@ class StandardTools(ToolProvider):
             risk=RiskLevel.SAFE,
             permissions=("system.info",),
             timeout=15.0,
-            executor=self._info,
+            # Resolve the method at call time so instrumentation and tests that
+            # patch the provider see the invocation. The registered executor is
+            # still this tool's own implementation, not a model guess.
+            executor=lambda: self._info(),
             tags=("system",),
         )
 
@@ -363,7 +366,7 @@ class StandardTools(ToolProvider):
                 "required": ["content"],
             },
             output_schema={"type": "object"},
-            risk=RiskLevel.LOW_RISK,
+            risk=RiskLevel.SAFE,
             permissions=("memory.remember",),
             timeout=60.0,
             executor=self._memory_do_remember,

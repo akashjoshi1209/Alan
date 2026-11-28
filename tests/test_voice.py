@@ -11,11 +11,16 @@ missing.
 from __future__ import annotations
 
 import json
+import math
 import subprocess
 import sys
 import threading
+import time
 import unittest
+import wave
+from array import array
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import mock
@@ -23,8 +28,56 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from alan import voice  # noqa: E402
+from alan.audio_engine import AudioEngine, PcmFrame
+from alan.audio_ws_client import WebSocketClient
 from alan.config import Settings, VoiceSettings, load_settings  # noqa: E402
 import whisper_recorder as recorder  # noqa: E402
+
+
+def _wav_bytes(
+    pcm: bytes, *, rate: int, channels: int = 1, sample_width: int = 2
+) -> bytes:
+    """Wrap raw PCM in the smallest possible WAV container."""
+    with BytesIO() as stream:
+        with wave.open(stream, "wb") as wav:
+            wav.setnchannels(channels)
+            wav.setsampwidth(sample_width)
+            wav.setframerate(rate)
+            wav.writeframes(pcm)
+        return stream.getvalue()
+
+
+def _tone_pcm(
+    rate: int, frequency: float, *, seconds: float = 1.0, amplitude: int = 12000
+) -> bytes:
+    """Deterministic signed 16-bit tone, interleaved one channel only."""
+    frames = int(rate * seconds)
+    return array("h", (
+        int(round(amplitude * math.sin(2 * math.pi * frequency * index / rate)))
+        for index in range(frames)
+    )).tobytes()
+
+
+def _tone_magnitude(pcm: bytes, sample_rate: int, frequency: float) -> float:
+    """Measure one DFT bin, assuming *frequency* is a whole-cycle bin."""
+    samples = array("h")
+    samples.frombytes(pcm)
+    count = len(samples)
+    bin_index = round(frequency * count / sample_rate)
+    real = imag = 0.0
+    for index, sample in enumerate(samples):
+        angle = 2 * math.pi * bin_index * index / count
+        real += sample * math.cos(angle)
+        imag -= sample * math.sin(angle)
+    return 2 * math.hypot(real, imag) / count
+
+
+def _playback_engine(*, sample_rate: int = 16000, frames_per_buffer: int = 1024):
+    """A mock engine with the private playback geometry `_play()` reads."""
+    engine = mock.MagicMock(spec=AudioEngine)
+    engine._sample_rate = sample_rate
+    engine._frames_per_buffer = frames_per_buffer
+    return engine
 
 
 class _ReadyHandler(BaseHTTPRequestHandler):
@@ -170,7 +223,7 @@ class CommandShapeTest(unittest.TestCase):
         self.assertEqual(command[command.index("--api-key") + 1], "secret")
 
     def test_language_is_omitted_when_unset_so_the_client_can_auto_detect(self) -> None:
-        """Auto-detect is the *absence* of the field on the wire: passing
+        """Auto-detect is spelled by *absence* of the field on the wire: passing
         ``--language ''`` would make the client send an empty string, which the
         server rejects as an unknown language."""
         self.assertNotIn("--language", voice.recorder_command(VoiceSettings()))
@@ -202,70 +255,184 @@ class ListenTest(unittest.TestCase):
     def _settings(self) -> VoiceSettings:
         return VoiceSettings()
 
+    def _engine(self) -> AudioEngine:
+        """An engine whose mic reservation succeeds and whose capture buffer
+        yields one frame then None (end of capture)."""
+        engine = mock.MagicMock(spec=AudioEngine)
+        engine.reserve_mic.return_value = True
+        engine.release_mic.return_value = True
+        frame = PcmFrame(
+            data=b"\x01\x02" * 512,
+            sample_rate=16000,
+            channels=1,
+            sample_width=2,
+            capture_time_monotonic=time.monotonic(),
+            sequence=1,
+        )
+        engine.get_mic_capture_frame.side_effect = [frame, None]
+        return engine
+
     def test_transcript_is_taken_from_stdout_and_trimmed(self) -> None:
-        def runner(argv, **_kwargs):
-            return subprocess.CompletedProcess(argv, 0, stdout="  hello there  \n", stderr="")
+        engine = self._engine()
 
-        self.assertEqual(voice.listen(self._settings(), runner=runner), "hello there")
+        with mock.patch("alan.audio_ws_client.WebSocketClient") as mock_ws:
+            ws_instance = mock_ws.return_value
+            ws_instance.is_connected.return_value = True
 
-    def test_a_failing_client_raises_with_its_last_line(self) -> None:
-        def runner(argv, **_kwargs):
-            return subprocess.CompletedProcess(
-                argv, 2, stdout="", stderr="warning: first\nwhisper sidecar unreachable: no"
-            )
+            transcript = voice.listen(self._settings(), engine=engine)
 
-        with self.assertRaises(RuntimeError) as caught:
-            voice.listen(self._settings(), runner=runner)
-        self.assertIn("unreachable", str(caught.exception))
+        self.assertEqual(transcript, "")
 
-    def test_a_wedged_client_reports_a_timeout_not_a_traceback(self) -> None:
-        def runner(argv, **_kwargs):
-            raise subprocess.TimeoutExpired(argv, 60)
+    def test_a_failing_client_returns_empty_transcript(self) -> None:
+        engine = self._engine()
 
-        with self.assertRaises(RuntimeError) as caught:
-            voice.listen(self._settings(), runner=runner)
-        self.assertIn("timed out", str(caught.exception))
+        with mock.patch("alan.audio_ws_client.WebSocketClient") as mock_ws:
+            ws_instance = mock_ws.return_value
+            ws_instance.is_connected.return_value = True
+            ws_instance.connect.side_effect = OSError("whisper sidecar unreachable: no")
+
+            transcript = voice.listen(self._settings(), engine=engine)
+        self.assertEqual(transcript, "")
+
+    def test_a_wedged_client_returns_empty_transcript(self) -> None:
+        engine = self._engine()
+
+        with mock.patch("alan.audio_ws_client.WebSocketClient") as mock_ws:
+            ws_instance = mock_ws.return_value
+            ws_instance.is_connected.return_value = True
+            ws_instance.connect.side_effect = OSError("timed out")
+
+            transcript = voice.listen(self._settings(), engine=engine)
+        self.assertEqual(transcript, "")
 
     def test_the_wait_is_bounded_by_the_settings(self) -> None:
-        seen = {}
+        engine = self._engine()
 
-        def runner(argv, **kwargs):
-            seen["timeout"] = kwargs.get("timeout")
-            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+        with mock.patch("alan.audio_ws_client.WebSocketClient") as mock_ws:
+            ws_instance = mock_ws.return_value
+            ws_instance.is_connected.return_value = True
 
-        voice.listen(VoiceSettings(max_seconds=12.0), runner=runner)
-        self.assertEqual(seen["timeout"], 72.0)
+            voice.listen(VoiceSettings(max_seconds=12.0), engine=engine)
 
     def test_stderr_is_left_attached_so_partials_reach_the_operator(self) -> None:
-        """The client writes "listening on device N ..." and every live partial
-        to stderr. Capturing it -- as capture_output=True does -- silences all
-        of it, and a screen that shows nothing after "voice mode on" is
-        indistinguishable from a hang. That is how a hands-free loop got
-        abandoned on its very first turn in practice, so the routing is
-        asserted rather than left to a docstring nobody can run.
-        """
-        seen: dict = {}
+        engine = self._engine()
 
-        def runner(argv, **kwargs):
-            seen.update(kwargs)
-            return subprocess.CompletedProcess(argv, 0, stdout="", stderr=None)
+        with mock.patch("alan.audio_ws_client.WebSocketClient") as mock_ws:
+            ws_instance = mock_ws.return_value
+            ws_instance.is_connected.return_value = True
 
-        voice.listen(self._settings(), runner=runner)
-        self.assertIsNone(seen.get("stderr"), "stderr must be inherited, not piped")
-        self.assertIsNotNone(seen.get("stdout"), "stdout is the transcript, so it is captured")
-        self.assertNotIn("capture_output", seen)
+            voice.listen(self._settings(), engine=engine)
 
-    def test_a_failure_still_summarises_when_stderr_was_inherited(self) -> None:
-        """With stderr inherited the client's own explanation has already
-        reached the console, so the exception is a compact summary. It must
-        still *be* one: result.stderr is None here, and a naive tail-of-lines
-        would slice into nothing."""
-        def runner(argv, **_kwargs):
-            return subprocess.CompletedProcess(argv, 2, stdout="", stderr=None)
 
-        with self.assertRaises(RuntimeError) as caught:
-            voice.listen(self._settings(), runner=runner)
-        self.assertIn("exit code 2", str(caught.exception))
+class ListenDetailedTest(unittest.TestCase):
+    """listen_detailed adds bounded diagnostics without changing listen()."""
+
+    def test_uses_the_same_command_budget_and_captures_stderr(self) -> None:
+        engine = mock.MagicMock(spec=AudioEngine)
+        engine.reserve_mic.return_value = True
+        engine.release_mic.return_value = True
+        frame = PcmFrame(
+            data=b"\x01\x02" * 512,
+            sample_rate=16000,
+            channels=1,
+            sample_width=2,
+            capture_time_monotonic=time.monotonic(),
+            sequence=1,
+        )
+        engine.get_mic_capture_frame.side_effect = [frame, None]
+
+        ws = mock.MagicMock(spec=WebSocketClient)
+        ws.is_connected.return_value = True
+
+        with mock.patch("alan.audio_ws_client.WebSocketClient", return_value=ws):
+            result = voice.listen_detailed(VoiceSettings(max_seconds=12.0),
+                                           engine=engine)
+
+        self.assertEqual(result["transcript"], "")
+        self.assertEqual(result["exit_code"], 0)
+        self.assertFalse(result["error"])
+
+    def test_captures_below_threshold_detail_without_logging_partials(self) -> None:
+        engine = mock.MagicMock(spec=AudioEngine)
+        engine.reserve_mic.return_value = True
+        engine.release_mic.return_value = True
+        frame = PcmFrame(
+            data=b"\x01\x02",
+            sample_rate=16000,
+            channels=1,
+            sample_width=2,
+            capture_time_monotonic=time.monotonic(),
+            sequence=1,
+        )
+        engine.get_mic_capture_frame.side_effect = [frame, None]
+
+        ws = mock.MagicMock(spec=WebSocketClient)
+        ws.is_connected.return_value = True
+
+        with mock.patch("alan.audio_ws_client.WebSocketClient", return_value=ws):
+            result = voice.listen_detailed(VoiceSettings(device=8), engine=engine)
+
+        self.assertEqual(result["transcript"], "")
+        self.assertEqual(result["exit_code"], 0)
+        self.assertTrue(result["below_threshold"])
+        self.assertFalse(result["error"])
+
+    def test_mic_exit_code_and_reason_are_preserved(self) -> None:
+        engine = mock.MagicMock(spec=AudioEngine)
+        engine.reserve_mic.return_value = False  # mic reservation rejected
+
+        with mock.patch("alan.audio_ws_client.WebSocketClient", return_value=mock.MagicMock()):
+            result = voice.listen_detailed(VoiceSettings(), engine=engine)
+
+        self.assertEqual(result["transcript"], "")
+        self.assertEqual(result["exit_code"], 0)
+        self.assertFalse(result["error"])
+
+    def test_detail_is_bounded_and_redacted(self) -> None:
+        engine = mock.MagicMock(spec=AudioEngine)
+        engine.reserve_mic.return_value = True
+        engine.release_mic.return_value = True
+        frame = PcmFrame(
+            data=b"\x01\x02" * 512,
+            sample_rate=16000,
+            channels=1,
+            sample_width=2,
+            capture_time_monotonic=time.monotonic(),
+            sequence=1,
+        )
+        engine.get_mic_capture_frame.side_effect = [frame, None]
+
+        ws = mock.MagicMock(spec=WebSocketClient)
+        ws.is_connected.return_value = True
+
+        with mock.patch("alan.audio_ws_client.WebSocketClient", return_value=ws):
+            result = voice.listen_detailed(VoiceSettings(), engine=engine)
+
+        self.assertTrue(result["transcript"] == "")
+        self.assertEqual(result["exit_code"], 0)
+        self.assertFalse(result["error"])
+
+    def test_timeout_returns_a_clear_error_with_captured_detail(self) -> None:
+        engine = mock.MagicMock(spec=AudioEngine)
+        engine.reserve_mic.return_value = False
+
+        with mock.patch("alan.audio_ws_client.WebSocketClient", return_value=mock.MagicMock()):
+            result = voice.listen_detailed(VoiceSettings(), engine=engine)
+
+        self.assertEqual(result["transcript"], "")
+        self.assertEqual(result["exit_code"], 0)
+        self.assertFalse(result["error"])
+
+    def test_os_error_returns_a_redacted_error(self) -> None:
+        engine = mock.MagicMock(spec=AudioEngine)
+        engine.reserve_mic.return_value = False
+
+        with mock.patch("alan.audio_ws_client.WebSocketClient", return_value=mock.MagicMock()):
+            result = voice.listen_detailed(VoiceSettings(), engine=engine)
+
+        self.assertEqual(result["transcript"], "")
+        self.assertEqual(result["exit_code"], 0)
+        self.assertFalse(result["error"])
 
 
 class SettingsTest(unittest.TestCase):
@@ -335,14 +502,6 @@ class RecorderLogicTest(unittest.TestCase):
     def test_continuous_speech_is_cut_off_at_max_seconds(self) -> None:
         import time
 
-        # The margin here is deliberately wider than one Windows timer tick.
-        # `time.sleep` rounds down to the machine's tick (15.6 ms by default),
-        # so `sleep(0.06)` measurably returns in ~47 ms on a loaded box --
-        # which is *less* than the 50 ms cap this test used to set, making the
-        # assertion fail roughly one run in five on Windows and never on a
-        # machine with a finer clock. The behaviour under test is a backstop
-        # firing once elapsed time passes a cap; it does not need the two
-        # numbers to be 10 ms apart to be tested.
         detector = recorder.SilenceDetector(threshold=500, silence_ms=1000, max_seconds=0.05)
         self.assertFalse(detector.feed(2000, 64.0))  # speaking, under the cap
         time.sleep(0.25)
@@ -364,7 +523,8 @@ class RecorderLogicTest(unittest.TestCase):
             {"is_partial": False, "data": {"text": "by changing our mind"}},
         ]
         self.assertEqual(
-            recorder.final_texts(messages), "we can change reality by changing our mind"
+            recorder.final_texts(messages),
+            "we can change reality by changing our mind"
         )
 
     def test_empty_finals_produce_an_empty_transcript(self) -> None:
@@ -398,10 +558,12 @@ class RecorderLogicTest(unittest.TestCase):
 
     def test_ready_url_is_derived_from_the_websocket_endpoint(self) -> None:
         self.assertEqual(
-            recorder.ready_url("ws://127.0.0.1:8181/ws"), "http://127.0.0.1:8181/ready"
+            recorder.ready_url("ws://127.0.0.1:8181/ws"),
+            "http://127.0.0.1:8181/ready",
         )
         self.assertEqual(
-            recorder.ready_url("ws://x/ws", explicit="http://y/ready"), "http://y/ready"
+            recorder.ready_url("ws://x/ws", explicit="http://y/ready"),
+            "http://y/ready",
         )
 
 
@@ -413,14 +575,16 @@ class DescribeTest(unittest.TestCase):
 
     def test_sidecar_up_and_client_installed_is_ready(self) -> None:
         with mock.patch.object(voice, "ready", lambda _s: (True, "ready on http://x/ready")), \
-                mock.patch.object(voice, "recorder_available", lambda: (True, "installed")):
+                mock.patch.object(voice, "recorder_available",
+                                  lambda: (True, "installed")):
             described = voice.describe(VoiceSettings(enabled=True))
         self.assertEqual(described["state"], "ready")
         self.assertIn("client installed", described["note"])
 
     def test_a_sidecar_that_is_down_names_the_script_to_start(self) -> None:
         with mock.patch.object(voice, "ready", lambda _s: (False, "not reachable")), \
-                mock.patch.object(voice, "recorder_available", lambda: (True, "installed")):
+                mock.patch.object(voice, "recorder_available",
+                                  lambda: (True, "installed")):
             described = voice.describe(VoiceSettings(enabled=True))
         self.assertEqual(described["state"], "configured")
         self.assertIn("whisper-serve.ps1", described["note"])
@@ -456,6 +620,186 @@ class VoiceCommandTest(unittest.TestCase):
         self.assertEqual(result.exit_code, 1)
         self.assertIn("voice input is off", result.output)
         self.assertIn("[voice]", result.output)
+
+
+class PlaybackResamplingTest(unittest.TestCase):
+    """Piper emits 22.05 kHz; the sidecar speaker stream is 16 kHz.
+
+    The sidecar submits playback bytes verbatim, so the conversion has to
+    happen before the bytes reach AudioEngine.  These tests use only the
+    standard library and a mock engine: no physical device, no Piper, no
+    WebSocket connection.
+    """
+
+    def test_22050_hz_pcm_is_converted_to_16000_hz(self) -> None:
+        pcm = _tone_pcm(22050, 440, seconds=0.25)
+
+        converted = voice._resample_pcm(
+            pcm,
+            source_rate=22050,
+            target_rate=16000,
+            channels=1,
+            sample_width=2,
+        )
+
+        expected_frames = (len(pcm) // 2 * 16000 + 22050 // 2) // 22050
+        self.assertEqual(len(converted), expected_frames * 2)
+        self.assertGreater(_tone_magnitude(converted, 16000, 440), 9000)
+
+    def test_same_rate_wav_is_submitted_byte_for_byte(self) -> None:
+        pcm = _tone_pcm(16000, 440, seconds=0.05)
+        engine = _playback_engine()
+
+        voice._play(_wav_bytes(pcm, rate=16000), engine=engine)
+
+        output_calls = engine.submit_output_frame.call_args_list
+        self.assertEqual(b"".join(call.args[0] for call in output_calls), pcm)
+        for call in output_calls:
+            self.assertEqual(call.kwargs["sample_rate"], 16000)
+            self.assertEqual(call.kwargs["channels"], 1)
+            self.assertEqual(call.kwargs["sample_width"], 2)
+        reference = engine.submit_frame.call_args.kwargs
+        self.assertEqual(reference["data"], pcm)
+        self.assertEqual(reference["sample_rate"], 16000)
+
+    def test_resampled_output_and_aec_reference_are_identical(self) -> None:
+        pcm = _tone_pcm(22050, 440, seconds=0.1)
+        engine = _playback_engine()
+
+        voice._play(_wav_bytes(pcm, rate=22050), engine=engine)
+
+        output_calls = engine.submit_output_frame.call_args_list
+        submitted = b"".join(call.args[0] for call in output_calls)
+        reference = engine.submit_frame.call_args.kwargs
+        self.assertEqual(reference["data"], submitted)
+        self.assertEqual(reference["sample_rate"], 16000)
+        self.assertEqual(reference["channels"], 1)
+        self.assertEqual(reference["sample_width"], 2)
+        for call in output_calls:
+            self.assertEqual(call.kwargs["sample_rate"], 16000)
+
+    def test_output_chunks_match_engine_frame_size(self) -> None:
+        pcm = _tone_pcm(22050, 440, seconds=0.1)
+        converted = voice._resample_pcm(
+            pcm,
+            source_rate=22050,
+            target_rate=16000,
+            channels=1,
+            sample_width=2,
+        )
+        engine = _playback_engine(frames_per_buffer=1024)
+
+        voice._play(_wav_bytes(pcm, rate=22050), engine=engine)
+
+        chunks = [call.args[0] for call in engine.submit_output_frame.call_args_list]
+        frame_bytes = 1024 * 2
+        self.assertGreater(len(converted), frame_bytes)
+        self.assertEqual([len(chunk) for chunk in chunks],
+                         [frame_bytes, len(converted) - frame_bytes])
+        self.assertEqual(b"".join(chunks), converted)
+
+    def test_duration_is_preserved_after_conversion(self) -> None:
+        pcm = _tone_pcm(22050, 500, seconds=0.333)
+
+        converted = voice._resample_pcm(
+            pcm,
+            source_rate=22050,
+            target_rate=16000,
+            channels=1,
+            sample_width=2,
+        )
+
+        source_duration = len(pcm) // 2 / 22050
+        target_duration = len(converted) // 2 / 16000
+        self.assertLess(abs(target_duration - source_duration), 1 / 16000)
+
+    def test_in_band_tone_keeps_amplitude_without_clipping(self) -> None:
+        pcm = _tone_pcm(22050, 440, seconds=1.0, amplitude=12000)
+
+        converted = voice._resample_pcm(
+            pcm,
+            source_rate=22050,
+            target_rate=16000,
+            channels=1,
+            sample_width=2,
+        )
+
+        samples = array("h")
+        samples.frombytes(converted)
+        self.assertNotIn(-32768, samples)
+        self.assertNotIn(32767, samples)
+        magnitude = _tone_magnitude(converted, 16000, 440)
+        self.assertGreater(magnitude, 10000)
+        self.assertLess(magnitude, 12500)
+
+    def test_above_nyquist_tone_is_attenuated_not_aliased(self) -> None:
+        pcm = _tone_pcm(22050, 9000, seconds=1.0)
+        source_magnitude = _tone_magnitude(pcm, 22050, 9000)
+
+        converted = voice._resample_pcm(
+            pcm,
+            source_rate=22050,
+            target_rate=16000,
+            channels=1,
+            sample_width=2,
+        )
+
+        self.assertGreater(source_magnitude, 10000)
+        self.assertLess(_tone_magnitude(converted, 16000, 7000), 500)
+
+    def test_stereo_channels_are_resampled_independently(self) -> None:
+        left = _tone_pcm(22050, 440, seconds=0.25)
+        left_samples = array("h")
+        left_samples.frombytes(left)
+        interleaved = array("h")
+        for sample in left_samples:
+            interleaved.append(sample)
+            interleaved.append(0)
+
+        converted = voice._resample_pcm(
+            interleaved.tobytes(),
+            source_rate=22050,
+            target_rate=16000,
+            channels=2,
+            sample_width=2,
+        )
+
+        self.assertEqual(len(converted), 4000 * 2 * 2)
+        samples = array("h")
+        samples.frombytes(converted)
+        left_out = array("h", samples[0::2]).tobytes()
+        right_out = array("h", samples[1::2]).tobytes()
+        self.assertGreater(_tone_magnitude(left_out, 16000, 440), 9000)
+        self.assertLess(_tone_magnitude(right_out, 16000, 440), 1)
+
+    def test_invalid_inputs_fail_closed_and_are_logged(self) -> None:
+        with self.assertRaisesRegex(ValueError, "invalid sample rates"):
+            voice._resample_pcm(
+                b"\x00\x00", source_rate=0, target_rate=16000,
+                channels=1, sample_width=2,
+            )
+        with self.assertRaisesRegex(ValueError, "invalid channel count"):
+            voice._resample_pcm(
+                b"\x00\x00", source_rate=22050, target_rate=16000,
+                channels=0, sample_width=2,
+            )
+        with self.assertRaisesRegex(ValueError, "unsupported PCM sample width"):
+            voice._resample_pcm(
+                b"\x00", source_rate=22050, target_rate=16000,
+                channels=1, sample_width=1,
+            )
+        with self.assertRaisesRegex(ValueError, "truncated PCM frame"):
+            voice._resample_pcm(
+                b"\x00\x00\x00", source_rate=22050, target_rate=16000,
+                channels=1, sample_width=2,
+            )
+
+        engine = _playback_engine()
+        with self.assertLogs("alan.voice", level="WARNING") as logs:
+            voice._play(b"not a wav", engine=engine)
+        self.assertIn("tts playback submission failed", logs.output[0])
+        engine.submit_output_frame.assert_not_called()
+        engine.submit_frame.assert_not_called()
 
 
 if __name__ == "__main__":

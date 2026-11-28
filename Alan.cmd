@@ -12,14 +12,15 @@ setlocal
 set "ALAN_HOME=%~dp0"
 if "%ALAN_HOME:~-1%"=="\" set "ALAN_HOME=%ALAN_HOME:~0,-1%"
 
-rem Self-contained environment: nothing is read from a host Python install,
-rem and the bundled Ollama keeps its own port (11435) so it cannot collide
-rem with a host-installed one on 11434.
+rem Self-contained Python environment: nothing is read from a host Python
+rem install. Ollama uses the verified host install on 11434 and its model
+rem store so the configured qwen3.5/qwen3-vl models are available after a
+rem restart; the bundled fallback is only started on that same port.
 set "PYTHONPATH=%ALAN_HOME%\src"
 set "PYTHONUTF8=1"
 set "PYTHONDONTWRITEBYTECODE=1"
-set "OLLAMA_MODELS=%ALAN_HOME%\models"
-set "OLLAMA_HOST=127.0.0.1:11435"
+set "OLLAMA_MODELS=%USERPROFILE%\.ollama\models"
+set "OLLAMA_HOST=127.0.0.1:11434"
 set "PATH=%ALAN_HOME%\env\python;%ALAN_HOME%\env\python\Scripts;%PATH%"
 
 if /i "%~1"=="voice" (

@@ -1,0 +1,34 @@
+{
+  "version": 1,
+  "historyId": "ed12717f-049c-4de7-bb69-64a577675042",
+  "currentRevision": null,
+  "pendingChanges": false,
+  "files": {
+    "index.html": {
+      "hash": "9e093004cc9318931add392b9068c13604801542e2fa632fc115f08c64b3a9d9",
+      "content": "C:\\Users\\joshi\\.cache\\hyperframes\\history\\ed12717f-049c-4de7-bb69-64a577675042\\blobs\\9e\\9e093004cc9318931add392b9068c13604801542e2fa632fc115f08c64b3a9d9"
+    }
+  },
+  "revisions": {},
+  "checks": {
+    "latest": null,
+    "revisions": {},
+    "unversioned": []
+  },
+  "snapshots": {
+    "latest": null,
+    "revisions": {},
+    "unversioned": []
+  },
+  "renders": {
+    "latest": {
+      "id": "d1bd044a-2c8d-4579-9360-17fadfcb14d9",
+      "completedAt": 1794425136897,
+      "output": "C:\\work\\Alan\\my-video\\renders\\my-video_2026-11-12_00-54-52.mp4",
+      "status": "completed",
+      "revision": null
+    },
+    "retainedRevisions": []
+  },
+  "pendingArtifactCleanup": []
+}

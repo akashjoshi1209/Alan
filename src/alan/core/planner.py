@@ -21,7 +21,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ..interfaces.model import ModelCategory, ModelProvider
-from ..interfaces.types import RiskLevel
+from ..interfaces.types import RiskLevel, tools_disallowed
+from ..tools.opening import looks_like_url
 
 if TYPE_CHECKING:  # pragma: no cover - import cycle avoidance, typing only
     from ..ecc.catalog import EccCatalog, Skill
@@ -56,6 +57,11 @@ class Plan:
     complexity: int = 1
     needs_memory: bool = True
     rationale: str = ""
+    #: True when the request names a tool whose real result must be shown to
+    #: the user. The orchestrator then skips generation: a model cannot be
+    #: trusted to restate a backend result it never saw, and must never turn
+    #: tool-call syntax into an answer.
+    direct_result: bool = False
 
     def to_dict(self) -> dict:
         return {
@@ -65,11 +71,106 @@ class Plan:
             "complexity": self.complexity,
             "needs_memory": self.needs_memory,
             "rationale": self.rationale,
+            "direct_result": self.direct_result,
             "steps": [s.to_dict() for s in self.steps],
         }
 
     def actions(self) -> list[str]:
         return [s.action for s in self.steps]
+
+
+#: Plan actions that the planner can emit, mapped to the tool that provides
+#: them. Mirrors ``_CAPABILITY_HANDLERS`` in ``orchestrator.py`` but lives here
+#: so the planner can filter without importing the orchestrator (which imports
+#: the planner, creating a cycle).
+_ACTION_TO_TOOL = {
+    "search_web": "web.search",
+    "open_target": "system.open",
+    "analyze_repo": "code.analyze",
+    "code": "code.edit",
+    "run_tests": "code.test",
+    "review_diff": "code.review",
+    "vibecoder_delegate": "vibecoder.delegate",
+    "vibecoder_inspect": "vibecoder.inspect",
+    "vibecoder_report": "vibecoder.report",
+    "schedule_add": "schedule.add",
+    "schedule_list": "schedule.list",
+    "schedule_remove": "schedule.remove",
+    "load_skill": "skill.read",
+    "fs_read": "filesystem.read",
+    "fs_list": "filesystem.list",
+    "system_info": "system.info",
+    "fs_write": "filesystem.write",
+    "fs_delete": "filesystem.delete",
+    "kb_search": "knowledge.search",
+    "kb_ingest": "knowledge.ingest",
+    "music_taste": "music.taste",
+    "music_rate": "music.rate",
+    "music_feedback": "music.feedback",
+    "music_status": "music.status",
+    "music_discover": "music.discover",
+    "music_history": "music.history",
+    "music_export": "music.export_playlist",
+    "music_publish": "music.publish_playlist",
+    "music_play": "music.play",
+    "music_next": "music.next_track",
+    "music_stop": "music.stop",
+    "camera.capture_frame": "camera.capture_frame",
+    "vision.analyze": "vision.analyze",
+    # Explicit, hand-authored plans only: there is no natural-language rule
+    # that emits this action. The executor validates its bounded step list.
+    "phone_task": "phone.task",
+    "memory.remember": "memory.remember",
+    "memory.search": "memory.search",
+    "web_open": "web.open",
+    "forget": "memory.forget",
+}
+
+
+def _filter_steps_for_tools(
+    plan: Plan, allowed_tools: frozenset[str] | None
+) -> Plan:
+    """Return ``plan`` with any step naming a tool outside ``allowed_tools``
+    replaced by an ``answer`` step.
+
+    Steps whose action is not in ``_ACTION_TO_TOOL`` (e.g. ``answer``) are
+    left untouched because they do not need a tool. When ``allowed_tools`` is
+    ``None`` the plan is returned unchanged.
+    """
+    if allowed_tools is None:
+        return plan
+
+    filtered_steps: list[Step] = []
+    blocked = False
+    for step in plan.steps:
+        tool = _ACTION_TO_TOOL.get(step.action)
+        if tool is not None and tool not in allowed_tools:
+            blocked = True
+            filtered_steps.append(
+                Step(
+                    "answer",
+                    f"{step.description} (tool {tool!r} not authorized)",
+                    {"query": step.arguments.get("query", ""), "refused": tool},
+                    RiskLevel.SAFE,
+                )
+            )
+        else:
+            filtered_steps.append(step)
+
+    return Plan(
+        goal=plan.goal,
+        steps=filtered_steps,
+        category=plan.category,
+        intent=plan.intent,
+        complexity=plan.complexity,
+        needs_memory=plan.needs_memory,
+        rationale=plan.rationale,
+        #: Keep ``direct_result`` when the plan was originally direct: a blocked
+        #: step is rendered as a deterministic refusal by the orchestrator's
+        #: direct branch rather than falling through to the model (which would
+        #: echo raw tool-call syntax).
+        direct_result=plan.direct_result,
+    )
 
 
 class Planner(ABC):
@@ -78,8 +179,19 @@ class Planner(ABC):
     name: str = "planner"
 
     @abstractmethod
-    def plan(self, request: str, *, context: str = "") -> Plan:
-        """Produce a plan. Must not raise for ordinary ambiguity."""
+    def plan(
+        self,
+        request: str,
+        *,
+        context: str = "",
+        allowed_tools: frozenset[str] | None = None,
+    ) -> Plan:
+        """Produce a plan. Must not raise for ordinary ambiguity.
+
+        ``allowed_tools``, when provided, restricts which tools the plan may
+        reference; steps naming tools outside the list are replaced with
+        ``answer`` steps by :meth:`_filter_steps_for_tools`.
+        """
 
 
 # -- heuristics -----------------------------------------------------------
@@ -113,6 +225,12 @@ _CODING_CHANGE = re.compile(
 _VIBECODER = re.compile(
     r"\b(vibecoder|vibe ?coder|my coding agent|use the coder)\b", re.I
 )
+_VIBECODER_NEGATION = re.compile(
+    r"\b(?:do\s+not|don't|never|not|no)\b.{0,80}?\bvibecoder\b"
+    r"|\bvibecoder\b.{0,80}?\b(?:do\s+not|don't|never|not|no)\b", re.I
+)
+#: Negation can appear before ("do not use VibeCoder") or after
+#: ("VibeCoder is not allowed") the name. Both must block delegation.
 #: "read math.js and tell me what it does" is a request to *read code*, not to
 #: chat. It matched nothing above, so it degraded to ``intent=chat`` and the file
 #: was never opened -- the user asked to be shown a file and got an opinion about
@@ -136,7 +254,32 @@ _CODE_READ = re.compile(
 )
 _MEMORY = re.compile(
     r"\b(remember|recall|forget|my preference|i prefer|note that|"
-    r"what do you know|do you remember)\b",
+    r"what do you know|do you remember|"
+    r"long.?term memory|short.?term memory|my memory)\b",
+    re.I,
+)
+#: Memory write intent: explicitly storing something to Alan's memory store.
+#: Requires a store/keep verb within 40 chars of "memory" to avoid matching
+#: "computer memory", "memory leak", etc.
+_MEMORY_WRITE = re.compile(
+    r"\b(save|store|write|keep|record|log)\b.{0,40}?\bmemory\b", re.I
+)
+#: Memory search intent: explicitly searching Alan's memory store.
+_MEMORY_SEARCH = re.compile(
+    r"\b(search|find|look up|recall|retrieve)\b.{0,40}?\bmemory\b", re.I
+)
+#: Natural-language recall of a personal preference or fact: "What is my
+#: favorite editor?", "What's my preferred terminal?", "Do you know my
+#: timezone?". These are questions about previously stored personal facts,
+#: not requests for general advice. The pattern requires a question starter,
+#: a possessive ("my" / "the user's"), and a preference word within a short
+#: distance, so it does not match every question containing "my" or "favorite"
+#: (e.g. "what is my test command?" is not a memory recall).
+_MEMORY_RECALL = re.compile(
+    r"\b(?:what(?:'s| is| are)|do you (?:know|remember)|can you (?:tell|remember))\b"
+    r"[^.?!\n]{0,50}?\b(?:my|the user'?s)\b"
+    r"[^.?!\n]{0,40}?\b(?:favorite|preferred|prefer|timezone|editor|terminal|"
+    r"shell|color|colour|theme|language|font|pronoun|pronouns)\b",
     re.I,
 )
 # Music is intentionally recognised before general research/opening.  These
@@ -164,6 +307,22 @@ _MUSIC_PUBLISH = re.compile(
     re.I,
 )
 _MUSIC_STATUS = re.compile(r"\b(?:music (?:taste|profile|preferences)|what music do i like)\b", re.I)
+#: Negation can appear before ("do not play music") or after ("music is not
+#: allowed") the music keyword. Both must block music intent.
+_MUSIC_NEGATION = re.compile(
+    r"\b(?:do\s+not|don't|never|not|no)\b.{0,80}?\b(?:play|discover|find|recommend|music|song|songs)\b"
+    r"|\b(?:play|discover|find|recommend|music|song|songs)\b.{0,80}?\b(?:do\s+not|don't|never|not|no)\b",
+    re.I,
+)
+#: "stop the music" / "stop music" → stop the current session.
+_MUSIC_STOP = re.compile(r"\b(?:stop|halt)\b[^.?!]{0,30}\bmusic\b", re.I)
+#: "play next song" / "next song" / "skip this song" → skip to next track.
+_MUSIC_NEXT = re.compile(
+    r"\b(?:next|skip)\b[^.?!]{0,30}\b(?:song|track|music)\b"
+    r"|\bplay\s+next\b"
+    r"|\bskip\s+(?:this\s+)?(?:song|track)\b",
+    re.I,
+)
 #: A request to do something *later*, on a schedule. Checked before the memory
 #: intent, because "remember to water the plants every day" is an instruction
 #: to schedule -- not a fact about the user to store -- and before research,
@@ -392,6 +551,13 @@ _FS_TOKEN = re.compile(r'"[^"\n]+"|\'[^\']+\'|\S+')
 #: A path's file extension. Separates "read D:/work/notes" (a directory, so a
 #: listing) from "read D:/work/notes.txt" (a file, so a read).
 _FS_EXT = re.compile(r"\.\w{1,6}$")
+#: Namespaced tool names look like filenames to ``_FS_EXT`` ("filesystem.read"
+#: ends in ".read"). They are instructions, never the path being operated on.
+_TOOL_NAME_TOKEN = re.compile(
+    r"^(?:filesystem|memory|web|system|shell|code|browser|app|vibecoder)"
+    r"\.[A-Za-z_]+$",
+    re.I,
+)
 
 
 def _fs_path(text: str, *, allow_filename: bool = False) -> str | None:
@@ -413,7 +579,7 @@ def _fs_path(text: str, *, allow_filename: bool = False) -> str | None:
         # Trailing sentence punctuation: "open D:/notes.txt." is one path,
         # not a path ending in a period.
         token = token.rstrip(".,;:!?)]}")
-        if not token or "://" in token:
+        if not token or "://" in token or _TOOL_NAME_TOKEN.fullmatch(token):
             continue
         if re.match(r"^[A-Za-z]:[/\\]", token):
             return token
@@ -577,6 +743,203 @@ def _filesystem_plan(text: str) -> Plan | None:
                 needs_memory=True,
                 rationale="request reads a file at an explicit path",
             )
+    return None
+
+
+#: Finds the first URL-like token anywhere in a request string. Used to route
+#: "read https://example.com"-style requests to web.open even when the verb is
+#: not in _OPEN_VERB.
+_URL_IN_TEXT = re.compile(r'https?://[^\s<>"\']+', re.I)
+
+
+def _url_in_text(text: str) -> str | None:
+    """Return the first URL found in ``text``, or ``None``.
+
+    Strips trailing sentence punctuation and verifies the candidate looks like
+    a URL (not a local path with a drive letter, etc.).
+    """
+    match = _URL_IN_TEXT.search(text or "")
+    if not match:
+        return None
+    url = match.group(0).rstrip(".,;:!?")
+    if looks_like_url(url):
+        return url
+    return None
+
+
+#: Explicit, namespaced tool requests. A user who writes ``filesystem.list``
+#: has named the exact capability; inferring "chat" from the surrounding prose
+#: and letting the model invent tool-call JSON is what produced the raw
+#: ``{"tool": ...}`` answers this map prevents.
+_EXPLICIT_TOOL_PATTERNS = {
+    "filesystem.list": r"\bfilesystem\s*\.\s*list\b",
+    "filesystem.read": r"\bfilesystem\s*\.\s*read\b",
+    "memory.remember": r"\bmemory\s*\.\s*remember\b",
+    "memory.search": r"\bmemory\s*\.\s*search\b",
+    "web.open": r"\bweb\s*\.\s*open\b",
+    "system.info": r"\bsystem\s*\.\s*info\b",
+    "vision.analyze": r"\bvision\s*\.\s*analyze\b",
+}
+_NEARBY_NEGATION = re.compile(
+    r"\b(?:do\s+not|don't|never|not|no)\b[^.?!\n]*$", re.I
+)
+
+#: Narrow on-demand camera trigger. A question about what is in front of the
+#: camera is not the same as "see the schedule" or "look up the docs", so the
+#: cue words must be paired with a camera/phone-cam noun or an unambiguous
+#: "what do you see"/"in front of you" construction. This is the only prose
+#: path that can invoke the camera; continuous vision stays disabled.
+_VISION_REQUEST_PATTERN = (
+    r"(?:\b(?:what\s+do\s+you\s+see|what\s+can\s+you\s+see|"
+    r"what(?:'s|\s+is)\s+in\s+front\s+of\s+(?:you|us|the\s+camera))\b"
+    r"|\b(?:see|look|watch|show|describe)\b[^.?!\n]*"
+    r"\b(?:camera|webcam|web[\s-]?cam|phone[\s-]?cam|iriun|"
+    r"in\s+front\s+of\s+(?:you|us)|what\s+you\s+see)\b)"
+)
+
+
+def _tool_named(text: str, pattern: str) -> bool:
+    """Whether ``pattern`` occurs as an affirmative, non-negated tool name."""
+    # A global "do not use any tools" beats an explicit name in the same
+    # message: the user is allowed to change their mind after naming a tool.
+    if tools_disallowed(text):
+        return False
+    for match in re.finditer(pattern, text or "", re.I):
+        before = text[max(0, match.start() - 80):match.start()]
+        after = text[match.end():match.end() + 80]
+        # Negation must be in the same clause. "Do not use VibeCoder" must not
+        # silently negate an unrelated "filesystem.list" several lines away.
+        if _NEARBY_NEGATION.search(before):
+            continue
+        if re.match(r"[^.?!\n]*\b(?:do\s+not|don't|never|not|no)\b", after, re.I):
+            continue
+        return True
+    return False
+
+
+def _vision_plan(text: str, rationale: str) -> Plan:
+    """One direct-result frame analysis, never a continuing vision loop."""
+    prompt = re.sub(
+        r"\bvision\s*\.\s*analyze\b", "", text.strip(), flags=re.I
+    ).strip(" ,;:-")
+    if not prompt:
+        prompt = "Describe exactly what you see in the camera frame."
+    # Keep the VLM prompt bounded. A vague, open-ended request is sent as-is;
+    # the model's observation is returned unchanged by the direct-result path.
+    prompt = f"Using the image, answer this request concisely: {prompt[:400]}"
+    return Plan(
+        goal=f"Analyze one camera frame: {text[:80]}",
+        steps=[
+            Step(
+                "vision.analyze",
+                "Analyze one camera frame",
+                {"prompt": prompt},
+                RiskLevel.LOW_RISK,
+            )
+        ],
+        category=ModelCategory.VISION,
+        intent="vision",
+        complexity=1,
+        needs_memory=False,
+        rationale=rationale,
+        direct_result=True,
+    )
+
+
+def _explicit_tool_plan(text: str) -> Plan | None:
+    """Plan a request that names one of Alan's registered tools itself.
+
+    Only explicit names qualify. Ordinary prose still goes through the existing
+    intent rules, so this is an additive path rather than a new classifier.
+    """
+    # An affirmative coding-agent request outranks a mention of a read-only
+    # tool: "use filesystem.list, then Vibecoder to fix math.js" is delegation.
+    if _VIBECODER.search(text) and not _VIBECODER_NEGATION.search(text):
+        return None
+
+    if _tool_named(text, _EXPLICIT_TOOL_PATTERNS["filesystem.list"]):
+        path = _fs_path(text)
+        if path is not None:
+            return Plan(
+                goal=f"List files in {path}",
+                steps=[Step("fs_list", f"List files in {path}", {"path": path})],
+                category=ModelCategory.FAST,
+                intent="filesystem",
+                complexity=1,
+                needs_memory=False,
+                rationale="request explicitly names filesystem.list and a path",
+                direct_result=True,
+            )
+
+    if _tool_named(text, _EXPLICIT_TOOL_PATTERNS["filesystem.read"]):
+        path = _fs_path(text, allow_filename=True)
+        if path is not None:
+            return Plan(
+                goal=f"Read {path}",
+                steps=[Step("fs_read", f"Read {path}", {"path": path})],
+                category=ModelCategory.GENERAL,
+                intent="filesystem",
+                complexity=1,
+                needs_memory=False,
+                rationale="request explicitly names filesystem.read and a path",
+                direct_result=True,
+            )
+
+    if _tool_named(text, _EXPLICIT_TOOL_PATTERNS["memory.search"]):
+        return Plan(
+            goal="Search memory",
+            steps=[Step("memory.search", "Search memory",
+                        {"query": text.strip()})],
+            category=ModelCategory.FAST,
+            intent="memory",
+            complexity=1,
+            needs_memory=False,
+            rationale="request explicitly names memory.search",
+            direct_result=True,
+        )
+
+    if _tool_named(text, _EXPLICIT_TOOL_PATTERNS["memory.remember"]):
+        return Plan(
+            goal="Remember this fact",
+            steps=[Step("memory.remember", "Remember this fact",
+                        {"content": text.strip()})],
+            category=ModelCategory.FAST,
+            intent="memory",
+            complexity=1,
+            needs_memory=False,
+            rationale="request explicitly names memory.remember",
+            direct_result=True,
+        )
+
+    if _tool_named(text, _EXPLICIT_TOOL_PATTERNS["web.open"]):
+        url = _url_in_text(text)
+        if url is not None:
+            return Plan(
+                goal=f"Open {url}",
+                steps=[Step("web_open", f"Open {url}", {"url": url})],
+                category=ModelCategory.FAST,
+                intent="web_open",
+                complexity=1,
+                needs_memory=False,
+                rationale="request explicitly names web.open and a URL",
+                direct_result=True,
+            )
+
+    if _tool_named(text, _EXPLICIT_TOOL_PATTERNS["system.info"]):
+        return Plan(
+            goal="Report system information",
+            steps=[Step("system_info", "Report system information", {})],
+            category=ModelCategory.FAST,
+            intent="system_info",
+            complexity=1,
+            needs_memory=False,
+            rationale="request explicitly names system.info",
+            direct_result=True,
+        )
+
+    if _tool_named(text, _EXPLICIT_TOOL_PATTERNS["vision.analyze"]):
+        return _vision_plan(text, "request explicitly names vision.analyze")
+
     return None
 
 
@@ -767,9 +1130,28 @@ class HeuristicPlanner(Planner):
         #: as it was.
         self.skills = skills
 
-    def plan(self, request: str, *, context: str = "") -> Plan:
+    def plan(
+        self,
+        request: str,
+        *,
+        context: str = "",
+        allowed_tools: frozenset[str] | None = None,
+    ) -> Plan:
         text = (request or "").strip()
         steps: list[Step] = []
+
+        # A namespaced tool name is an explicit execution instruction. It must
+        # be recognised before prose rules can degrade it to ``chat``/``answer``
+        # and leave the model to emit tool-call syntax as if it were the result.
+        explicit = _explicit_tool_plan(text)
+        if explicit is not None:
+            return explicit
+
+        # Explicit on-demand seeing. Deliberately checked before schedule /
+        # research rules so "what do you see?" cannot degrade to chat, while
+        # "see the schedule" and "look up the docs" fail the narrow pattern.
+        if _tool_named(text, _VISION_REQUEST_PATTERN):
+            return _vision_plan(text, "request explicitly asks Alan to see")
 
         # Schedule intent first: "remember to ..." is an instruction to do
         # something later (handled below), not a fact to store, and "check the
@@ -898,24 +1280,72 @@ class HeuristicPlanner(Planner):
             )
         if _MUSIC_STATUS.search(text):
             return _music_plan("music_status", "Show music taste profile", {}, "music_status")
-        if _MUSIC_DISCOVER.search(text):
+        if _MUSIC_STOP.search(text):
+            return _music_plan("music_stop", "Stop the current music session",
+                               {}, "music_stop", risk=RiskLevel.SAFE)
+        if _MUSIC_NEXT.search(text):
+            return _music_plan("music_next", "Skip to the next track",
+                               {}, "music_next", risk=RiskLevel.SAFE)
+        if _MUSIC_DISCOVER.search(text) and not _MUSIC_NEGATION.search(text):
             return _music_plan("music_discover", "Find matching new releases",
                                {"query": _music_query(text)}, "music_discover")
-        if _MUSIC_PLAY.search(text):
+        if _MUSIC_PLAY.search(text) and not _MUSIC_NEGATION.search(text):
             query = _music_query(text) or "music"
             return _music_plan("music_play", "Play matching music",
                                {"query": query}, "music_play",
                                risk=RiskLevel.SAFE)
 
         # Memory intent: an explicit store/forget is the whole task.
-        if re.search(r"\b(remember|note that)\b", text, re.I) or _MEMORY.search(text):
+        # Checked before coding and research so "save to memory" / "search memory"
+        # requests are not hijacked by "test" -> coding or "search" -> web search.
+        is_memory_write = bool(
+            # "remember that X" / "note that X" are explicit store commands.
+            # Bare "remember" is excluded when it is part of the question
+            # "do you remember X?" -- that is a recall, not a write.
+            re.search(r"\b(remember|note that)\b", text, re.I)
+            and not re.search(r"\bdo you remember\b", text, re.I)
+            or _MEMORY_WRITE.search(text)
+        )
+        is_memory_search = bool(
+            _MEMORY_SEARCH.search(text)
+            or re.search(r"\b(what do you know|do you remember)\b", text, re.I)
+            or _MEMORY_RECALL.search(text)
+        )
+        if is_memory_write or is_memory_search or _MEMORY.search(text):
             intent = "memory"
-            steps = [
-                Step("recall", "Check what is already known", {"query": text},
-                     RiskLevel.SAFE),
-                Step("remember", "Store the new fact", {"text": text},
-                     RiskLevel.LOW_RISK),
-            ]
+            steps: list[Step] = []
+            if is_memory_search and not is_memory_write:
+                # Pure recall: only search, don't store.
+                steps.append(
+                    Step(
+                        "memory.search",
+                        "Search memory for the requested fact",
+                        {"query": text},
+                        RiskLevel.SAFE,
+                    )
+                )
+            else:
+                # Write (or write+search): check what's known, then store.
+                # When updating a preference, first search for any existing
+                # preference about the same topic so the old one can be
+                # forgotten. The memory.search step above finds old matches;
+                # we add a forget step for each old preference found.
+                steps.append(
+                    Step(
+                        "memory.search",
+                        "Check what is already known",
+                        {"query": text},
+                        RiskLevel.SAFE,
+                    )
+                )
+                steps.append(
+                    Step(
+                        "memory.remember",
+                        "Store the new fact",
+                        {"text": text},
+                        RiskLevel.LOW_RISK,
+                    )
+                )
             return Plan(
                 goal=f"Update memory: {text[:80]}",
                 steps=steps,
@@ -947,7 +1377,92 @@ class HeuristicPlanner(Planner):
             if named is not None:
                 return _skill_plan(text, named, explicit=True)
 
+        # VibeCoder intent: check before open_target so "run VibeCoder on this
+        # code" delegates to Vibecoder rather than being parsed as "open VibeCoder".
+        # But if the request starts with an open verb targeting something else
+        # ("open cmd and then start vibecoder"), let open_target handle it.
+        _open_match = _OPEN_VERB.match(text)
+        _open_targets_other = bool(
+            _open_match and
+            _open_match.group("target").strip() and
+            _open_match.group("target").strip().split()[0].strip("\"'.,:").lower()
+            != "vibecoder"
+        )
+        if (
+            _VIBECODER.search(text)
+            and not _VIBECODER_NEGATION.search(text)
+            and not _open_targets_other
+        ):
+            wants_change = bool(_CODING_CHANGE.search(text))
+            delegate_action = ("vibecoder_delegate" if wants_change
+                               else "vibecoder_inspect")
+            steps = [
+                Step("memory.search", "Load relevant project memory", {"query": text},
+                     RiskLevel.SAFE),
+                Step(
+                    delegate_action,
+                    ("Let VibeCoder make the change and run the tests"
+                     if wants_change
+                     else "Let VibeCoder inspect the code, read-only"),
+                    {"task": text, "cwd": "", "read_only": not wants_change},
+                    RiskLevel.MEDIUM_RISK if wants_change else RiskLevel.LOW_RISK,
+                ),
+                Step("vibecoder_report", "Report what is verified and what is not",
+                     {}, RiskLevel.SAFE),
+            ]
+            complexity = 4 if len(text.split()) > 25 else 3
+            return Plan(
+                goal=(f"Modify code: {text[:80]}" if wants_change
+                      else f"Inspect code: {text[:80]}"),
+                steps=steps,
+                category=ModelCategory.CODING,
+                intent="vibecoder_delegate" if wants_change else "vibecoder_inspect",
+                complexity=complexity,
+                rationale=(
+                    "request asks for a code change, so it is delegated to Vibecoder "
+                    "and reported, not written by Alan"
+                    if wants_change
+                    else "request is about code but asks for no change; read-only "
+                         "delegation"
+                ),
+            )
+
         target, remainder = _open_target(text)
+        # A URL target is read for its content via web.open, not launched via
+        # system.open (which only opens the browser and extracts nothing) and
+        # not treated as a source file (which would route to Vibecoder). Check
+        # URLs first so .html URLs are not mistaken for source files.
+        if target and looks_like_url(target):
+            steps = [
+                Step("web_open", f"Read {target}", {"url": target},
+                     RiskLevel.MEDIUM_RISK),
+            ]
+            if remainder:
+                second, third = _open_target(_strip_connective(remainder))
+                if second:
+                    steps.append(
+                        Step("open_target", f"Open {second}",
+                             {"target": second}, RiskLevel.MEDIUM_RISK)
+                    )
+                    if third:
+                        steps.append(
+                            Step("answer", f"Also answer: {third}",
+                                 {"query": third}, RiskLevel.SAFE)
+                        )
+                else:
+                    steps.append(
+                        Step("answer", f"Also answer: {remainder}",
+                             {"query": remainder}, RiskLevel.SAFE)
+                    )
+            return Plan(
+                goal=f"Read {target}",
+                steps=steps,
+                category=ModelCategory.FAST,
+                intent="web_open",
+                complexity=1 + len(steps) - 1,
+                rationale="target is a URL, so it is read via web.open "
+                          "rather than launched",
+            )
         if target and _looks_like_source(target) and _fs_abs(target):
             # "open D:/work/notes.txt" names a real file on this machine, so it
             # is read where it lies rather than handed to the Vibecoder reader.
@@ -1018,11 +1533,29 @@ class HeuristicPlanner(Planner):
                 rationale="request begins with a verb that opens something",
             )
 
+        # A URL anywhere in the request should be read via web.open, even
+        # when the verb is not in _OPEN_VERB (e.g. "read https://example.com").
+        # Checked after open_target so non-URL open targets still reach it,
+        # but before filesystem so URLs are never mistaken for local paths.
+        _url = _url_in_text(text)
+        if _url is not None:
+            return Plan(
+                goal=f"Read {_url}",
+                steps=[Step("web_open", f"Read {_url}", {"url": _url},
+                            RiskLevel.MEDIUM_RISK)],
+                category=ModelCategory.FAST,
+                intent="web_open",
+                complexity=1,
+                rationale="request names a URL, so it is read via web.open",
+            )
+
         fs_plan = _filesystem_plan(text)
         if fs_plan is not None:
             return fs_plan
 
-        if _CODING.search(text) or _VIBECODER.search(text) or _CODE_READ.search(text):
+        if _CODING.search(text) or (
+            _VIBECODER.search(text) and not _VIBECODER_NEGATION.search(text)
+        ) or _CODE_READ.search(text):
             wants_change = bool(_CODING_CHANGE.search(text))
             # Alan does not write code. The local model is a 1.5b one, and a
             # plausible-looking edit from a model that small is worse than no
@@ -1037,7 +1570,7 @@ class HeuristicPlanner(Planner):
             delegate_action = ("vibecoder_delegate" if wants_change
                                else "vibecoder_inspect")
             steps = [
-                Step("recall", "Load relevant project memory", {"query": text},
+                Step("memory.search", "Load relevant project memory", {"query": text},
                      RiskLevel.SAFE),
                 Step(
                     delegate_action,
@@ -1077,7 +1610,7 @@ class HeuristicPlanner(Planner):
 
         if _RESEARCH.search(text):
             steps = [
-                Step("recall", "Load relevant memory", {"query": text},
+                Step("memory.search", "Load relevant memory", {"query": text},
                      RiskLevel.SAFE),
                 Step("search_web", "Search the web", {"query": text},
                      RiskLevel.LOW_RISK),
@@ -1134,8 +1667,14 @@ class ModelPlanner(Planner):
         self.model = model
         self.fallback = fallback or HeuristicPlanner()
 
-    def plan(self, request: str, *, context: str = "") -> Plan:
-        base = self.fallback.plan(request, context=context)
+    def plan(
+        self,
+        request: str,
+        *,
+        context: str = "",
+        allowed_tools: frozenset[str] | None = None,
+    ) -> Plan:
+        base = self.fallback.plan(request, context=context, allowed_tools=allowed_tools)
         try:
             reply = self.model.chat(
                 [{"role": "user", "content": self._PROMPT.format(request=request[:600])}]
@@ -1162,11 +1701,14 @@ class ModelPlanner(Planner):
                     if (base.intent.startswith("schedule")
                             or base.intent in ("use_skill", "filesystem")):
                         return base
-                    replanned = self.fallback.plan(request, context=context)
+                    replanned = self.fallback.plan(
+                        request, context=context, allowed_tools=allowed_tools
+                    )
                     replanned.intent = candidate
                     replanned.rationale = (
                         f"{base.rationale}; model classified as {candidate}"
                     )
+                    replanned.direct_result = base.direct_result
                     return replanned
                 return base
         return base

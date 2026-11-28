@@ -1,0 +1,1218 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Alan</title>
+<style>
+  :root {
+    --bg: #080A12;
+    --panel: #0D101B;
+    --surface: #191E30;
+    --purple: #8B3DFF;
+    --violet: #BB86FF;
+    --blue: #174BFF;
+    --text: #F4F2FF;
+    --text-muted: #A6A9C5;
+    --border: #30264F;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body { background: var(--bg); color: var(--text); font-family: "Segoe UI", Arial, sans-serif; overflow: hidden; }
+  ::-webkit-scrollbar { width: 8px; height: 8px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: #30264F; border-radius: 4px; }
+  ::-webkit-scrollbar-thumb:hover { background: #8B3DFF; }
+
+  .app { display: flex; flex-direction: column; height: 100vh; width: 100vw; }
+  .header { display: flex; align-items: center; padding: 8px 16px; border-bottom: 1px solid var(--border); background: var(--bg); flex-shrink: 0; }
+  .body { display: flex; flex: 1; min-height: 0; }
+  .sidebar { width: 250px; flex-shrink: 0; display: flex; flex-direction: column; border-right: 1px solid var(--border); background: var(--panel); }
+  .sidebar .section { padding: 16px 20px 4px; font-size: 11px; font-weight: 600; letter-spacing: 0.18em; color: var(--text-muted); }
+  .nav { display: flex; flex-direction: column; gap: 4px; padding: 0 12px; }
+  .nav button { display: flex; align-items: center; gap: 12px; border: none; border-radius: 8px; padding: 8px 12px; font-size: 14px; cursor: pointer; background: transparent; color: var(--text-muted); text-align: left; }
+  .nav button.active { background: linear-gradient(90deg, #8B3DFF, #5a1fcc); color: #F4F2FF; box-shadow: 0 0 14px rgba(139,61,255,0.45); }
+  .nav button:hover:not(.active) { background: rgba(255,255,255,0.04); }
+  .status-card { margin: 12px; margin-top: auto; display: flex; align-items: center; gap: 12px; border: 1px solid var(--border); border-radius: 12px; padding: 12px; background: var(--surface); }
+  .status-dot { width: 10px; height: 10px; border-radius: 50%; background: #22c55e; box-shadow: 0 0 8px #22c55e; }
+  .main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+  .chat-scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 0 24px 16px; }
+  .brand { display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 24px 0 8px; }
+  .brand h1 { font-size: clamp(28px, 4vw, 44px); font-weight: 700; letter-spacing: 0.35em; color: var(--text); margin: 0; }
+  .core-wrap { position: relative; width: 220px; height: 220px; display: flex; align-items: center; justify-content: center; }
+  .core-wrap svg { position: absolute; inset: 0; width: 100%; height: 100%; }
+  .core-inner { position: relative; z-index: 10; width: 56px; height: 56px; border-radius: 50%; background: radial-gradient(circle at 40% 40%, #BB86FF, #8B3DFF 60%, #3a1a7a); box-shadow: 0 0 30px #8B3DFF, 0 0 60px #BB86FF; display: flex; align-items: center; justify-content: center; }
+  .core-dot { width: 18px; height: 18px; border-radius: 50%; background: #F4F2FF; box-shadow: 0 0 12px #fff; }
+  .wave { animation: wave-pulse 4s ease-in-out infinite; }
+  .ring { transform-origin: center; }
+  .ring1 { animation: ring-rotate 20s linear infinite; }
+  .ring2 { animation: ring-rotate-reverse 30s linear infinite; }
+  .core-idle .core-inner { animation: core-glow 4s ease-in-out infinite; }
+  .core-thinking .core-inner { animation: core-pulse 1.2s ease-in-out infinite, core-glow 1.2s ease-in-out infinite; }
+  .core-thinking .ring1 { animation: ring-rotate 3s linear infinite; }
+  .core-thinking .ring2 { animation: ring-rotate-reverse 4s linear infinite; }
+  .core-responding .core-inner { animation: core-pulse 1.8s ease-in-out infinite, core-glow 1.8s ease-in-out infinite; }
+  .core-responding .ring1 { animation: ring-rotate 6s linear infinite; }
+  .core-responding .ring2 { animation: ring-rotate-reverse 8s linear infinite; }
+  @keyframes core-pulse { 0%,100%{transform:scale(1);opacity:.9} 50%{transform:scale(1.06);opacity:1} }
+  @keyframes ring-rotate { from{transform:rotate(0deg)} to{transform:rotate(360deg)} }
+  @keyframes ring-rotate-reverse { from{transform:rotate(0deg)} to{transform:rotate(-360deg)} }
+  @keyframes wave-pulse { 0%,100%{opacity:.4;transform:scale(1)} 50%{opacity:.8;transform:scale(1.12)} }
+  @keyframes core-glow { 0%,100%{filter:drop-shadow(0 0 18px #8B3DFF) drop-shadow(0 0 36px #BB86FF)} 50%{filter:drop-shadow(0 0 28px #8B3DFF) drop-shadow(0 0 56px #BB86FF)} }
+  @media (prefers-reduced-motion: reduce) { .wave,.ring1,.ring2,.core-inner { animation: none !important; } }
+
+  .msgs { max-width: 768px; margin: 0 auto; }
+  .msg { display: flex; width: 100%; margin-bottom: 16px; }
+  .msg.user { justify-content: flex-start; }
+  .msg.alan { justify-content: flex-end; }
+  .bubble-wrap { max-width: 78%; display: flex; flex-direction: column; gap: 4px; }
+  .msg.user .bubble-wrap { align-items: flex-start; }
+  .msg.alan .bubble-wrap { align-items: flex-end; }
+  .bubble { border-radius: 16px; padding: 12px 16px; font-size: 14px; line-height: 1.5; white-space: pre-wrap; word-break: break-word; }
+  .msg.user .bubble { background: var(--surface); color: var(--text); border: 1px solid var(--border); }
+  .msg.alan .bubble { background: var(--blue); color: #fff; }
+  .ts { font-size: 10px; color: var(--text-muted); }
+  .arch { margin-top: 12px; border-radius: 12px; padding: 8px; background: rgba(0,0,0,0.25); overflow-x: auto; }
+  .arch svg { width: 100%; height: auto; }
+
+  .composer-wrap { padding: 8px 24px 16px; flex-shrink: 0; }
+  .composer { max-width: 768px; margin: 0 auto; display: flex; align-items: flex-end; gap: 8px; border: 1px solid var(--border); border-radius: 16px; padding: 8px 12px; background: rgba(13,16,27,0.7); backdrop-filter: blur(8px); }
+  .composer button { width: 36px; height: 36px; border: none; border-radius: 8px; display: flex; align-items: center; justify-content: center; cursor: pointer; flex-shrink: 0; }
+  .attach { background: transparent; color: var(--text-muted); }
+  .attach:hover { background: rgba(255,255,255,0.05); }
+  .send { background: var(--purple); color: #fff; }
+  .send:disabled { opacity: 0.4; cursor: not-allowed; }
+  .mic { background: transparent; color: var(--text-muted); }
+  .mic:hover:not(:disabled) { background: rgba(255,255,255,0.05); }
+  .mic:disabled { opacity: 0.45; cursor: not-allowed; }
+  .mic.listening { color: #fff; background: var(--red); animation: micPulse 1.5s infinite; }
+  @keyframes micPulse { 0%,100% { opacity: 1; } 50% { opacity: 0.6; } }
+  .composer textarea { flex: 1; background: transparent; border: none; outline: none; resize: none; color: var(--text); font-size: 14px; font-family: inherit; min-height: 24px; max-height: 120px; }
+  .composer textarea::placeholder { color: var(--text-muted); }
+
+  .weather-card { display: flex; align-items: center; gap: 16px; border: 1px solid var(--border); border-radius: 12px; padding: 10px 16px; background: var(--panel); min-width: 320px; }
+  .weather-card .date { font-size: 11px; font-weight: 600; color: var(--text-muted); }
+  .weather-card .time { font-size: 22px; font-weight: 700; font-variant-numeric: tabular-nums; color: var(--text); }
+  .weather-card .sep { width: 1px; height: 40px; background: var(--border); }
+  .weather-card .loc { font-size: 12px; color: var(--text-muted); display: flex; align-items: center; gap: 4px; }
+  .weather-card .temp { font-size: 14px; font-weight: 500; color: var(--text); }
+  .weather-card .hl { font-size: 11px; color: var(--text-muted); }
+
+  /* Camera preview panel */
+  .vision-panel { flex: 1; min-height: 0; display: flex; flex-direction: column; background: var(--panel); border-right: 1px solid var(--border); }
+  .vision-header { display: flex; align-items: center; justify-content: space-between; padding: 12px 16px; border-bottom: 1px solid var(--border); background: var(--bg); flex-shrink: 0; }
+  .vision-header h2 { margin: 0; font-size: 16px; font-weight: 600; color: var(--text); }
+  .vision-badge { font-size: 10px; padding: 2px 8px; border-radius: 10px; background: var(--surface); color: var(--text-muted); border: 1px solid var(--border); }
+  .vision-badge.active { background: rgba(34,197,94,0.15); color: #22c55e; border-color: rgba(34,197,94,0.4); }
+  .vision-badge.off { background: rgba(239,68,68,0.12); color: #ef4444; border-color: rgba(239,68,68,0.3); }
+  .vision-preview-wrap { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; background: #05070c; overflow: hidden; position: relative; }
+  .vision-preview-wrap img { max-width: 100%; max-height: 100%; object-fit: contain; display: block; }
+  .vision-placeholder { color: var(--text-muted); font-size: 14px; text-align: center; padding: 40px; }
+  .vision-controls { display: flex; gap: 8px; padding: 12px 16px; border-top: 1px solid var(--border); background: var(--bg); flex-shrink: 0; }
+  .vision-btn { border: none; border-radius: 8px; padding: 8px 14px; font-size: 13px; font-weight: 600; cursor: pointer; display: flex; align-items: center; gap: 6px; }
+  .vision-btn.primary { background: var(--purple); color: #fff; }
+  .vision-btn.primary:hover { background: #7a2ee8; }
+  .vision-btn.secondary { background: transparent; color: var(--text-muted); border: 1px solid var(--border); }
+  .vision-btn.secondary:hover { background: rgba(255,255,255,0.05); }
+  .vision-btn.secondary:disabled { opacity: 0.4; cursor: not-allowed; }
+  .vision-btn.danger { background: rgba(239,68,68,0.15); color: #ef4444; border: 1px solid rgba(239,68,68,0.3); }
+  .vision-btn.danger:hover { background: rgba(239,68,68,0.25); }
+  .vision-status-wrap { display: flex; flex-direction: column; gap: 6px; padding: 12px 16px; background: var(--surface); border-top: 1px solid var(--border); flex-shrink: 0; }
+  .vision-status-row { display: flex; justify-content: space-between; font-size: 12px; color: var(--text-muted); }
+  .vision-status-row .val { color: var(--text); font-weight: 600; }
+  .vision-status-row .val.ok { color: #22c55e; }
+  .vision-status-row .val.err { color: #ef4444; }
+</style>
+</head>
+<body>
+<div class="app">
+  <div class="header">
+    <div class="weather-card" id="weatherCard">
+      <div>
+        <div class="date" id="wDate">Loading date...</div>
+        <div class="time" id="wTime">--:--:--</div>
+      </div>
+      <div class="sep"></div>
+      <div>
+        <div class="loc" id="wLoc">Loading...</div>
+        <div class="temp" id="wTemp">--</div>
+        <div class="hl" id="wHl">High -- / Low --</div>
+      </div>
+    </div>
+  </div>
+  <div class="body">
+    <aside class="sidebar">
+      <div class="section">WORKSPACE</div>
+      <nav class="nav" id="navWs"></nav>
+      <div class="section">SYSTEM</div>
+      <nav class="nav" id="navSys"></nav>
+
+    </aside>
+
+    <section class="vision-panel" id="visionPanel" style="display:none">
+      <div class="vision-header">
+        <h2>Camera Preview</h2>
+        <span id="visionBadge" class="vision-badge off">Camera Off</span>
+      </div>
+      <div class="vision-preview-wrap">
+        <img id="visionImg" />
+        <div id="visionPlaceholder" class="vision-placeholder">Camera not started. Click Start to begin live preview.</div>
+      </div>
+      <div class="vision-controls">
+        <button class="vision-btn primary" id="visionStartBtn">Start Camera</button>
+        <button class="vision-btn secondary" id="visionStopBtn" disabled>Stop Camera</button>
+        <button class="vision-btn danger" id="visionAnalyzeBtn" disabled>Analyze Frame</button>
+      </div>
+      <div class="vision-status-wrap">
+        <div class="vision-status-row"><span>Camera:</span> <span id="visionCamName" class="val">—</span></div>
+        <div class="vision-status-row"><span>Status:</span> <span id="visionCamStatus" class="val">inactive</span></div>
+        <div class="vision-status-row"><span>Preview:</span> <span id="visionPreviewStatus" class="val">off</span></div>
+        <div class="vision-status-row"><span>Last Analyzed:</span> <span id="visionLastTs" class="val">—</span></div>
+        <div class="vision-status-row"><span>Model:</span> <span id="visionModel" class="val">—</span></div>
+        <div class="vision-status-row"><span>Resolution:</span> <span id="visionRes" class="val">—</span></div>
+      </div>
+    </section>
+
+    <main class="main">
+      <div id="approvalBar" style="display:none;border-bottom:1px solid var(--border);background:rgba(139,61,255,0.08);padding:10px 24px;flex-shrink:0"></div>
+      <div class="chat-scroll" id="chatScroll">
+        <div class="msgs" id="msgs" style="padding-top:16px"></div>
+      </div>
+      <div id="infoView" style="display:none;flex:1;min-height:0;overflow-y:auto;padding:24px">
+        <h2 id="infoTitle" style="color:var(--text);margin:0 0 16px"></h2>
+        <div id="infoBody" style="color:var(--text-muted);font-size:14px;line-height:1.6;white-space:pre-wrap"></div>
+      </div>
+      <div class="composer-wrap">
+        <div class="composer" style="flex-direction:column;align-items:stretch">
+          <div id="imgPreview" style="display:none;margin-bottom:8px">
+            <div id="imgThumbs" style="display:flex;flex-wrap:wrap;gap:6px"></div>
+            <div id="imgStatus" style="font-size:11px;color:var(--text-muted);margin-top:4px"></div>
+          </div>
+          <div style="display:flex;align-items:flex-end;gap:8px">
+            <button class="attach" id="attachBtn" title="Attach image">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m16 6-8.414 8.586a2 2 0 0 0 2.829 2.829l8.414-8.586a4 4 0 1 0-5.657-5.657l-8.379 8.551a6 6 0 1 0 8.485 8.485l8.379-8.551"/></svg>
+            </button>
+            <input type="file" id="fileInput" hidden accept="image/*" multiple />
+            <textarea id="input" placeholder="Message Alan..." rows="1"></textarea>
+            <button class="mic" id="micBtn" title="Talk to Alan" disabled>
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg>
+            </button>
+            <button class="send" id="sendBtn">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14.536 21.686a.5.5 0 0 0 .937-.024l6.5-19a.496.496 0 0 0-.635-.635l-19 6.5a.5.5 0 0 0-.024.937l7.93 3.18a2 2 0 0 1 1.112 1.11z"/><path d="m21.854 2.147-10.94 10.939"/></svg>
+            </button>
+          </div>
+        </div>
+      </div>
+    </main>
+  </div>
+</div>
+
+<script>window.OWM_KEY = "";</script>
+<script>
+const NAV_WS = [
+  {id:"newchat", label:"New Chat", icon:"➕"},
+  {id:"chat", label:"Chat", icon:"💬"},
+  {id:"projects", label:"Projects", icon:"📁"},
+  {id:"vibecoder", label:"VibeCoder", icon:"</>"},
+  {id:"agents", label:"Agents", icon:"🤖"},
+  {id:"files", label:"Files", icon:"📄"},
+  {id:"browser", label:"Browser", icon:"🌐"},
+  {id:"tools", label:"Tools", icon:"🔧"},
+  {id:"vision", label:"Vision", icon:"👁"},
+];
+const NAV_SYS = [
+  {id:"model", label:"Model", icon:"⚙"},
+  {id:"memory", label:"Memory", icon:"🧠"},
+  {id:"settings", label:"Settings", icon:"⚙"},
+];
+let activeNav = "chat";
+
+function renderNav(containerId, items) {
+  const c = document.getElementById(containerId);
+  c.innerHTML = "";
+  items.forEach(it => {
+    const b = document.createElement("button");
+    b.innerHTML = `<span style="width:16px;text-align:center">${it.icon}</span><span>${it.label}</span>`;
+    if (it.id === activeNav) b.classList.add("active");
+    b.onclick = async () => {
+      if (it.id === "newchat") {
+        if (!confirm("Start a new chat? Current conversation will be cleared.")) return;
+        try { await fetch("/api/new_chat", {method:"POST"}); } catch(e){}
+        msgs.innerHTML = "";
+        setCore("idle");
+        activeNav = "chat";
+        renderNav("navWs", NAV_WS); renderNav("navSys", NAV_SYS);
+        showView("chat");
+        return;
+      }
+      activeNav = it.id; renderNav("navWs", NAV_WS); renderNav("navSys", NAV_SYS);
+      showView(it.id);
+    };
+    c.appendChild(b);
+  });
+}
+renderNav("navWs", NAV_WS);
+renderNav("navSys", NAV_SYS);
+
+const infoView = document.getElementById("infoView");
+const composerWrap = document.querySelector(".composer-wrap");
+async function showView(id) {
+  if (id === "chat" || id === "newchat") {
+    chatScroll.style.display = "";
+    infoView.style.display = "none";
+    composerWrap.style.display = "";
+    document.getElementById("visionPanel").style.display = "none";
+    stopVisionPreview();
+    return;
+  }
+  chatScroll.style.display = "none";
+  infoView.style.display = "";
+  composerWrap.style.display = "none";
+  const title = document.getElementById("infoTitle");
+  const body = document.getElementById("infoBody");
+  title.textContent = id.charAt(0).toUpperCase() + id.slice(1);
+  body.textContent = "Loading...";
+  body.style.whiteSpace = "pre-wrap";
+  try {
+    let text = "";
+    if (id === "model") {
+      const r = await fetch("/api/model"); const d = await r.json(); text = d.text || JSON.stringify(d, null, 2);
+    } else if (id === "memory") {
+      const r = await fetch("/api/memory"); const d = await r.json(); text = d.text || JSON.stringify(d, null, 2);
+    } else if (id === "tools") {
+      const r = await fetch("/api/tools"); const d = await r.json(); text = (d.tools || []).join("\n") || "No tools";
+    } else if (id === "agents") {
+      const r = await fetch("/api/agents"); const d = await r.json(); text = (d.agents || []).join("\n") || "No agents";
+    } else if (id === "projects") {
+      const r = await fetch("/api/sessions"); const d = await r.json(); text = (d.sessions || []).join("\n") || "No saved sessions";
+    } else if (id === "vibecoder") {
+      const r = await fetch("/api/status"); const d = await r.json(); text = "VibeCoder: " + (d.vibecoder || "n/a") + "\n\n" + JSON.stringify(d, null, 2);
+    } else if (id === "files") {
+      text = "File browser coming soon.";
+    } else if (id === "browser") {
+      const r = await fetch("/api/status"); const d = await r.json(); text = "Browser: " + (d.browser && d.browser.note || "n/a");
+    } else if (id === "settings") {
+      body.textContent = "";
+      body.style.whiteSpace = "normal";
+      await renderSettings(body);
+      return;
+    } else if (id === "vision") {
+      document.getElementById("visionPanel").style.display = "flex";
+      initVision();
+      return;
+    } else {
+      document.getElementById("visionPanel").style.display = "none";
+    }
+    body.textContent = text;
+  } catch(e) { body.textContent = "Error: " + e.message; }
+}
+
+function openSettings() {
+  activeNav = "settings";
+  renderNav("navWs", NAV_WS);
+  renderNav("navSys", NAV_SYS);
+  showView("settings");
+}
+
+const PROVIDER_PRESETS = [
+  { id: "", label: "Custom / other", base_url: "", model: "" },
+  { id: "huggingface", label: "Hugging Face", base_url: "https://router.huggingface.co/v1", model: "meta-llama/Llama-3.3-70B-Instruct" },
+  { id: "xai", label: "xAI (Grok)", base_url: "https://api.x.ai/v1", model: "grok-4" },
+  { id: "nvidia-nemotron", label: "NVIDIA (Nemotron)", base_url: "https://integrate.api.nvidia.com/v1", model: "nvidia/llama-3.3-nemotron-super-49b-v1" },
+  { id: "deepseek", label: "DeepSeek", base_url: "https://api.deepseek.com/v1", model: "deepseek-chat" },
+  { id: "minimax", label: "MiniMax", base_url: "https://api.minimax.chat/v1", model: "MiniMax-M2" },
+  { id: "zai-glm", label: "Z.ai (GLM)", base_url: "https://api.z.ai/api/paas/v4", model: "glm-4.6" },
+  { id: "opencode-zen", label: "OpenCode Zen", base_url: "https://opencode.ai/zen/v1", model: "grok-code" },
+  { id: "openai", label: "OpenAI", base_url: "https://api.openai.com/v1", model: "gpt-4o-mini" },
+  { id: "openrouter", label: "OpenRouter", base_url: "https://openrouter.ai/api/v1", model: "" },
+  { id: "groq", label: "Groq", base_url: "https://api.groq.com/openai/v1", model: "llama-3.3-70b-versatile" },
+  { id: "together", label: "Together AI", base_url: "https://api.together.xyz/v1", model: "" },
+  { id: "fireworks", label: "Fireworks AI", base_url: "https://api.fireworks.ai/inference/v1", model: "" },
+  { id: "mistral", label: "Mistral", base_url: "https://api.mistral.ai/v1", model: "mistral-large-latest" },
+  { id: "moonshot", label: "Moonshot (Kimi)", base_url: "https://api.moonshot.ai/v1", model: "kimi-k2-0905-preview" },
+  { id: "qwen", label: "Alibaba Qwen (DashScope)", base_url: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1", model: "qwen3-max" },
+  { id: "cerebras", label: "Cerebras", base_url: "https://api.cerebras.ai/v1", model: "" },
+  { id: "sambanova", label: "SambaNova", base_url: "https://api.sambanova.ai/v1", model: "" },
+];
+
+async function renderSettings(root) {
+  root.innerHTML = "";
+  const mk = function (tag, css, text) {
+    const e = document.createElement(tag);
+    if (css) Object.assign(e.style, css);
+    if (text != null) e.textContent = text;
+    return e;
+  };
+  const card = function () {
+    const c = mk("div", { background: "var(--panel)", border: "1px solid var(--border)", borderRadius: "12px", padding: "16px 18px", marginBottom: "16px", maxWidth: "760px" });
+    root.appendChild(c);
+    return c;
+  };
+  const head = function (parent, text) {
+    parent.appendChild(mk("div", { fontSize: "13px", fontWeight: "600", color: "var(--text)", marginBottom: "12px" }, text));
+  };
+  const input = function (parent, label, value, type, placeholder) {
+    const wrap = mk("div", { marginBottom: "10px" });
+    wrap.appendChild(mk("div", { fontSize: "11px", color: "var(--text-muted)", marginBottom: "4px" }, label));
+    const i = document.createElement("input");
+    i.type = type || "text";
+    i.value = value || "";
+    i.placeholder = placeholder || "";
+    Object.assign(i.style, { width: "100%", padding: "8px 10px", borderRadius: "8px", border: "1px solid var(--border)", background: "var(--surface)", color: "var(--text)", fontSize: "13px", outline: "none" });
+    wrap.appendChild(i);
+    parent.appendChild(wrap);
+    return i;
+  };
+  const row = function (parent) {
+    const r = mk("div", { display: "flex", alignItems: "center", gap: "10px", padding: "8px 0", borderBottom: "1px solid rgba(48,38,79,0.6)" });
+    parent.appendChild(r);
+    return r;
+  };
+  const btn = function (text, primary) {
+    return mk("button", {
+      border: primary ? "none" : "1px solid var(--border)",
+      background: primary ? "var(--purple)" : "transparent",
+      color: primary ? "#fff" : "var(--text)",
+      borderRadius: "8px",
+      padding: "8px 14px",
+      fontSize: "12px",
+      cursor: "pointer",
+    }, text);
+  };
+
+  root.appendChild(mk("div", { color: "var(--text-muted)", fontSize: "12px", marginBottom: "18px" }, "Connect any OpenAI-compatible API. Every key you add becomes a model backend Alan can route to."));
+
+  const pr = await fetch("/api/providers").then(function (r) { return r.json(); }).catch(function () { return {}; });
+  const sd = await fetch("/api/settings").then(function (r) { return r.json(); }).catch(function () { return {}; });
+  const st = await fetch("/api/status").then(function (r) { return r.json(); }).catch(function () { return {}; });
+  const builtin = pr.builtin || [];
+  const custom = pr.custom || [];
+
+  const c1 = card();
+  head(c1, "Detected providers");
+  if (!builtin.length) c1.appendChild(mk("div", { color: "var(--text-muted)", fontSize: "12px" }, "None"));
+  builtin.forEach(function (p) {
+    const r = row(c1);
+    r.appendChild(mk("div", { flex: "1", fontSize: "13px" }, p.name));
+    r.appendChild(mk("span", { fontSize: "11px", color: "var(--text-muted)", fontFamily: "monospace" }, p.env));
+    r.appendChild(mk("span", {
+      fontSize: "11px",
+      padding: "3px 8px",
+      borderRadius: "99px",
+      background: p.has_key ? "rgba(34,197,94,0.15)" : "rgba(239,68,68,0.12)",
+      color: p.has_key ? "#22c55e" : "#ef4444",
+    }, p.has_key ? "key set" : "no key"));
+  });
+
+  const cWeb = card();
+  head(cWeb, "Web search");
+  const webNote = (st.internet && st.internet.note) ? st.internet.note : "not reported";
+  const webOk = webNote.indexOf("ready") === 0 || webNote.indexOf("internet ready") === 0;
+  cWeb.appendChild(mk("div", { fontSize: "12px", color: webOk ? "#22c55e" : "var(--text-muted)" }, webNote));
+  cWeb.appendChild(mk("div", { fontSize: "11px", color: "var(--text-muted)", marginTop: "6px" },
+    "Search and tool keys are not chat models. Paste one in chat (for example a Tavily key) and Alan writes it to config/.env and wires it into web.search -- no base URL needed."));
+
+  const cKeys = card();
+  head(cKeys, "Set provider API keys");
+  cKeys.appendChild(mk("div", { color: "var(--text-muted)", fontSize: "11px", marginBottom: "12px" }, "Keys entered here are stored locally and are not added to chat or model history."));
+  const providerKeyInputs = {};
+  builtin.filter(function (p) { return !!p.env; }).forEach(function (p) {
+    providerKeyInputs[p.name] = input(
+      cKeys,
+      p.name + " API key",
+      "",
+      "password",
+      p.has_key ? "Already configured; leave blank to keep" : "Paste API key"
+    );
+  });
+  const keyStatus = mk("div", { fontSize: "12px", marginTop: "8px", minHeight: "16px" });
+  const keySave = btn("Save provider keys", true);
+  cKeys.appendChild(keySave);
+  cKeys.appendChild(keyStatus);
+  keySave.onclick = async function () {
+    const providerKeys = {};
+    Object.keys(providerKeyInputs).forEach(function (name) {
+      const value = providerKeyInputs[name].value.trim();
+      if (value) providerKeys[name] = value;
+    });
+    if (!Object.keys(providerKeys).length) {
+      keyStatus.textContent = "Enter a key to save.";
+      keyStatus.style.color = "#ef4444";
+      return;
+    }
+    keySave.disabled = true;
+    keyStatus.textContent = "Saving...";
+    keyStatus.style.color = "var(--text-muted)";
+    try {
+      const d = await fetch("/api/settings", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ provider_keys: providerKeys }),
+      }).then(function (r) { return r.json(); });
+      keyStatus.textContent = d.message || (d.ok ? "Saved" : "Failed");
+      keyStatus.style.color = d.ok ? "#22c55e" : "#ef4444";
+      if (d.ok) setTimeout(function () { renderSettings(root); }, 900);
+    } catch (e) {
+      keyStatus.textContent = e.message;
+      keyStatus.style.color = "#ef4444";
+    }
+    keySave.disabled = false;
+  };
+
+  const c2 = card();
+  head(c2, "Your API providers");
+  if (!custom.length) {
+    c2.appendChild(mk("div", { color: "var(--text-muted)", fontSize: "12px" }, "No custom providers yet. Add one below."));
+  } else {
+    custom.forEach(function (p) {
+      const r = row(c2);
+      const left = mk("div", { flex: "1", minWidth: "0" });
+      left.appendChild(mk("div", { fontSize: "13px", color: "var(--text)", fontWeight: "600" }, p.label || p.name));
+      left.appendChild(mk("div", { fontSize: "11px", color: "var(--text-muted)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }, (p.model || "") + "  |  " + (p.base_url || "")));
+      r.appendChild(left);
+      const del = btn("Delete");
+      del.style.color = "#ef4444";
+      del.style.borderColor = "rgba(239,68,68,0.4)";
+      del.onclick = async function () {
+        del.disabled = true;
+        del.textContent = "Deleting...";
+        const d = await fetch("/api/providers", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action: "delete", name: p.name }),
+        }).then(function (x) { return x.json(); }).catch(function (e) { return { ok: false, message: e.message }; });
+        if (!d.ok) { del.disabled = false; del.textContent = "Delete"; alert(d.message || "Delete failed"); return; }
+        renderSettings(root);
+      };
+      r.appendChild(del);
+    });
+  }
+
+  const c3 = card();
+  head(c3, "Add a provider");
+  const selWrap = mk("div", { marginBottom: "10px" });
+  selWrap.appendChild(mk("div", { fontSize: "11px", color: "var(--text-muted)", marginBottom: "4px" }, "Preset"));
+  const sel = document.createElement("select");
+  Object.assign(sel.style, { width: "100%", padding: "8px 10px", borderRadius: "8px", border: "1px solid var(--border)", background: "var(--surface)", color: "var(--text)", fontSize: "13px", outline: "none" });
+  PROVIDER_PRESETS.forEach(function (p, idx) {
+    const o = document.createElement("option");
+    o.value = String(idx);
+    o.textContent = p.label;
+    sel.appendChild(o);
+  });
+  selWrap.appendChild(sel);
+  c3.appendChild(selWrap);
+
+  const fName = input(c3, "ID (unique, lowercase)", "", "text", "e.g. xai");
+  const fLabel = input(c3, "Display name", "", "text", "e.g. xAI Grok");
+  const fBase = input(c3, "Base URL", "", "text", "https://api.example.com/v1");
+  const fKey = input(c3, "API key", "", "password", "sk-...");
+  const fModel = input(c3, "Model", "", "text", "e.g. grok-4");
+  const fPrio = input(c3, "Priority (lower wins; built-ins are 0, so -1 makes this preferred)", "-1", "number", "-1");
+
+  sel.onchange = function () {
+    const p = PROVIDER_PRESETS[Number(sel.value)] || PROVIDER_PRESETS[0];
+    if (p.id) { fName.value = p.id; fLabel.value = p.label; }
+    if (p.base_url) fBase.value = p.base_url;
+    if (p.model) fModel.value = p.model;
+  };
+
+  const status = mk("div", { fontSize: "12px", marginTop: "10px", minHeight: "16px" });
+  const actions = mk("div", { display: "flex", gap: "8px", marginTop: "6px", alignItems: "center" });
+  const tbtn = btn("Test connection");
+  const sbtn = btn("Save & Apply", true);
+  actions.appendChild(tbtn);
+  actions.appendChild(sbtn);
+  c3.appendChild(actions);
+  c3.appendChild(status);
+
+  const build = function (extra) {
+    const out = {
+      name: fName.value.trim(),
+      label: fLabel.value.trim() || fName.value.trim(),
+      base_url: fBase.value.trim(),
+      api_key: fKey.value.trim(),
+      model: fModel.value.trim(),
+      priority: fPrio.value || "-1",
+    };
+    if (extra) Object.assign(out, extra);
+    return out;
+  };
+
+  tbtn.onclick = async function () {
+    status.textContent = "Testing...";
+    status.style.color = "var(--text-muted)";
+    tbtn.disabled = true;
+    try {
+      const d = await fetch("/api/providers", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(build({ action: "test" })),
+      }).then(function (r) { return r.json(); });
+      status.textContent = d.message || (d.ok ? "OK" : "Failed");
+      status.style.color = d.ok ? "#22c55e" : "#ef4444";
+    } catch (e) {
+      status.textContent = e.message;
+      status.style.color = "#ef4444";
+    }
+    tbtn.disabled = false;
+  };
+
+  sbtn.onclick = async function () {
+    status.textContent = "Saving...";
+    status.style.color = "var(--text-muted)";
+    sbtn.disabled = true;
+    try {
+      const d = await fetch("/api/providers", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(build()),
+      }).then(function (r) { return r.json(); });
+      status.textContent = d.message || (d.ok ? "Saved" : "Failed");
+      status.style.color = d.ok ? "#22c55e" : "#ef4444";
+      if (d.ok) setTimeout(function () { renderSettings(root); }, 900);
+    } catch (e) {
+      status.textContent = e.message;
+      status.style.color = "#ef4444";
+    }
+    sbtn.disabled = false;
+  };
+
+  const c4 = card();
+  head(c4, "Vision (image understanding)");
+  const vBase = input(c4, "Vision Base URL", sd.vision_base_url, "text", "http://localhost:11434/v1");
+  const vKey = input(c4, "Vision API key", "", "password", sd.vision_api_key_set ? "Already configured; leave blank to keep" : "ollama");
+  const vModel = input(c4, "Vision model", sd.vision_model, "text", "qwen3.5:4b");
+  const vStatus = mk("div", { fontSize: "12px", marginTop: "8px", minHeight: "16px" });
+  const vbtn = btn("Save vision settings", true);
+  c4.appendChild(vbtn);
+  c4.appendChild(vStatus);
+  vbtn.onclick = async function () {
+    vbtn.disabled = true;
+    vbtn.textContent = "Saving...";
+    try {
+      const d = await fetch("/api/settings", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          vision_base_url: vBase.value.trim(),
+          vision_api_key: vKey.value.trim(),
+          vision_model: vModel.value.trim(),
+        }),
+      }).then(function (r) { return r.json(); });
+      vStatus.textContent = d.message || (d.ok ? "Saved" : "Failed");
+      vStatus.style.color = d.ok ? "#22c55e" : "#ef4444";
+    } catch (e) {
+      vStatus.textContent = e.message;
+      vStatus.style.color = "#ef4444";
+    }
+    vbtn.disabled = false;
+    vbtn.textContent = "Save vision settings";
+  };
+
+  root.appendChild(mk("div", { fontSize: "11px", color: "var(--text-muted)", maxWidth: "760px" },
+    "Tips: copy the Base URL from your provider's OpenAI-compatible docs. Vision stays local on Ollama unless you change it. Saving reloads Alan automatically. You can also just tell Alan in chat, e.g. \"add this API: https://api.deepseek.com/v1, key sk-..., model deepseek-chat\" -- it saves, tests and loads it without the key entering chat. Search and tool keys work too: a Tavily key is wired into web.search instead of the model, because it is not a chat API."));
+}
+
+const msgs = document.getElementById("msgs");
+const chatScroll = document.getElementById("chatScroll");
+function addMsg(role, text, ts, isDiagram, images) {
+  const div = document.createElement("div");
+  div.className = "msg " + (role === "user" ? "user" : "alan");
+  const wrap = document.createElement("div");
+  wrap.className = "bubble-wrap";
+  const imgs = Array.isArray(images) ? images : (images ? [images] : []);
+  imgs.forEach(u => {
+    const img = document.createElement("img");
+    img.src = u;
+    img.style.maxWidth = "200px";
+    img.style.borderRadius = "12px";
+    img.style.marginBottom = "6px";
+    img.style.display = "block";
+    wrap.appendChild(img);
+  });
+  const bubble = document.createElement("div");
+  bubble.className = "bubble";
+  bubble.textContent = text;
+  wrap.appendChild(bubble);
+  if (isDiagram) {
+    const arch = document.createElement("div");
+    arch.className = "arch";
+    arch.innerHTML = ARCH_SVG;
+    wrap.appendChild(arch);
+  }
+  const t = document.createElement("div");
+  t.className = "ts";
+  t.textContent = ts;
+  wrap.appendChild(t);
+  div.appendChild(wrap);
+  msgs.appendChild(div);
+  chatScroll.scrollTop = chatScroll.scrollHeight;
+}
+function nowTime() { return new Date().toLocaleTimeString([], {hour:"2-digit", minute:"2-digit"}); }
+
+const ARCH_SVG = `<svg viewBox="0 0 720 380" width="100%" height="100%">
+  <defs><marker id="ah" markerWidth="8" markerHeight="8" refX="6" refY="4" orient="auto"><polygon points="0 0, 8 4, 0 8" fill="#8B3DFF"/></marker></defs>
+  <g font-family="Segoe UI, Arial" font-size="12" font-weight="600">
+    <rect x="40" y="30" width="110" height="44" rx="10" fill="#191E30" stroke="#30264F"/>
+    <text x="95" y="57" text-anchor="middle" fill="#F4F2FF">User</text>
+    <rect x="305" y="150" width="120" height="52" rx="10" fill="#2a1a5e" stroke="#30264F"/>
+    <text x="365" y="172" text-anchor="middle" fill="#F4F2FF">Alan</text>
+    <text x="365" y="190" text-anchor="middle" fill="#A6A9C5" font-size="10">Brain</text>
+    <rect x="570" y="30" width="120" height="44" rx="10" fill="#191E30" stroke="#30264F"/>
+    <text x="630" y="48" text-anchor="middle" fill="#F4F2FF">Memory</text>
+    <text x="630" y="64" text-anchor="middle" fill="#A6A9C5" font-size="9">SQLite / ChromaDB</text>
+    <rect x="40" y="160" width="120" height="44" rx="10" fill="#191E30" stroke="#30264F"/>
+    <text x="100" y="178" text-anchor="middle" fill="#F4F2FF">Models</text>
+    <text x="100" y="194" text-anchor="middle" fill="#A6A9C5" font-size="9">Local / API</text>
+    <rect x="500" y="160" width="160" height="52" rx="10" fill="#191E30" stroke="#30264F"/>
+    <text x="580" y="182" text-anchor="middle" fill="#F4F2FF">VibeCoder</text>
+    <text x="580" y="200" text-anchor="middle" fill="#A6A9C5" font-size="9">Execution Layer</text>
+    <rect x="60" y="320" width="110" height="40" rx="10" fill="#191E30" stroke="#30264F"/>
+    <text x="115" y="345" text-anchor="middle" fill="#F4F2FF" font-size="11">File System</text>
+    <rect x="190" y="320" width="110" height="40" rx="10" fill="#191E30" stroke="#30264F"/>
+    <text x="245" y="345" text-anchor="middle" fill="#F4F2FF" font-size="11">Terminal</text>
+    <rect x="320" y="320" width="110" height="40" rx="10" fill="#191E30" stroke="#30264F"/>
+    <text x="375" y="345" text-anchor="middle" fill="#F4F2FF" font-size="11">Web & APIs</text>
+    <rect x="450" y="320" width="110" height="40" rx="10" fill="#191E30" stroke="#30264F"/>
+    <text x="505" y="345" text-anchor="middle" fill="#F4F2FF" font-size="11">Git / GitHub</text>
+    <rect x="580" y="320" width="110" height="40" rx="10" fill="#191E30" stroke="#30264F"/>
+    <text x="635" y="345" text-anchor="middle" fill="#F4F2FF" font-size="11">Other Tools</text>
+  </g>
+  <g stroke="#8B3DFF" stroke-width="1.5" fill="none">
+    <line x1="150" y1="52" x2="305" y2="160" marker-end="url(#ah)"/>
+    <line x1="365" y1="150" x2="630" y2="74" marker-end="url(#ah)"/>
+    <line x1="160" y1="182" x2="305" y2="176" marker-end="url(#ah)"/>
+    <line x1="425" y1="176" x2="500" y2="186" marker-end="url(#ah)"/>
+    <line x1="580" y1="212" x2="115" y2="320" marker-end="url(#ah)"/>
+    <line x1="580" y1="212" x2="245" y2="320" marker-end="url(#ah)"/>
+    <line x1="580" y1="212" x2="375" y2="320" marker-end="url(#ah)"/>
+    <line x1="580" y1="212" x2="505" y2="320" marker-end="url(#ah)"/>
+    <line x1="580" y1="212" x2="635" y2="320" marker-end="url(#ah)"/>
+  </g>
+</svg>`;
+
+function tsNow(offsetMin=0){ const d=new Date(Date.now()-offsetMin*60000); return d.toLocaleTimeString([],{hour:"2-digit",minute:"2-digit"}); }
+
+let coreState = "idle";
+function setCore(state){
+  coreState = state;
+  const w = document.getElementById("coreWrap");
+  if (w) w.className = "core-wrap core-" + state;
+}
+
+async function fetchWeather(){
+  const loc = "Jalna, Maharashtra";
+  document.getElementById("wLoc").textContent = loc;
+  // try OpenWeatherMap if key present (injected), else Open-Meteo
+  const owmKey = window.OWM_KEY || "";
+  try {
+    if (owmKey) {
+      const r = await fetch(`https://api.openweathermap.org/data/2.5/weather?q=${encodeURIComponent(loc)}&appid=${owmKey}&units=metric`);
+      if (r.ok) {
+        const d = await r.json();
+        document.getElementById("wTemp").textContent = Math.round(d.main.temp) + "°C  " + (d.weather[0].description||"").replace(/\b\w/g,c=>c.toUpperCase());
+        document.getElementById("wHl").textContent = "High " + Math.round(d.main.temp_max) + "° / Low " + Math.round(d.main.temp_min) + "°";
+        updateClock();
+        return;
+      }
+    }
+  } catch(e){}
+  // fallback Open-Meteo
+  try {
+    const geo = await fetch(`https://geocoding-api.open-meteo.com/v1/search?name=Jalna&count=1&language=en&format=json`).then(r=>r.json());
+    const p = geo.results && geo.results[0];
+    if (!p) throw new Error("no place");
+    const w = await fetch(`https://api.open-meteo.com/v1/forecast?latitude=${p.latitude}&longitude=${p.longitude}&current=temperature_2m,weather_code&daily=temperature_2m_max,temperature_2m_min&timezone=auto&forecast_days=1`).then(r=>r.json());
+    const code = w.current.weather_code;
+    const condMap = {0:"Clear Sky",1:"Mainly Clear",2:"Partly Cloudy",3:"Overcast",45:"Fog",51:"Light Drizzle",53:"Drizzle",55:"Dense Drizzle",61:"Slight Rain",63:"Moderate Rain",65:"Heavy Rain",71:"Slight Snow",80:"Rain Showers",95:"Thunderstorm"};
+    document.getElementById("wTemp").textContent = Math.round(w.current.temperature_2m) + "°C  " + (condMap[code]||"Unknown");
+    document.getElementById("wHl").textContent = "High " + Math.round(w.daily.temperature_2m_max[0]) + "° / Low " + Math.round(w.daily.temperature_2m_min[0]) + "°";
+    document.getElementById("wLoc").textContent = p.name + ", " + p.country;
+  } catch(e) {
+    document.getElementById("wTemp").textContent = "Weather unavailable";
+    document.getElementById("wHl").textContent = "";
+  }
+  updateClock();
+}
+function updateClock(){
+  const d = new Date();
+  document.getElementById("wDate").textContent = d.toLocaleDateString([], {weekday:"long", month:"long", day:"numeric", year:"numeric"});
+  document.getElementById("wTime").textContent = d.toLocaleTimeString([], {hour:"2-digit", minute:"2-digit", second:"2-digit"});
+}
+setInterval(updateClock, 1000);
+updateClock();
+fetchWeather();
+setInterval(fetchWeather, 600000);
+
+const input = document.getElementById("input");
+input.addEventListener("keydown", e => {
+  if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); }
+});
+input.addEventListener("input", () => {
+  input.style.height = "auto";
+  input.style.height = Math.min(input.scrollHeight, 120) + "px";
+});
+document.getElementById("sendBtn").onclick = send;
+document.getElementById("attachBtn").onclick = () => document.getElementById("fileInput").click();
+
+// ---- Talk mode: mic button -----------------------------------------------
+const micBtn = document.getElementById("micBtn");
+let micListening = false;
+let micEnabled = false;
+
+function setMicState(listening) {
+  micListening = listening;
+  if (listening) {
+    micBtn.classList.add("listening");
+    micBtn.title = "Listening… (press again to stop)";
+  } else {
+    micBtn.classList.remove("listening");
+    micBtn.title = micEnabled ? "Talk to Alan" : "Voice not ready";
+  }
+}
+
+async function checkVoiceStatus() {
+  try {
+    const r = await fetch("/api/voice/status");
+    const d = await r.json();
+    const ready = d.ok === true;
+    const speaking = d.speaking === true;
+    if (ready && !speaking) {
+      micBtn.disabled = false;
+      micEnabled = true;
+      micBtn.title = "Talk to Alan";
+    } else if (ready && speaking) {
+      micBtn.disabled = true;
+      micEnabled = true;
+      micBtn.title = "Alan is speaking — wait before talking";
+    } else {
+      micBtn.disabled = true;
+      micEnabled = false;
+      micBtn.title = "Voice not ready";
+    }
+    if (micListening && speaking) {
+      // Alan started replying: stop listening.
+      setMicState(false);
+    }
+  } catch (e) {
+    micBtn.disabled = true;
+    micEnabled = false;
+  }
+}
+
+async function startListening() {
+  if (micListening || !micEnabled) return;
+  setMicState(true);
+  try {
+    const r = await fetch("/api/voice/listen", { method: "POST" });
+    const d = await r.json();
+    setMicState(false);
+    if (r.status === 409) {
+      // Conflict: Alan is speaking or mic is in use. Show inline, don't send.
+      const errDiv = document.createElement("div");
+      errDiv.className = "msg alan";
+      errDiv.textContent = "[voice] " + (d.error || "microphone unavailable");
+      msgs.appendChild(errDiv);
+      chatScroll.scrollTop = chatScroll.scrollHeight;
+      return;
+    }
+    if (d.ok && d.transcript) {
+      input.value = d.transcript;
+      input.style.height = "auto";
+      input.style.height = Math.min(input.scrollHeight, 120) + "px";
+      send();
+    } else if (!d.ok) {
+      const errDiv = document.createElement("div");
+      errDiv.className = "msg alan";
+      errDiv.textContent = "[voice] " + (d.error || "no transcript");
+      msgs.appendChild(errDiv);
+      chatScroll.scrollTop = chatScroll.scrollHeight;
+    }
+  } catch (e) {
+    setMicState(false);
+    const errDiv = document.createElement("div");
+    errDiv.className = "msg alan";
+    errDiv.textContent = "[voice] " + e.message;
+    msgs.appendChild(errDiv);
+    chatScroll.scrollTop = chatScroll.scrollHeight;
+  }
+}
+
+micBtn.onclick = startListening;
+
+// Poll voice status so the mic button reflects whether Alan is speaking.
+setInterval(checkVoiceStatus, 1000);
+checkVoiceStatus();
+
+let attachedImages = [];
+let imageAnalysis = null;
+let analyzing = false;
+
+function renderPreviews() {
+  const preview = document.getElementById("imgPreview");
+  const thumbs = document.getElementById("imgThumbs");
+  const status = document.getElementById("imgStatus");
+  thumbs.innerHTML = "";
+  if (attachedImages.length === 0) {
+    preview.style.display = "none";
+    status.textContent = "";
+    return;
+  }
+  preview.style.display = "block";
+  attachedImages.forEach((u, i) => {
+    const wrap = document.createElement("div");
+    wrap.style.position = "relative";
+    wrap.style.display = "inline-block";
+    const img = document.createElement("img");
+    img.src = u;
+    img.style.width = "70px";
+    img.style.height = "70px";
+    img.style.objectFit = "cover";
+    img.style.borderRadius = "8px";
+    img.style.border = "1px solid var(--border)";
+    wrap.appendChild(img);
+    const rm = document.createElement("button");
+    rm.textContent = "x";
+    rm.style.position = "absolute";
+    rm.style.top = "-6px";
+    rm.style.right = "-6px";
+    rm.style.width = "20px";
+    rm.style.height = "20px";
+    rm.style.borderRadius = "50%";
+    rm.style.border = "none";
+    rm.style.background = "var(--purple)";
+    rm.style.color = "#fff";
+    rm.style.cursor = "pointer";
+    rm.style.fontSize = "11px";
+    rm.style.lineHeight = "1";
+    rm.onclick = () => {
+      attachedImages.splice(i, 1);
+      imageAnalysis = null;
+      renderPreviews();
+    };
+    wrap.appendChild(rm);
+    thumbs.appendChild(wrap);
+  });
+  status.textContent = attachedImages.length + " image(s) attached" + (analyzing ? " - analyzing..." : (imageAnalysis ? " - ready" : ""));
+}
+
+document.getElementById("fileInput").onchange = async (e) => {
+  const files = Array.from(e.target.files || []);
+  if (files.length === 0) return;
+  const imgs = files.filter(f => f.type.startsWith("image/"));
+  if (imgs.length === 0) { alert("Only images supported."); e.target.value=""; return; }
+  if (attachedImages.length + imgs.length > 25) { alert("Max 25 images at once."); e.target.value=""; return; }
+  analyzing = true;
+  renderPreviews();
+  for (const f of imgs) {
+    const dataUrl = await new Promise((res, rej) => {
+      const r = new FileReader();
+      r.onload = () => res(r.result);
+      r.onerror = rej;
+      r.readAsDataURL(f);
+    });
+    attachedImages.push(dataUrl);
+    renderPreviews();
+  }
+  // analyze all together
+  const status = document.getElementById("imgStatus");
+  status.textContent = attachedImages.length + " image(s) attached - analyzing...";
+  try {
+    const r = await fetch("/api/vision", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({images: attachedImages, prompt: "Describe these images in detail. For each, count and list all visible objects (vehicles, people, items), read any text, note layout, colors, and brands/models if recognizable."})});
+    const d = await r.json();
+    imageAnalysis = d.reply || "";
+    status.textContent = attachedImages.length + " image(s) attached - ready";
+  } catch(err) {
+    imageAnalysis = null;
+    status.textContent = "Analysis failed: " + err.message;
+  }
+  analyzing = false;
+  renderPreviews();
+  e.target.value = "";
+};
+
+async function send(){
+  const text = input.value.trim();
+  if (!text && attachedImages.length === 0) return;
+  const imgs = attachedImages.slice();
+  const analysis = imageAnalysis;
+  input.value = "";
+  input.style.height = "auto";
+  // clear attachment preview
+  attachedImages = [];
+  imageAnalysis = null;
+  document.getElementById("imgPreview").style.display = "none";
+  document.getElementById("imgStatus").textContent = "";
+
+  setCore("thinking");
+  const thinkingDiv = document.createElement("div");
+  thinkingDiv.className = "msg alan";
+  const tw = document.createElement("div"); tw.className="bubble-wrap";
+  const tb = document.createElement("div"); tb.className="bubble"; tb.textContent="Thinking…";
+  tw.appendChild(tb); thinkingDiv.appendChild(tw); msgs.appendChild(thinkingDiv);
+  chatScroll.scrollTop = chatScroll.scrollHeight;
+  try {
+    let d;
+    if (imgs.length) {
+      const r = await fetch("/api/vision", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({images: imgs, prompt: text || "Describe these images in detail."})});
+      d = await r.json();
+      d.reply = d.reply || "(no response)";
+    } else {
+      const r = await fetch("/api/chat", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({message: text})});
+      d = await r.json();
+    }
+    thinkingDiv.remove();
+    addMsg(
+      "user",
+      d.sensitive ? "[Credential withheld]" : (text || (imgs.length ? "[image]" : "")),
+      nowTime(),
+      false,
+      d.sensitive ? [] : imgs
+    );
+    addMsg("alan", d.reply || "(no response)", nowTime(), !!d.diagram);
+    if (d.action === "settings") openSettings();
+    setCore("responding");
+    setTimeout(()=>setCore("idle"), 1200);
+  } catch(err) {
+    thinkingDiv.remove();
+    addMsg("alan", "Error: " + err.message, nowTime(), false);
+    setCore("idle");
+  }
+  return;
+}
+
+// ---- Camera / Vision -------------------------------------------------------
+let visionPreviewInterval = null;
+let visionStatusInterval = null;
+let visionStreaming = false;
+
+async function initVision() {
+  try {
+    const r = await fetch("/api/vision/status");
+    const d = await r.json();
+    updateVisionUI(d);
+  } catch (e) {
+    console.error("Vision status init failed:", e);
+  }
+}
+
+async function startVision() {
+  try {
+    const r = await fetch("/api/vision/camera/start", { method: "POST" });
+    const d = await r.json();
+    if (d.ok) {
+      await startVisionPreview();
+      updateVisionUI({ ...d, preview_active: true });
+      return true;
+    }
+    alert("Start failed: " + (d.error || "unknown"));
+    return false;
+  } catch (e) {
+    alert("Start failed: " + e.message);
+    return false;
+  }
+}
+
+async function stopVision() {
+  stopVisionPreview();
+  try {
+    const r = await fetch("/api/vision/camera/stop", { method: "POST" });
+    const d = await r.json();
+    updateVisionUI({ ...d, camera: null, camera_active: false, preview_active: false });
+  } catch (e) {
+    console.error("Stop failed:", e);
+  }
+}
+
+async function startVisionPreview() {
+  if (visionStreaming) return;
+  try {
+    const r = await fetch("/api/vision/camera/preview/start", { method: "POST" });
+    const d = await r.json();
+    if (d.ok) {
+      visionStreaming = true;
+      pollVisionFrame();
+    }
+  } catch (e) {
+    console.error("Preview start failed:", e);
+  }
+}
+
+function stopVisionPreview() {
+  visionStreaming = false;
+  if (visionPreviewInterval) {
+    clearInterval(visionPreviewInterval);
+    visionPreviewInterval = null;
+  }
+  if (visionStatusInterval) {
+    clearInterval(visionStatusInterval);
+    visionStatusInterval = null;
+  }
+  try {
+    fetch("/api/vision/camera/preview/stop", { method: "POST" });
+  } catch (e) { /* ignore */ }
+}
+
+function pollVisionFrame() {
+  if (!visionStreaming) return;
+  fetch("/api/vision/camera/frame")
+    .then(r => r.json())
+    .then(d => {
+      if (d.ok && d.data_uri) {
+        const img = document.getElementById("visionImg");
+        const ph = document.getElementById("visionPlaceholder");
+        if (img && ph) {
+          img.src = d.data_uri;
+          img.style.display = "block";
+          ph.style.display = "none";
+        }
+      }
+      if (visionStreaming) {
+        visionPreviewInterval = setTimeout(pollVisionFrame, 200);
+      }
+    })
+    .catch(() => {
+      if (visionStreaming) {
+        visionPreviewInterval = setTimeout(pollVisionFrame, 500);
+      }
+    });
+}
+
+function pollVisionStatus() {
+  if (!visionStreaming) return;
+  fetch("/api/vision/status")
+    .then(r => r.json())
+    .then(d => updateVisionUI(d))
+    .catch(() => {})
+    .finally(() => {
+      if (visionStreaming) {
+        visionStatusInterval = setTimeout(pollVisionStatus, 2000);
+      }
+    });
+}
+
+function updateVisionUI(s) {
+  const badge = document.getElementById("visionBadge");
+  const camName = document.getElementById("visionCamName");
+  const camStatus = document.getElementById("visionCamStatus");
+  const previewStatus = document.getElementById("visionPreviewStatus");
+  const lastTs = document.getElementById("visionLastTs");
+  const model = document.getElementById("visionModel");
+  const res = document.getElementById("visionRes");
+  const startBtn = document.getElementById("visionStartBtn");
+  const stopBtn = document.getElementById("visionStopBtn");
+  const analyzeBtn = document.getElementById("visionAnalyzeBtn");
+
+  const running = s.camera_active || s.running;
+  const preview = s.preview_active || false;
+
+  if (badge) {
+    badge.textContent = running ? "Camera On" : "Camera Off";
+    badge.className = "vision-badge " + (running ? "active" : "off");
+  }
+  if (camName) camName.textContent = s.camera || "—";
+  if (camStatus) {
+    camStatus.textContent = running ? "active" : "inactive";
+    camStatus.className = "val " + (running ? "ok" : "err");
+  }
+  if (previewStatus) {
+    previewStatus.textContent = preview ? "streaming" : "off";
+    previewStatus.className = "val " + (preview ? "ok" : "err");
+  }
+  if (lastTs) {
+    lastTs.textContent = s.last_observation ? new Date(s.last_observation.captured_at || s.last_observation).toLocaleTimeString() : "—";
+  }
+  if (model) model.textContent = s.last_observation ? s.last_observation.model : "—";
+  if (res) {
+    res.textContent = s.last_observation ? s.last_observation.size.join("×") : "—";
+  }
+  if (startBtn) startBtn.disabled = running;
+  if (stopBtn) stopBtn.disabled = !running;
+  if (analyzeBtn) analyzeBtn.disabled = !running;
+}
+
+async function analyzeVisionFrame() {
+  const btn = document.getElementById("visionAnalyzeBtn");
+  const original = btn.textContent;
+  btn.textContent = "Analyzing…";
+  btn.disabled = true;
+  try {
+    const r = await fetch("/api/vision/analyze", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ prompt: "Describe exactly what you see in this image. Be specific about objects, people, and any text visible." }),
+    });
+    const d = await r.json();
+    if (d.ok) {
+      addMsg("alan", "Vision: " + d.description, nowTime(), false);
+      updateVisionUI({ ...d, last_observation: { captured_at: d.captured_at, model: d.model, size: d.size } });
+    } else {
+      addMsg("alan", "Vision analysis failed: " + (d.error || "unknown"), nowTime(), false);
+    }
+  } catch (e) {
+    addMsg("alan", "Vision analysis error: " + e.message, nowTime(), false);
+  } finally {
+    btn.textContent = original;
+    btn.disabled = false;
+  }
+}
+
+document.getElementById("visionStartBtn").onclick = startVision;
+document.getElementById("visionStopBtn").onclick = stopVision;
+document.getElementById("visionAnalyzeBtn").onclick = analyzeVisionFrame;
+
+// ---- Approvals -------------------------------------------------------------
+// When auto_confirm is off, a tool that needs a human answer blocks Alan's
+// worker on the server; the pending request appears here as Approve / Reject.
+let _approvalsShown = {};
+
+function renderApprovals(pending) {
+  const bar = document.getElementById("approvalBar");
+  const seen = {};
+  pending.forEach(a => seen[a.id] = a);
+  let changed = JSON.stringify(Object.keys(seen)) !== JSON.stringify(Object.keys(_approvalsShown));
+  _approvalsShown = seen;
+  if (!pending.length) {
+    if (bar.style.display !== "none") bar.style.display = "none";
+    bar.innerHTML = "";
+    return;
+  }
+  if (changed || !bar.innerHTML) bar.innerHTML = pending.map(a =>
+    `<div style="display:flex;align-items:center;gap:12px;padding:6px 0">` +
+    `<span style="font-weight:700;color:#ffaa00">Approval needed</span>` +
+    `<span style="font-family:monospace;font-size:12px">${a.capability} (risk=${a.risk})</span>` +
+    (a.reason ? `<span style="color:var(--text-muted);font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:40%">${a.reason}</span>` : "") +
+    `<span style="flex:1"></span>` +
+    `<button data-approve="${a.id}" style="border:none;border-radius:8px;background:#238636;color:#fff;font-weight:700;padding:6px 16px;cursor:pointer">Approve</button>` +
+    `<button data-reject="${a.id}" style="border:none;border-radius:8px;background:#30363d;color:#e6edf3;padding:6px 16px;cursor:pointer">Reject</button>` +
+    `</div>`
+  ).join("");
+  bar.style.display = "";
+}
+document.getElementById("approvalBar").addEventListener("click", async function (e) {
+  const approve = e.target.getAttribute("data-approve");
+  const reject = e.target.getAttribute("data-reject");
+  const id = approve || reject;
+  if (!id) return;
+  try {
+    await fetch(`/api/approvals/${id}`, {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({approve: !!approve})
+    });
+  } catch (err) { /* the request expires denied anyway */ }
+  renderApprovals([]);
+});
+async function pollApprovals() {
+  try {
+    const r = await fetch("/api/approvals");
+    const d = await r.json();
+    renderApprovals(d.pending || []);
+  } catch (err) { /* server down; keep the last frame */ }
+}
+setInterval(pollApprovals, 1500);
+
+</script>
+</body>
+</html>

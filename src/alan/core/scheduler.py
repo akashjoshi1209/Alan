@@ -918,6 +918,21 @@ class Scheduler:
 
     # -- views ------------------------------------------------------------
 
+    def health_snapshot(self) -> dict[str, Any]:
+        """Read-only worker counters; never joins or terminates a worker."""
+        with self._lock:
+            workers = dict(self._alive)
+        live = sum(1 for thread in workers.values() if thread.is_alive())
+        return {
+            "enabled": True,
+            "running": self.running,
+            "tracked_workers": len(workers),
+            "live_workers": live,
+            "stale_worker_records": len(workers) - live,
+            "last_tick_at": self.last_tick_at,
+            "task_timeout": self.task_timeout,
+        }
+
     def due_soon(self, now: Optional[datetime] = None) -> List[ScheduledTask]:
         now = now or self._now()
         return [t for t in self.store.list() if t.due(now)]

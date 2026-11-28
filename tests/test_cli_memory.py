@@ -26,6 +26,7 @@ from rich.console import Console
 from alan import cli
 from alan.config import load_settings
 from alan.interfaces.types import MemoryItem, MemoryLevel
+from alan.memory.access import MemoryAccessContext
 
 
 def _settings():
@@ -55,6 +56,7 @@ class CliMemoryCommandsTest(unittest.TestCase):
         # without this a count assertion would depend on which test ran first.
         cli.forget(contains=None, everything=True, yes=True, show=False)
         self.clear()
+        self.ctx = MemoryAccessContext(administrative=True)
 
     def rendered(self) -> str:
         self.out.file.seek(0)
@@ -172,6 +174,7 @@ class MemorySlashCommandsTest(unittest.TestCase):
         self.addCleanup(provider.close)
         self.alan = SimpleNamespace(memory=provider,
                                     session_id="session-slash")
+        self.ctx = MemoryAccessContext(administrative=True)
 
     def rendered(self) -> str:
         self.out.file.seek(0)
@@ -202,7 +205,7 @@ class MemorySlashCommandsTest(unittest.TestCase):
 
     def test_recall_needs_a_query_and_must_not_dump_the_store(self) -> None:
         self.store.remember(MemoryItem(content="a stored fact",
-                                       level=MemoryLevel.L4_USER))
+                                       level=MemoryLevel.L4_USER), context=self.ctx)
         self.clear()
         cli._memory_slash(self.alan, "/recall")
         self.assertIn("usage: /recall QUERY", self.rendered())
@@ -211,7 +214,7 @@ class MemorySlashCommandsTest(unittest.TestCase):
 
     def test_memory_reports_backend_and_counts(self) -> None:
         self.store.remember(MemoryItem(content="a stored fact",
-                                       level=MemoryLevel.L4_USER))
+                                       level=MemoryLevel.L4_USER), context=self.ctx)
         self.clear()
         cli._memory_slash(self.alan, "/memory")
         text = self.rendered()
@@ -221,10 +224,10 @@ class MemorySlashCommandsTest(unittest.TestCase):
 
     def test_forget_clears_the_session_and_not_the_durable_facts(self) -> None:
         self.store.remember(MemoryItem(content="a durable user fact",
-                                       level=MemoryLevel.L4_USER))
+                                       level=MemoryLevel.L4_USER), context=self.ctx)
         self.store.remember(MemoryItem(content="a session episode",
                                        level=MemoryLevel.L2_SESSION,
-                                       session_id="session-slash"))
+                                       session_id="session-slash"), context=self.ctx)
         self.clear()
 
         cli._memory_slash(self.alan, "/forget")
@@ -232,11 +235,11 @@ class MemorySlashCommandsTest(unittest.TestCase):
         self.assertIn("cleared 1 item(s) from this session", text)
         self.assertIn("alan forget --all --yes", text)
 
-        hits = self.store.search("durable user fact", top_k=5)
+        hits = self.store.search("durable user fact", top_k=5, context=self.ctx)
         self.assertTrue(any("durable user fact" in h.content for h in hits),
                         "/forget must not erase facts the session did not own")
         self.assertFalse(
-            any("session episode" in h.content for h in self.store.items()),
+            any("session episode" in h.content for h in self.store.items(context=self.ctx)),
             "the session's own memory is what goes",
         )
 

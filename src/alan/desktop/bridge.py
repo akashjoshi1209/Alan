@@ -24,9 +24,17 @@ class AlanWorker(QThread):
     def run(self):
         try:
             if self.stream:
-                for chunk in self.alan.stream(self.prompt):
-                    self._reply += chunk
-                    self.token_received.emit(chunk)
+                gen = self.alan.stream(self.prompt)
+                try:
+                    for chunk in gen:
+                        self._reply += chunk
+                        self.token_received.emit(chunk)
+                finally:
+                    # Capability replies are returned as a plain iterator, which
+                    # has no close(). Only close streams that support it.
+                    closer = getattr(gen, "close", None)
+                    if callable(closer):
+                        closer()
                 self.finished.emit(self._reply)
             else:
                 reply = self.alan.ask(self.prompt)

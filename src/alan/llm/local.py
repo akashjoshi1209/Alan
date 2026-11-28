@@ -2,9 +2,16 @@
 
 from __future__ import annotations
 
-from typing import Iterator, Sequence
+from typing import Iterator, Optional, Sequence
 
-from .base import Message, Provider, ProviderError, _merge_system
+from .base import (
+    Message,
+    Provider,
+    ProviderError,
+    _merge_system,
+    image_block_url,
+    parse_image_data_uri,
+)
 from ..core.probecache import forget_key, probe_reason
 
 #: Ceiling on the liveness probe's HTTP read. The list endpoint answers in
@@ -23,6 +30,48 @@ def _extract_content(resp: object) -> str:
     return content or ""
 
 
+def _ollama_messages(
+    messages: Sequence[Message],
+    system: str | None,
+    images: Optional[Sequence[str]] = None,
+) -> list[dict]:
+    """Translate preserved image blocks into Ollama's native ``images`` field.
+
+    Ollama's client expects message content to be text and image data in a
+    separate ``images`` list. Appending OpenAI-style ``image_url`` dicts to the
+    content (the previous behaviour) made the SDK reject the message or send a
+    Python repr instead of an image.
+    """
+    prepared: list[dict] = []
+    for msg in _merge_system(messages, system):
+        content = msg.get("content", "")
+        payloads: list[str] = []
+        if isinstance(content, list):
+            text_parts: list[str] = []
+            for block in content:
+                url = image_block_url(block)
+                if url is not None:
+                    _media_type, payload = parse_image_data_uri(url)
+                    payloads.append(payload)
+                elif isinstance(block, dict) and block.get("type") == "text":
+                    text_parts.append(str(block.get("text", "")))
+            content = "\n".join(text_parts)
+        elif not isinstance(content, str):
+            content = str(content)
+        item: dict = {"role": msg.get("role", "user"), "content": content}
+        if payloads:
+            item["images"] = payloads
+        prepared.append(item)
+
+    if images:
+        extra = [parse_image_data_uri(url)[1] for url in images]
+        for msg in reversed(prepared):
+            if msg.get("role") == "user":
+                msg.setdefault("images", []).extend(extra)
+                break
+    return prepared
+
+
 class OllamaProvider(Provider):
     name = "ollama"
 
@@ -32,9 +81,13 @@ class OllamaProvider(Provider):
         base_url: str = "http://127.0.0.1:11435",
         num_ctx: int = 0,
         keep_alive: str = "",
+        provider_name: str = "ollama",
         **kwargs,
     ):
         super().__init__(model=model, base_url=base_url, **kwargs)
+        # Routing preferences and _provider_by_name compare the instance name,
+        # so the dedicated vision endpoint must report its own id.
+        self.name = provider_name
         self._client = None
         self.num_ctx = int(num_ctx or 0)
         self.keep_alive = str(keep_alive or "")
@@ -114,7 +167,7 @@ class OllamaProvider(Provider):
         )
 
     def _probe_key(self) -> str:
-        return f"ollama|{self.base_url}|{self.model}"
+        return f"{self.name}|{self.base_url}|{self.model}"
 
     def _probe(self) -> tuple[bool, str]:
         try:
@@ -145,12 +198,18 @@ class OllamaProvider(Provider):
             kwargs["keep_alive"] = self.keep_alive
         return kwargs
 
-    def chat(self, messages: Sequence[Message], system: str | None = None) -> str:
+    def chat(
+        self,
+        messages: Sequence[Message],
+        system: str | None = None,
+        images: Optional[Sequence[str]] = None,
+    ) -> str:
         client = self._get_client()
         try:
+            merged = _ollama_messages(messages, system, images)
             resp = client.chat(
                 model=self.model,
-                messages=_merge_system(messages, system),  # type: ignore[arg-type]
+                messages=merged,  # type: ignore[arg-type]
                 options=self._options(),
                 **self._request(),
             )
@@ -160,13 +219,17 @@ class OllamaProvider(Provider):
         return _extract_content(resp)
 
     def stream(
-        self, messages: Sequence[Message], system: str | None = None
+        self,
+        messages: Sequence[Message],
+        system: str | None = None,
+        images: Optional[Sequence[str]] = None,
     ) -> Iterator[str]:
         client = self._get_client()
         try:
+            merged = _ollama_messages(messages, system, images)
             for chunk in client.chat(
                 model=self.model,
-                messages=_merge_system(messages, system),  # type: ignore[arg-type]
+                messages=merged,  # type: ignore[arg-type]
                 options=self._options(),
                 stream=True,
                 **self._request(),

@@ -31,6 +31,7 @@ import threading
 import time
 from typing import Any, Callable
 
+from .access import MemoryAccessContext
 from ..core.events import Event, Events
 from ..interfaces.memory import MemoryProvider
 from ..interfaces.types import MemoryItem, MemoryLevel, MemoryType, redact
@@ -62,16 +63,30 @@ class MemoryObserver:
         session_id: str | None = None,
         registry: Any | None = None,
         enabled: bool = True,
+        context: MemoryAccessContext | None = None,
     ) -> None:
         self.memory = memory
         self.session_id = session_id
         self.registry = registry
         self.enabled = enabled
+        # Legacy field retained for compatibility; never used as write authority.
+        # Conversation/session attribution and authorization are derived per event.
+        self.context = context
         self._lock = threading.RLock()
         #: (trace_id, tool) -> (arguments, timestamp)
         self._pending: dict[tuple[str | None, str], tuple[dict[str, Any], float]] = {}
         self.recorded = 0
         self.dropped = 0
+
+    def _get_session_id(self) -> str | None:
+        """Read session_id under lock for thread-safe access."""
+        with self._lock:
+            return self.session_id
+
+    def _set_session_id(self, session_id: str | None) -> None:
+        """Write session_id under lock for thread-safe access."""
+        with self._lock:
+            self.session_id = session_id
 
     # -- lifecycle -----------------------------------------------------
     def attach(self, bus: Any) -> Callable[[], None]:
@@ -103,12 +118,40 @@ class MemoryObserver:
             return
         if item is None:
             return
+        context = self._write_context_for(event, item)
+        if context is None:
+            # Fail closed: without a safe attributable conversation/session
+            # identity and authorization, do not write.
+            self.dropped += 1
+            return
         try:
-            self.memory.remember(item)
+            self.memory.remember(item, context=context)
         except Exception:  # noqa: BLE001 - memory is an enhancement
             self.dropped += 1
             return
         self.recorded += 1
+
+    def _write_context_for(
+        self, event: Event, item: MemoryItem
+    ) -> MemoryAccessContext | None:
+        """Derive a fail-closed write context for an observed event.
+
+        Attribution and authorization must come from the event's session/conversation
+        identity (trusted runtime-emitted event fields), never from mutable global
+        observer session state as authority.
+        """
+        session_id = event.session_id or item.session_id
+        if not session_id:
+            return None
+        # Observed activity is recorded as session-scoped (L2) memory for the
+        # originating conversation/session. Authorize only that task-private scope.
+        from .access import GLOBAL, PROJECT, TASK_PRIVATE
+        return MemoryAccessContext(
+            conversation_id=session_id,
+            task_id=session_id,
+            permitted_scopes=frozenset({GLOBAL, PROJECT, TASK_PRIVATE}),
+            write_permissions=frozenset({f"task_private:{session_id}"}),
+        )
 
     def _to_item(self, event: Event) -> MemoryItem | None:
         if event.name == Events.TOOL_STARTED:
@@ -205,7 +248,7 @@ class MemoryObserver:
             source=("mcp:" if mcp else "tool:") + tool,
             importance=importance,
             confidence=1.0,
-            session_id=event.session_id or self.session_id,
+            session_id=event.session_id or self._get_session_id(),
             metadata={
                 "kind": "mcp" if mcp else "tool",
                 "tool": tool,
@@ -237,7 +280,7 @@ class MemoryObserver:
             source=f"agent:{agent}",
             importance=0.4,
             confidence=1.0,
-            session_id=event.session_id or self.session_id,
+            session_id=event.session_id or self._get_session_id(),
             metadata={
                 "kind": "agent",
                 "agent": agent,
@@ -262,7 +305,7 @@ class MemoryObserver:
                 source="permission",
                 importance=0.8,
                 confidence=1.0,
-                session_id=event.session_id or self.session_id,
+                session_id=event.session_id or self._get_session_id(),
                 metadata={
                     "kind": "permission",
                     "action": action,

@@ -128,6 +128,7 @@ class MemoryProvider(ABC):
         max_chars: int = 2000,
         hits: Sequence[MemoryItem] | None = None,
         session_id: str | None = None,
+        context: MemoryAccessContext | None = None,
     ) -> str:
         """Search and render as a prompt block. Empty string when no hits.
 

@@ -1,0 +1,931 @@
+--- BACKUP/src\test_audio_device.py
++++ CURRENT/src\test_audio_device.py
+@@ -25,6 +25,9 @@
+     CLIPPED_FRAME_PEAK = 32700
+ 
+ REQUESTED_FORMAT = "int16"
++# Sample-level clipping uses the same numeric threshold as the recorder's
++# frame-level peak, but counts every sample instead of one per buffer.
++CLIPPED_SAMPLE_PEAK = CLIPPED_FRAME_PEAK
+ 
+ 
+ def parse_args(argv=None) -> argparse.Namespace:
+@@ -55,10 +58,14 @@
+         "fallback_reason": "",
+         "seconds": float(seconds),
+         "frames": 0,
++        "total_samples": 0,
+         "peak": 0,
+         "rms": 0,
+         "dc_offset": 0,
+         "clipped_frames": 0,
++        "clipped_samples": 0,
++        "elapsed_seconds": 0.0,
++        "expected_frames": 0.0,
+         "peaks_per_second": [],
+         "error": " ".join(str(error or "").split())[:500],
+         "native": None,
+@@ -69,11 +76,15 @@
+     """Accumulates int16 level facts without storing any audio."""
+ 
+     def __init__(self, seconds: float) -> None:
++        # One "frame" is one PCM buffer, matching whisper_recorder.py's
++        # level_frames (16 kHz / 1024 samples per buffer ~= 15.6 per second).
+         self.frames = 0
++        self.total_samples = 0
+         self._total = 0
+         self._squares = 0.0
+         self.peak = 0
+         self.clipped_frames = 0
++        self.clipped_samples = 0
+         self.peaks_per_second = [0] * max(1, int(math.ceil(seconds)))
+         self._start: float | None = None
+ 
+@@ -92,14 +103,19 @@
+             return
+ 
+         frame_peak = max(abs(value) for value in samples)
+-        self.frames += len(samples)
++        self.frames += 1
++        self.total_samples += len(samples)
+         self._total += sum(samples)
+         self._squares += sum(value * value for value in samples)
+         self.peak = max(self.peak, frame_peak)
+-        # Same meaning as the recorder: a 64 ms frame counts once when its
+-        # peak reaches the clip threshold, not once per clipped sample.
++        # Keep the recorder-compatible buffer-level count for older readers.
+         if frame_peak >= CLIPPED_FRAME_PEAK:
+             self.clipped_frames += 1
++        # Also count individual samples at the same numeric threshold. This is
++        # the ratio the verdict uses; clipped_frames alone hides partial clips.
++        self.clipped_samples += sum(
++            1 for value in samples if abs(value) >= CLIPPED_SAMPLE_PEAK
++        )
+ 
+         second = max(0, int(now - self._start))
+         if second >= len(self.peaks_per_second):
+@@ -111,10 +127,10 @@
+         )
+ 
+     def finish(self) -> tuple[int, int, int]:
+-        if not self.frames:
++        if not self.total_samples:
+             return 0, 0, 0
+-        rms = int(round(math.sqrt(self._squares / self.frames)))
+-        dc = int(round(self._total / self.frames))
++        rms = int(round(math.sqrt(self._squares / self.total_samples)))
++        dc = int(round(self._total / self.total_samples))
+         return self.peak, rms, dc
+ 
+ 
+@@ -129,6 +145,10 @@
+     }
+     result["mode"] = mode
+     result["fallback_reason"] = fallback_reason
++    # The recorder reads CHUNK_SIZE samples per buffer, so this is the number
++    # of buffers a healthy live stream should deliver in ``seconds``.
++    expected = round(seconds * rate / CHUNK_SIZE, 2) if CHUNK_SIZE else 0.0
++    result["expected_frames"] = expected
+ 
+     stream = None
+     meter = _Meter(seconds)
+@@ -146,14 +166,19 @@
+         while time.monotonic() < deadline:
+             chunk = stream.read(CHUNK_SIZE, exception_on_overflow=False)
+             meter.add(bytes(chunk), time.monotonic())
++        elapsed_seconds = time.monotonic() - started
+         peak, rms, dc = meter.finish()
+         result.update({
+             "ok": True,
+             "frames": meter.frames,
++            "total_samples": meter.total_samples,
+             "peak": peak,
+             "rms": rms,
+             "dc_offset": dc,
+             "clipped_frames": meter.clipped_frames,
++            "clipped_samples": meter.clipped_samples,
++            "elapsed_seconds": round(elapsed_seconds, 3),
++            "expected_frames": expected,
+             "peaks_per_second": meter.peaks_per_second,
+             "error": "",
+         })
+
+--- BACKUP/src\alan\desktop\neon_server.py
++++ CURRENT/src\alan\desktop\neon_server.py
+@@ -61,10 +61,23 @@
+ VOICE_FULL_SCALE_PEAK = 32000
+ #: The device list is a tiny stdlib+PyAudio subprocess, never a resident sidecar.
+ VOICE_DEVICES_TIMEOUT = 10.0
+-#: Per-device level check: three seconds of reading, ten seconds wall-clock cap.
++#: Per-device level check: three seconds of reading, generous wall-clock cap
++#: for a slow driver open plus a possible native-format retry.
+ VOICE_TEST_DEVICE_SECONDS = 3.0
+-VOICE_TEST_DEVICE_TIMEOUT = 10.0
++VOICE_TEST_DEVICE_TIMEOUT = 20.0
++#: A Test result only qualifies a device for Use for this long (15 minutes).
++VOICE_TEST_FRESH_SECONDS = 900.0
+ VOICE_TEST_DEVICE_INDEX_MAX = 10000
++#: Duplicated from src/whisper_recorder.py (stdlib-only there, deliberately not
++#: imported into the desktop process). Used only for timing sanity checks.
++VOICE_RECORDER_SAMPLE_RATE = 16000
++VOICE_RECORDER_CHUNK_SIZE = 1024
++#: Error text that means a driver/driver-owner contention, not a bad verdict.
++_VOICE_DEVICE_UNAVAILABLE_RE = re.compile(
++    r"device unavailable|unavailable|invalid device|in use|busy|"
++    r"could not open|cannot open|no microphone",
++    re.IGNORECASE,
++)
+ NOTIFY_CALLBACK = None
+ #: The thread-safe approval bridge installed by AlanNeonWindow. When it is
+ #: absent (headless use, tests) nothing here confirms anything: the runtime
+@@ -109,6 +122,10 @@
+ #: /api/voice/use-device so it can never silently pick an unverified index.
+ _voice_listed_devices: list[dict] = []
+ _voice_listed_lock = threading.Lock()
++#: Last /api/voice/test-device outcome per index, for this server process only.
++#: /api/voice/use-device refuses an index that has no recent qualifying test.
++_voice_last_tests: dict[int, dict] = {}
++_voice_last_tests_lock = threading.Lock()
+ 
+ 
+ def _send_json(handler, payload, status: int = 200) -> None:
+@@ -213,15 +230,32 @@
+ 
+ def _voice_level_from_details(detailed, settings) -> dict:
+     """Prefer the recorder's parsed level line; keep the shape on every path."""
++    result = _voice_level_payload(settings)
+     level = detailed.get("level") if isinstance(detailed, dict) else None
+-    if not isinstance(level, dict):
+-        return _voice_level_payload(settings)
+-    result = _voice_level_payload(settings)
+-    for key in result:
+-        try:
+-            result[key] = int(level[key])
+-        except (KeyError, TypeError, ValueError):
+-            pass
++    if isinstance(level, dict):
++        for key in ("peak", "threshold", "speech_frames", "frames", "device",
++                    "rms", "dc", "clipped_frames"):
++            try:
++                result[key] = int(level[key])
++            except (KeyError, TypeError, ValueError):
++                pass
++    # The recorder prints "rate=<Hz>" on its listening line. Surface a mismatch
++    # in Show details instead of leaving the user to spot it in the raw tail.
++    detail_text = " ".join(
++        str(detailed.get(key) or "")
++        for key in ("detail", "log_detail")
++    ) if isinstance(detailed, dict) else ""
++    match = re.search(r"\brate=(\d+)", detail_text)
++    if match:
++        rate = int(match.group(1))
++        result["rate"] = rate
++        # Only add the extra keys when the recorder actually reported a rate:
++        # older listeners compare the level dict exactly.
++        result["rate_warning"] = (
++            "" if rate == VOICE_RECORDER_SAMPLE_RATE else
++            f"Stream rate {rate} Hz; Alan records at 16 kHz "
++            f"({VOICE_RECORDER_SAMPLE_RATE} Hz) mono."
++        )
+     return result
+ 
+ 
+@@ -352,30 +386,165 @@
+         return default
+ 
+ 
++def _voice_timing_verdict(result: dict) -> str:
++    """Refuse readings whose buffer count or wall clock cannot be a live mic."""
++    try:
++        elapsed = float(result.get("elapsed_seconds") or 0.0)
++        expected = float(result.get("expected_frames") or 0.0)
++        requested = float(result.get("seconds") or VOICE_TEST_DEVICE_SECONDS)
++    except (TypeError, ValueError):
++        return ""
++    if elapsed <= 0 or expected <= 0 or requested <= 0:
++        return ""  # older payloads have no timing facts: nothing to judge
++    frames = max(0, _voice_int(result.get("frames")))
++    abnormal = (
++        frames > 2 * expected
++        or frames < 0.5 * expected
++        or elapsed > 2 * requested
++        or elapsed < 0.5 * requested
++    )
++    if not abnormal:
++        return ""
++    return (
++        f"Stream timing abnormal: {frames} buffers in {elapsed:g}s "
++        f"(expected about {expected:g}). The audio may not be a live microphone signal."
++    )
++
++
++def _voice_native_verdict(result: dict) -> str:
++    """A native-format-only read is not usable by the 16 kHz mono recorder."""
++    if str(result.get("mode") or "") != "native":
++        return ""
++    opened = result.get("opened") if isinstance(result.get("opened"), dict) else {}
++    rate = _voice_int(opened.get("rate"))
++    channels = _voice_int(opened.get("channels"))
++    return (
++        "Not usable for Alan: this entry only opens at its own format "
++        f"({rate} Hz, {channels} ch), but the recorder needs 16 kHz mono."
++    )
++
++
++def _voice_opens_16k_mono(result: dict) -> bool:
++    """True only for the requested-format read, not a native fallback."""
++    if str(result.get("mode") or "") != "requested16k":
++        return False
++    opened = result.get("opened") if isinstance(result.get("opened"), dict) else {}
++    return (
++        _voice_int(opened.get("rate")) == VOICE_RECORDER_SAMPLE_RATE
++        and _voice_int(opened.get("channels")) == 1
++    )
++
++
+ def _voice_test_verdict(result: dict) -> str:
+     """One exact plain-language verdict for a successful level measurement."""
++    timing = _voice_timing_verdict(result)
++    if timing:
++        return timing
++    native = _voice_native_verdict(result)
++    if native:
++        return native
+     rms = _voice_int(result.get("rms"))
+     peak = _voice_int(result.get("peak"))
++    total_samples = max(0, _voice_int(result.get("total_samples")))
++    clipped_samples = max(0, _voice_int(result.get("clipped_samples")))
+     frames = max(0, _voice_int(result.get("frames")))
+-    clipped = max(0, _voice_int(result.get("clipped_frames")))
+-    if rms >= 12000 or (frames > 0 and clipped > frames * 0.05):
++    clipped_frames = max(0, _voice_int(result.get("clipped_frames")))
++    if total_samples > 0:
++        saturated_clip = clipped_samples > total_samples * 0.02
++    else:  # compatibility with older payloads that had only buffer counts
++        saturated_clip = frames > 0 and clipped_frames > frames * 0.05
++    if rms >= 12000 or saturated_clip:
+         return (
+             "Saturated: the signal is at or near full scale. Lower the Windows "
+             "input volume/boost or try another entry for this microphone."
+         )
+     if rms < 30 and peak < 300:
+         return "Nearly silent: the mic may be muted, too quiet, or this is the wrong entry."
++    if not _voice_opens_16k_mono(result):
++        return (
++            "Not usable for Alan: only a 16 kHz mono stream can be recorded. "
++            "Try another entry for this microphone."
++        )
+     return f"Looks usable (peak {peak}, average level {rms})."
+ 
+ 
+ def _voice_selected_test_result(payload: dict) -> dict:
+-    """Prefer the native retry only when the requested 16 kHz read failed."""
+-    if not isinstance(payload, dict):
+-        return {}
+-    native = payload.get("native")
+-    if not payload.get("ok") and isinstance(native, dict) and native.get("ok"):
+-        return native
+-    return payload
++    """Never promote a native retry: the recorder cannot use that format."""
++    return payload if isinstance(payload, dict) else {}
++
++
++def _voice_test_qualifies(result, verdict: str) -> bool:
++    """Only a recent, successful, 16 kHz mono 'Looks usable' test unlocks Use."""
++    if not isinstance(result, dict) or not result.get("ok"):
++        return False
++    return str(verdict).startswith("Looks usable") and _voice_opens_16k_mono(result)
++
++
++def _voice_record_test(index: int, payload: dict) -> None:
++    """Remember every completed test attempt, qualifying or not."""
++    global _voice_last_tests
++    result = payload.get("result") if isinstance(payload, dict) else None
++    if not isinstance(result, dict):
++        result = {}
++    verdict = str(payload.get("verdict") or "")
++    entry = {
++        "at": time.monotonic(),
++        "ok": bool(payload.get("ok")),
++        "verdict": verdict,
++        "qualifies": _voice_test_qualifies(result, verdict),
++        "device": str(result.get("device") or ""),
++    }
++    with _voice_last_tests_lock:
++        _voice_last_tests[index] = entry
++
++
++def _voice_use_test_blocker(index: int) -> str:
++    """Empty when this index has a fresh qualifying test; otherwise the reason."""
++    with _voice_last_tests_lock:
++        entry = dict(_voice_last_tests.get(index) or {})
++    if not entry:
++        return "Press Test for this microphone first; Use needs a passing test result."
++    try:
++        age = time.monotonic() - float(entry.get("at", 0.0))
++    except (TypeError, ValueError):
++        age = VOICE_TEST_FRESH_SECONDS + 1
++    if age > VOICE_TEST_FRESH_SECONDS:
++        return "That test is too old. Press Test for this microphone again."
++    if not entry.get("qualifies"):
++        return (
++            "The latest test for this microphone did not pass: "
++            + (str(entry.get("verdict") or "no usable result")[:160])
++            + " Press Test again after fixing the input."
++        )
++    return ""
++
++
++def _voice_stale_device_warning(index: int, listed_item: dict) -> str:
++    """Warn only on a clean success when an index now names another device."""
++    if not isinstance(listed_item, dict):
++        return ""
++    with _voice_last_tests_lock:
++        entry = dict(_voice_last_tests.get(index) or {})
++    tested = str(entry.get("device") or "").strip().casefold()
++    listed = str(listed_item.get("name") or "").strip().casefold()
++    if not tested or not listed or tested == listed:
++        return ""
++    tested_short = str(entry.get("device"))[:80]
++    listed_short = str(listed_item.get("name"))[:80]
++    return (
++        f" Warning: index {index} tested as '{tested_short}' but is now listed "
++        f"as '{listed_short}'. Press Test again before recording."
++    )
++
++
++def _voice_unavailable_hint(text: str) -> str:
++    """Add an actionable suffix when a driver/device contention error appears."""
++    if _VOICE_DEVICE_UNAVAILABLE_RE.search(str(text or "")):
++        return (
++            " The device may be unavailable or in use by another app; close "
++            "other microphone apps or try another entry for it."
++        )
++    return ""
+ 
+ 
+ def _voice_test_result_payload(completed, index: int) -> dict:
+@@ -392,12 +561,15 @@
+             pass
+     if parsed is None:
+         reason = redact(str(completed.stderr or stdout or "").strip())[-300:]
++        verdict = (
++            "Could not test this microphone: the test script returned no readable result. "
++            + (reason or "(no diagnostic output)")
++        )
+         return {
+             "ok": False,
+             "index": index,
+             "result": None,
+-            "verdict": "Could not test this microphone: the test script returned no readable result. "
+-                       + (reason or "(no diagnostic output)"),
++            "verdict": verdict + _voice_unavailable_hint(verdict),
+         }
+ 
+     parsed.setdefault("index", index)
+@@ -410,6 +582,7 @@
+     else:
+         reason = redact(str(parsed.get("error") or "unknown error"))[-300:]
+         verdict = "Could not test this microphone: " + reason
++        verdict += _voice_unavailable_hint(verdict)
+     return {
+         "ok": bool(parsed.get("ok")),
+         "index": index,
+@@ -757,26 +930,52 @@
+     capturing_set = False
+ 
+     def _reply(payload: dict, status: int = 200) -> None:
++        # Only a completed measurement can qualify (or disqualify) this index
++        # for Use; guard refusals leave any earlier test result untouched.
++        if "verdict" in payload:
++            _voice_record_test(index, payload)
+         _send_json(handler, payload, status)
+ 
+     try:
+         if audio_engine is not None:
+-            cross_acquired = bool(audio_engine.acquire_cross_process_lock())
+-            if not cross_acquired:
++            try:
++                cross_acquired = bool(audio_engine.acquire_cross_process_lock())
++            except Exception as exc:
++                cross_acquired = False
++                reason = "could not acquire audio device lock: " + redact(str(exc))
+                 _reply({
+                     "ok": False,
+                     "index": index,
+-                    "error": "audio device is in use by another Alan process",
++                    "error": reason + _voice_unavailable_hint(reason),
+                 }, 409)
+                 return
+-
+-        if audio_coordinator is not None:
+-            mic_token = audio_coordinator.reserve_mic(timeout=0.0)
+-            if mic_token is None:
++            if not cross_acquired:
++                reason = "audio device is in use by another Alan process"
+                 _reply({
+                     "ok": False,
+                     "index": index,
+-                    "error": "microphone is in use — try again",
++                    "error": reason + _voice_unavailable_hint(reason),
++                }, 409)
++                return
++
++        if audio_coordinator is not None:
++            try:
++                mic_token = audio_coordinator.reserve_mic(timeout=0.0)
++            except Exception as exc:
++                mic_token = None
++                reason = "could not reserve microphone: " + redact(str(exc))
++                _reply({
++                    "ok": False,
++                    "index": index,
++                    "error": reason + _voice_unavailable_hint(reason),
++                }, 409)
++                return
++            if mic_token is None:
++                reason = "microphone is in use — try again"
++                _reply({
++                    "ok": False,
++                    "index": index,
++                    "error": reason + _voice_unavailable_hint(reason),
+                 }, 409)
+                 return
+ 
+@@ -813,22 +1012,24 @@
+             })
+             return
+         except OSError as exc:
++            verdict = "Could not test this microphone: " + redact(str(exc))
+             _reply({
+                 "ok": False,
+                 "index": index,
+                 "result": None,
+-                "verdict": "Could not test this microphone: "
+-                           + redact(str(exc)),
++                "verdict": verdict + _voice_unavailable_hint(verdict),
+             })
+             return
+         _reply(_voice_test_result_payload(completed, index))
+     except Exception as exc:
++        verdict = "Could not test this microphone: " + redact(
++            f"{type(exc).__name__}: {exc}"
++        )
+         _reply({
+             "ok": False,
+             "index": index,
+             "result": None,
+-            "verdict": "Could not test this microphone: "
+-                       + redact(f"{type(exc).__name__}: {exc}"),
++            "verdict": verdict + _voice_unavailable_hint(verdict),
+         })
+     finally:
+         # Every exit path releases every guard, including timeouts and errors.
+@@ -837,9 +1038,15 @@
+         if mic_acquired:
+             _mic_lock.release()
+         if mic_token is not None and audio_coordinator is not None:
+-            audio_coordinator.release_mic(mic_token)
++            try:
++                audio_coordinator.release_mic(mic_token)
++            except Exception:
++                pass
+         if cross_acquired and audio_engine is not None:
+-            audio_engine.release_cross_process_lock()
++            try:
++                audio_engine.release_cross_process_lock()
++            except Exception:
++                pass
+ 
+ 
+ def _handle_voice_use_device(handler, data: dict) -> None:
+@@ -871,7 +1078,18 @@
+         }, 400)
+         return
+ 
+-    _send_json(handler, _voice_use_device_payload(index))
++    blocker = _voice_use_test_blocker(index)
++    if blocker:
++        _send_json(handler, {"ok": False, "error": blocker}, 409)
++        return
++
++    payload = _voice_use_device_payload(index)
++    if payload.get("ok"):
++        warning = _voice_stale_device_warning(index, matches[0])
++        if warning:
++            payload["message"] = str(payload.get("message") or "") + warning
++            payload["stale_device_warning"] = warning.strip()
++    _send_json(handler, payload)
+ 
+ 
+ def _chat_response(
+
+--- BACKUP/src\alan\desktop\resources\neon\index.html
++++ CURRENT/src\alan\desktop\resources\neon\index.html
+@@ -839,7 +839,9 @@
+   return "Mic level: loudest " + level.peak + ", speech threshold " + level.threshold +
+     ", speech frames " + level.speech_frames + " of " + level.frames +
+     ", device " + level.device + ", rms " + level.rms +
+-    ", dc " + level.dc + ", clipped frames " + level.clipped_frames;
++    ", dc " + level.dc + ", clipped frames " + level.clipped_frames +
++    (level.rate_warning ? " | " + level.rate_warning :
++      (level.rate ? " | stream rate " + level.rate + " Hz" : ""));
+ }
+ function showVoiceDetail(detail) {
+   // Raw recorder tail and level facts are inserted as text, never as markup.
+@@ -1153,11 +1155,17 @@
+   }
+   parts.push("opened " + (opened.format || "-") + " " + (opened.rate || 0) +
+     " Hz " + (opened.channels || 0) + " ch");
+-  parts.push("frames " + (result.frames || 0));
++  parts.push("buffers " + (result.frames || 0) + " of ~" + (result.expected_frames || 0));
++  parts.push("samples " + (result.total_samples || 0));
++  parts.push("elapsed " + (result.elapsed_seconds || 0) + "s");
+   parts.push("peak " + (result.peak || 0));
+   parts.push("rms " + (result.rms || 0));
+   parts.push("dc offset " + (result.dc_offset || 0));
++  parts.push("clipped samples " + (result.clipped_samples || 0));
+   parts.push("clipped frames " + (result.clipped_frames || 0));
++  if (Number(opened.rate || 0) !== 16000 || Number(opened.channels || 0) !== 1) {
++    parts.push("WARNING: not a 16 kHz mono stream; Alan cannot record from it");
++  }
+   parts.push("per-second peaks [" + (result.peaks_per_second || []).join(", ") + "]");
+   if (result.error) parts.push("error " + String(result.error).slice(0, 160));
+   return label + ": " + parts.join(" | ");
+@@ -1210,7 +1218,7 @@
+   voiceMicTestRunning = true;
+   syncMicTestButtons();
+   resultEl.textContent = "";
+-  const prefix = "Testing index " + index + " for 3 seconds - speak normally now...";
++  const prefix = "Testing index " + index + " for 3 seconds (up to 20s to finish) - speak normally now...";
+   let remaining = 3;
+   resultEl.textContent = prefix + " 3s";
+   const countdown = setInterval(() => {
+@@ -1238,8 +1246,10 @@
+     const native = result.native;
+     const lines = [String(d.verdict || "")];
+     lines.push(voiceTestNumbers("Requested", result));
+-    if (native) lines.push(voiceTestNumbers("Native retry", native));
+-    else lines.push("Native result: not needed (16 kHz mono opened).");
++    if (native) {
++      lines.push(voiceTestNumbers("Native retry", native));
++      lines.push("Native retry is informational only; Alan needs the 16 kHz mono result above.");
++    } else lines.push("Native result: not needed (16 kHz mono opened).");
+     resultEl.textContent = lines.filter(Boolean).join("\n");
+     if (String(d.verdict || "").indexOf("Looks usable") === 0) {
+       const useBtn = document.createElement("button");
+
+--- BACKUP/tests\test_neon_mic_flow.py
++++ CURRENT/tests\test_neon_mic_flow.py
+@@ -11,6 +11,8 @@
+ import contextlib
+ import io
+ import json
++import re
++import shutil
+ import subprocess
+ import sys
+ import threading
+@@ -821,6 +823,35 @@
+                 )
+ 
+ 
++class StreamRateWarningTest(unittest.TestCase):
++    """A rate mismatch in the recorder detail reaches Show details."""
++
++    SETTINGS = VoiceSettings(enabled=True, device=8, threshold=500)
++    LEVEL = {
++        "peak": 120, "threshold": 500, "speech_frames": 3,
++        "frames": 40, "device": 8, "rms": 84, "dc": -3,
++        "clipped_frames": 2,
++    }
++
++    def test_wrong_stream_rate_gets_a_warning(self):
++        detailed = {
++            "level": dict(self.LEVEL),
++            "detail": "listening on device 8 ... channels=2 rate=48000",
++        }
++        level = ns._voice_level_from_details(detailed, self.SETTINGS)
++        self.assertEqual(level["rate"], 48000)
++        self.assertIn("16 kHz", level["rate_warning"])
++
++    def test_expected_rate_has_no_warning(self):
++        detailed = {
++            "level": dict(self.LEVEL),
++            "detail": "listening on device 8 ... channels=1 rate=16000",
++        }
++        level = ns._voice_level_from_details(detailed, self.SETTINGS)
++        self.assertEqual(level["rate"], 16000)
++        self.assertEqual(level["rate_warning"], "")
++
++
+ class EmptyTranscriptHintTest(ListenLazyStartTest):
+     """An empty transcript has three honest explanations, not one false one."""
+ 
+@@ -1072,6 +1103,7 @@
+             r', rms " + level.rms',
+             r', dc " + level.dc',
+             r', clipped frames " + level.clipped_frames',
++            "level.rate_warning",
+             "lastVoiceLevel = d.level || null;",
+             "formatVoiceLevel(d.last_level)",
+             "no listen attempt yet",
+@@ -1095,7 +1127,10 @@
+         for text in (
+             'fetch("/api/voice/test-device"',
+             'body: JSON.stringify({ index: index })',
+-            'Testing index " + index + " for 3 seconds - speak normally now..."',
++            'Testing index " + index + " for 3 seconds (up to 20s to finish) - speak normally now..."',
++            "clipped samples ",
++            "WARNING: not a 16 kHz mono stream",
++            "Native retry is informational only",
+             "Use this microphone",
+             'fetch("/api/voice/use-device"',
+             "supports_16k_mono=",
+@@ -1529,8 +1564,19 @@
+         self.assertEqual(peak, 32700)
+         self.assertEqual(dc, int(round((100 - 200 + 32700 + 50) / 4)))
+         self.assertGreater(rms, 0)
++        self.assertEqual(meter.frames, 1)
++        self.assertEqual(meter.total_samples, 4)
+         self.assertEqual(meter.clipped_frames, 1)
++        self.assertEqual(meter.clipped_samples, 1)
+         self.assertEqual(len(meter.peaks_per_second), 1)
++
++    def test_sample_clipping_is_counted_even_when_only_one_sample_clips(self):
++        pcm = array.array("h", [1] * 127 + [32700]).tobytes()
++        meter = audio_test._Meter(1.0)
++        meter.add(pcm, time.monotonic())
++        self.assertEqual(meter.total_samples, 128)
++        self.assertEqual(meter.clipped_samples, 1)
++        self.assertEqual(meter.clipped_frames, 1)
+ 
+     def test_one_read_measurement_always_stops_and_closes_the_stream(self):
+         audio = self.FakeAudio(self._pcm())
+@@ -1541,8 +1587,13 @@
+         self.assertTrue(result["ok"])
+         self.assertEqual(result["mode"], "requested16k")
+         self.assertEqual(result["peak"], 32700)
+-        self.assertEqual(result["frames"] % 4, 0)
+-        self.assertEqual(result["clipped_frames"], result["frames"] // 4)
++        # frames are now PCM buffers, not samples (recorder-compatible).
++        self.assertGreaterEqual(result["frames"], 1)
++        self.assertEqual(result["total_samples"], result["frames"] * 4)
++        self.assertEqual(result["clipped_frames"], result["frames"])
++        self.assertEqual(result["clipped_samples"], result["frames"])
++        self.assertGreater(result["elapsed_seconds"], 0)
++        self.assertGreater(result["expected_frames"], 0)
+         self.assertTrue(audio.streams[0].stopped)
+         self.assertTrue(audio.streams[0].closed)
+ 
+@@ -1610,11 +1661,15 @@
+             "mode": "requested16k",
+             "fallback_reason": "",
+             "seconds": 3.0,
+-            "frames": 100,
++            "frames": 47,
++            "total_samples": 47 * 1024,
+             "peak": 1200,
+             "rms": 500,
+             "dc_offset": -3,
+             "clipped_frames": 0,
++            "clipped_samples": 0,
++            "elapsed_seconds": 3.0,
++            "expected_frames": 46.88,
+             "peaks_per_second": [1200, 900, 700],
+             "error": "",
+             "native": None,
+@@ -1624,14 +1679,19 @@
+ 
+     def _post(self, body, *, completed=None, run_side_effect=None,
+               active=False, capturing=False, speaking=False, cross=True,
+-              token="token", mic_busy=False):
++              token="token", mic_busy=False, acquire_error=None,
++              reserve_error=None):
+         with TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
+             root = Path(tmp)
+             self._prepare_home(root)
+             engine = mock.Mock()
+             engine.acquire_cross_process_lock.return_value = cross
++            if acquire_error is not None:
++                engine.acquire_cross_process_lock.side_effect = acquire_error
+             coordinator = mock.Mock()
+             coordinator.reserve_mic.return_value = None if mic_busy else token
++            if reserve_error is not None:
++                coordinator.reserve_mic.side_effect = reserve_error
+             speech = mock.Mock()
+             speech.is_playing.return_value = speaking
+             lock = threading.Lock()
+@@ -1696,9 +1756,7 @@
+         )
+         self.assertEqual(handler.body_json()["verdict"], self.SILENT)
+ 
+-    def test_native_fallback_verdict_is_taken_from_the_successful_retry(self):
+-        # The child promotes the successful native retry to the top level and
+-        # keeps a separate copy under "native" for the UI.
++    def test_native_only_result_is_never_reported_as_usable(self):
+         native = self._result(mode="native", opened={
+             "format": "int16", "rate": 48000, "channels": 2,
+         }, rms=14000, peak=32700, clipped_frames=10,
+@@ -1708,17 +1766,49 @@
+             {"index": 8}, completed=self._completed(native)
+         )
+         payload = handler.body_json()
+-        self.assertEqual(payload["verdict"], self.SATURATED)
++        self.assertTrue(payload["verdict"].startswith("Not usable for Alan"))
++        self.assertNotIn("Looks usable", payload["verdict"])
+         self.assertEqual(payload["result"]["native"]["mode"], "native")
++
++    def test_abnormal_stream_timing_is_refused(self):
++        fast = self._result(frames=1000, elapsed_seconds=0.2)
++        handler, _run, _engine, _coordinator, _lock, _state = self._post(
++            {"index": 8}, completed=self._completed(fast)
++        )
++        payload = handler.body_json()
++        self.assertTrue(payload["verdict"].startswith("Stream timing abnormal"))
++        self.assertIn("buffers in", payload["verdict"])
++
++    def test_sample_level_clipping_saturates_above_two_percent(self):
++        clipped = self._result(
++            clipped_samples=int(47 * 1024 * 0.03),
++            total_samples=47 * 1024,
++        )
++        handler, _run, _engine, _coordinator, _lock, _state = self._post(
++            {"index": 8}, completed=self._completed(clipped)
++        )
++        self.assertEqual(handler.body_json()["verdict"], self.SATURATED)
++
++    def test_unavailable_device_error_gets_an_actionable_hint(self):
++        failed = self._result(ok=False, error="OSError: device unavailable")
++        handler, _run, _engine, _coordinator, _lock, _state = self._post(
++            {"index": 8}, completed=self._completed(failed)
++        )
++        verdict = handler.body_json()["verdict"]
++        self.assertIn("device may be unavailable", verdict)
++        self.assertIn("try another entry", verdict)
+ 
+     def test_timeout_resets_capturing_and_releases_every_guard(self):
+         handler, run, engine, coordinator, lock, state = self._post(
+             {"index": 8},
+-            run_side_effect=subprocess.TimeoutExpired(cmd="test", timeout=10),
++            run_side_effect=subprocess.TimeoutExpired(
++                cmd="test", timeout=ns.VOICE_TEST_DEVICE_TIMEOUT
++            ),
+         )
+         payload = handler.body_json()
+         self.assertFalse(payload["ok"])
+-        self.assertIn("timed out after 10 seconds", payload["verdict"])
++        self.assertEqual(ns.VOICE_TEST_DEVICE_TIMEOUT, 20.0)
++        self.assertIn("timed out after 20 seconds", payload["verdict"])
+         run.assert_called_once()
+         self.assertFalse(state["capturing"])
+         self.assertFalse(lock.locked())
+@@ -1747,6 +1837,20 @@
+             with self.subTest(kwargs=kwargs):
+                 handler, run, _engine, _coordinator, _lock, _state = self._post(
+                     {"index": 8}, **kwargs
++                )
++                self.assertEqual(handler.status, 409)
++                self.assertFalse(handler.body_json()["ok"])
++                run.assert_not_called()
++
++    def test_broken_ownership_helpers_fail_closed_without_a_process(self):
++        for kwargs in (
++            {"acquire_error": RuntimeError("engine broken")},
++            {"reserve_error": RuntimeError("coordinator broken")},
++        ):
++            with self.subTest(kwargs=kwargs):
++                handler, run, _engine, _coordinator, _lock, _state = self._post(
++                    {"index": 8}, completed=self._completed(self._result()),
++                    **kwargs
+                 )
+                 self.assertEqual(handler.status, 409)
+                 self.assertFalse(handler.body_json()["ok"])
+@@ -1817,11 +1921,26 @@
+             self.assertEqual(path.read_bytes(), original)
+             self.assertEqual(list(Path(tmp).glob("settings.toml.bak-*")), [])
+ 
+-    def _post(self, body, *, listed, settings_path):
++    @staticmethod
++    def _qualifying(index, name):
++        return {
++            index: {
++                "at": time.monotonic(),
++                "ok": True,
++                "qualifies": True,
++                "device": name,
++                "verdict": "Looks usable (peak 1, average level 1).",
++            }
++        }
++
++    def _post(self, body, *, listed, settings_path, tests=None):
+         with contextlib.ExitStack() as stack:
+             stack.enter_context(mock.patch.object(NeonHandler, "alan", object()))
+             stack.enter_context(mock.patch.object(ns, "SETTINGS_FILE", settings_path))
+             stack.enter_context(mock.patch.object(ns, "_voice_listed_devices", listed))
++            stack.enter_context(mock.patch.object(
++                ns, "_voice_last_tests", dict(tests or {})
++            ))
+             stack.enter_context(mock.patch.object(
+                 ns, "voice_state", {"capturing": False}
+             ))
+@@ -1842,7 +1961,10 @@
+                 {"index": 0, "name": "speakers", "maxInputChannels": 0},
+                 {"index": 8, "name": "USB mic", "maxInputChannels": 1},
+             ]
+-            handler = self._post({"index": 8}, listed=listed, settings_path=path)
++            tests = self._qualifying(8, "USB mic")
++            handler = self._post(
++                {"index": 8}, listed=listed, settings_path=path, tests=tests
++            )
+             self.assertEqual(handler.status, 200)
+             payload = handler.body_json()
+             self.assertTrue(payload["ok"])
+@@ -1850,10 +1972,86 @@
+             self.assertIn("device = 8", path.read_text(encoding="utf-8"))
+             self.assertTrue(list(Path(tmp).glob("settings.toml.bak-*")))
+ 
+-            handler = self._post({"index": 0}, listed=listed, settings_path=path)
++            handler = self._post(
++                {"index": 0}, listed=listed, settings_path=path, tests=tests
++            )
+             self.assertEqual(handler.status, 400)
+             self.assertIn("INPUT", handler.body_json()["error"])
+ 
++    def test_use_requires_a_fresh_qualifying_test(self):
++        with TemporaryDirectory() as tmp:
++            path = Path(tmp) / "settings.toml"
++            path.write_text("".join(self.ORIGINAL_LINES), encoding="utf-8")
++            listed = [{"index": 8, "name": "USB mic", "maxInputChannels": 1}]
++            original = path.read_bytes()
++
++            handler = self._post({"index": 8}, listed=listed, settings_path=path)
++            self.assertEqual(handler.status, 409)
++            self.assertIn("Press Test", handler.body_json()["error"])
++            self.assertEqual(path.read_bytes(), original)
++
++            stale = {8: {"at": time.monotonic() - 901, "qualifies": True,
++                         "device": "USB mic", "verdict": "Looks usable"}}
++            handler = self._post(
++                {"index": 8}, listed=listed, settings_path=path, tests=stale
++            )
++            self.assertEqual(handler.status, 409)
++            self.assertIn("too old", handler.body_json()["error"])
++            self.assertEqual(path.read_bytes(), original)
++
++            failed = {8: {"at": time.monotonic(), "qualifies": False,
++                          "device": "USB mic", "verdict": "Nearly silent"}}
++            handler = self._post(
++                {"index": 8}, listed=listed, settings_path=path, tests=failed
++            )
++            self.assertEqual(handler.status, 409)
++            self.assertIn("did not pass", handler.body_json()["error"])
++            self.assertEqual(path.read_bytes(), original)
++
++    def test_stale_device_name_warning_only_on_clean_success(self):
++        with TemporaryDirectory() as tmp:
++            path = Path(tmp) / "settings.toml"
++            path.write_text("".join(self.ORIGINAL_LINES), encoding="utf-8")
++            listed = [{"index": 8, "name": "New USB mic", "maxInputChannels": 1}]
++            tests = self._qualifying(8, "Old USB mic")
++            handler = self._post(
++                {"index": 8}, listed=listed, settings_path=path, tests=tests
++            )
++            payload = handler.body_json()
++            self.assertEqual(handler.status, 200)
++            self.assertTrue(payload["ok"])
++            self.assertIn("Warning: index 8 tested as", payload["message"])
++            self.assertIn("Press Test again", payload["stale_device_warning"])
++
++
++class InlineScriptSyntaxTest(unittest.TestCase):
++    """Catch JavaScript syntax errors before shipping the desktop UI."""
++
++    def test_inline_scripts_pass_node_check(self):
++        node = shutil.which("node")
++        if not node:
++            self.skipTest("node is not installed")
++        html = (ROOT / "src" / "alan" / "desktop" / "resources"
++                / "neon" / "index.html").read_text(encoding="utf-8")
++        blocks = re.findall(
++            r"<script(?:\s[^>]*)?>([\s\S]*?)</script>", html, re.IGNORECASE
++        )
++        self.assertTrue(blocks, "index.html has no inline script to check")
++        for number, script in enumerate(blocks):
++            if not script.strip():
++                continue
++            with self.subTest(block=number), TemporaryDirectory() as tmp:
++                path = Path(tmp) / f"inline-{number}.js"
++                path.write_text(script, encoding="utf-8")
++                checked = subprocess.run(
++                    [node, "--check", str(path)],
++                    capture_output=True, text=True, timeout=20,
++                )
++                self.assertEqual(
++                    checked.returncode, 0,
++                    f"inline script {number}: {checked.stderr.strip()[:800]}",
++                )
++
+ 
+ if __name__ == "__main__":
+     unittest.main()

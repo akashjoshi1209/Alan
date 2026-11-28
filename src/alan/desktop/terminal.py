@@ -9,12 +9,14 @@ from html import escape
 from PySide6.QtCore import Qt, QSettings, QTimer, Signal
 from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen, QRadialGradient
 from PySide6.QtWidgets import (
+    QComboBox,
     QDialog,
     QDialogButtonBox,
     QCheckBox,
     QFileDialog,
     QFormLayout,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
     QLineEdit,
     QMessageBox,
@@ -22,6 +24,8 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSizePolicy,
+    QTableWidget,
+    QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
@@ -62,6 +66,16 @@ class ActionIconButton(QPushButton):
             path.lineTo(w * 0.59, h * 0.25)
             path.cubicTo(w * 0.73, h * 0.14, w * 0.84, h * 0.32, w * 0.70, h * 0.46)
             path.lineTo(w * 0.45, h * 0.68)
+        elif self.kind == "mic":
+            # Microphone glyph: rounded rect body + stand.
+            cx, cy = w * 0.5, h * 0.38
+            body_w, body_h = w * 0.42, h * 0.34
+            path.addRoundedRect(
+                cx - body_w / 2, cy - body_h / 2, body_w, body_h,
+                body_h / 2, body_h / 2,
+            )
+            # Stand
+            path.addRect(cx - w * 0.06, cy + body_h / 2, w * 0.12, h * 0.34)
         else:
             path.moveTo(w * 0.18, h * 0.49)
             path.lineTo(w * 0.82, h * 0.17)
@@ -235,6 +249,9 @@ class MessageBubble(QWidget):
 
 class MessageComposer(QWidget):
     send_requested = Signal(str)
+    mic_requested = Signal()
+    mic_cancelled = Signal()
+    transcript_received = Signal(str)
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -245,6 +262,11 @@ class MessageComposer(QWidget):
         self.attach = ActionIconButton("attach")
         self.attach.setToolTip("Attach a file")
         self.attach.clicked.connect(self._pick_file)
+        self.mic = ActionIconButton("mic")
+        self.mic.setToolTip("Press and hold to speak")
+        self.mic.setCheckable(True)
+        self.mic.setEnabled(False)
+        self.mic.clicked.connect(self._on_mic_clicked)
         self.input = QPlainTextEdit()
         self.input.setObjectName("messageInput")
         self.input.setPlaceholderText("Message Alan...")
@@ -258,9 +280,58 @@ class MessageComposer(QWidget):
         self.send.setAccessibleName("Send message")
         self.send.clicked.connect(self._send)
         row.addWidget(self.attach)
+        row.addWidget(self.mic)
         row.addWidget(self.input, 1)
         row.addWidget(self.send)
         self.attachment = ""
+        self._mic_listening = False
+
+    def set_mic_available(self, available: bool) -> None:
+        """Enable/disable the microphone button based on voice readiness."""
+        self.mic.setEnabled(available)
+        if not available:
+            self.mic.setChecked(False)
+            self._mic_listening = False
+            self._set_mic_state("idle")
+
+    def _set_mic_state(self, state: str) -> None:
+        """Update the mic button appearance for the given state."""
+        states = {
+            "idle": (f"color:{_MUTED};", "Press and hold to speak"),
+            "listening": (f"color:{_VIOLET};background:#211638;border-radius:8px;", "Listening…"),
+            "processing": (f"color:{_PURPLE};background:#211638;border-radius:8px;", "Processing…"),
+            "error": (f"color:#FF5555;", "Mic error"),
+        }
+        style, tooltip = states.get(state, states["idle"])
+        self.mic.setStyleSheet(style)
+        self.mic.setToolTip(tooltip)
+
+    def _on_mic_clicked(self) -> None:
+        """Handle mic button clicks: toggle listening state."""
+        if self._mic_listening:
+            self.mic_cancelled.emit()
+            self._mic_listening = False
+            self.mic.setChecked(False)
+            self._set_mic_state("idle")
+        else:
+            self.mic_requested.emit()
+            self._mic_listening = True
+            self.mic.setChecked(True)
+            self._set_mic_state("listening")
+
+    def set_transcript(self, text: str) -> None:
+        """Insert a transcript into the composer input, replacing any selection."""
+        self.input.setPlainText(text)
+        self.input.setFocus()
+        self._mic_listening = False
+        self.mic.setChecked(False)
+        self._set_mic_state("idle")
+
+    def set_mic_error(self) -> None:
+        """Show the mic button in error state and reset listening."""
+        self._mic_listening = False
+        self.mic.setChecked(False)
+        self._set_mic_state("error")
 
     def _pick_file(self) -> None:
         path, _ = QFileDialog.getOpenFileName(self, "Attach a file")
@@ -328,6 +399,363 @@ class MessageComposer(QWidget):
         self.attach.setToolTip("Attach a file")
 
 
+class ModelPanel(QWidget):
+    """Model management panel showing AMI registry, selection, and performance data.
+
+    All controls reflect real backend state from ``AlanRuntime`` and are
+    functional -- they call into the AMI selection manager and cost
+    authorization components.
+    """
+
+    def __init__(self, alan: Any, parent=None) -> None:
+        super().__init__(parent)
+        self.alan = alan
+        self.setStyleSheet(f"QWidget{{background:{_BG};color:{_TEXT};}}")
+        self._build_ui()
+        self.refresh()
+
+    # ------------------------------------------------------------------ build
+    def _build_ui(self) -> None:
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 20, 20, 20)
+        layout.setSpacing(16)
+
+        # Header
+        header = QLabel("Model Management")
+        header.setStyleSheet(f"font-size:20px;font-weight:600;color:{_TEXT};")
+        layout.addWidget(header)
+
+        # Selection controls row
+        ctrl = QHBoxLayout()
+        self.mode_label = QLabel("Mode: automatic")
+        self.mode_label.setStyleSheet(f"color:{_MUTED};font-size:12px;")
+        ctrl.addWidget(self.mode_label)
+        ctrl.addStretch(1)
+        self.local_cb = QCheckBox("Local only")
+        self.local_cb.setStyleSheet(f"color:{_TEXT};")
+        self.local_cb.stateChanged.connect(self._on_local_only)
+        ctrl.addWidget(self.local_cb)
+        self.cloud_cb = QCheckBox("Cloud only")
+        self.cloud_cb.setStyleSheet(f"color:{_TEXT};")
+        self.cloud_cb.stateChanged.connect(self._on_cloud_only)
+        ctrl.addWidget(self.cloud_cb)
+        refresh_btn = QPushButton("Refresh")
+        refresh_btn.setStyleSheet(
+            f"QPushButton{{background:{_PURPLE};color:{_TEXT};border:none;padding:6px 12px;border-radius:4px;}}"
+            f"QPushButton:hover{{background:{_VIOLET};}}"
+        )
+        refresh_btn.clicked.connect(self.refresh)
+        ctrl.addWidget(refresh_btn)
+        layout.addLayout(ctrl)
+
+        # Providers table
+        layout.addWidget(QLabel("Providers"))
+        self.providers_table = QTableWidget(0, 5)
+        self.providers_table.setHorizontalHeaderLabels(
+            ["Provider", "Display name", "Locality", "Priority", "Status"]
+        )
+        self.providers_table.setStyleSheet(
+            f"QTableWidget{{background:{_PANEL};color:{_TEXT};gridline-color:{_BORDER};}}"
+            f"QHeaderView::section{{background:{_PANEL};color:{_MUTED};border:none;padding:4px;}}"
+        )
+        self.providers_table.horizontalHeader().setStretchLastSection(True)
+        self.providers_table.setAlternatingRowColors(True)
+        layout.addWidget(self.providers_table)
+
+        # Models table
+        layout.addWidget(QLabel("Models"))
+        self.models_table = QTableWidget(0, 8)
+        self.models_table.setHorizontalHeaderLabels(
+            [
+                "Provider",
+                "Model",
+                "Locality",
+                "Status",
+                "Tok/s",
+                "Latency",
+                "Cost/1k",
+                "Tool calling",
+            ]
+        )
+        self.models_table.setStyleSheet(
+            f"QTableWidget{{background:{_PANEL};color:{_TEXT};gridline-color:{_BORDER};}}"
+            f"QHeaderView::section{{background:{_PANEL};color:{_MUTED};border:none;padding:4px;}}"
+        )
+        self.models_table.horizontalHeader().setStretchLastSection(True)
+        self.models_table.setAlternatingRowColors(True)
+        layout.addWidget(self.models_table)
+
+        # Selected model info (what the user/preference asked for)
+        self.selected_label = QLabel("Selected: none")
+        self.selected_label.setStyleSheet(f"color:{_MUTED};font-size:12px;")
+        layout.addWidget(self.selected_label)
+
+        # Actual responder info (what provider/model actually answered)
+        self.actual_responder_label = QLabel("Responded: none")
+        self.actual_responder_label.setStyleSheet(f"color:{_TEXT};font-size:12px;")
+        layout.addWidget(self.actual_responder_label)
+
+        # Selection scope controls
+        scope_row = QHBoxLayout()
+        scope_row.setContentsMargins(0, 8, 0, 4)
+        scope_row.setSpacing(6)
+        scope_label = QLabel("Selection scope:")
+        scope_label.setStyleSheet(f"color:{_MUTED};font-size:11px;")
+        scope_row.addWidget(scope_label)
+        self.scope_combo = QComboBox()
+        self.scope_combo.addItems(["automatic", "temporary", "session", "persistent"])
+        self.scope_combo.setStyleSheet(f"color:{_TEXT};background:#171224;border:1px solid {_BORDER};")
+        self.scope_combo.currentTextChanged.connect(self._on_scope_changed)
+        scope_row.addWidget(self.scope_combo)
+        self.scope_provider = QLineEdit()
+        self.scope_provider.setPlaceholderText("provider")
+        self.scope_provider.setStyleSheet(f"color:{_TEXT};background:#171224;border:1px solid {_BORDER};")
+        scope_row.addWidget(self.scope_provider)
+        self.scope_model = QLineEdit()
+        self.scope_model.setPlaceholderText("model")
+        self.scope_model.setStyleSheet(f"color:{_TEXT};background:#171224;border:1px solid {_BORDER};")
+        scope_row.addWidget(self.scope_model)
+        set_scope_btn = QPushButton("Set")
+        set_scope_btn.setStyleSheet(f"color:{_TEXT};background:{_PURPLE};border:none;padding:4px 8px;border-radius:4px;")
+        set_scope_btn.clicked.connect(self._on_set_scope)
+        scope_row.addWidget(set_scope_btn)
+        clear_tmp_btn = QPushButton("Clear temporary")
+        clear_tmp_btn.setStyleSheet(f"color:{_MUTED};background:#171224;border:1px solid {_BORDER};border-radius:4px;padding:2px 6px;")
+        clear_tmp_btn.clicked.connect(self._on_clear_temporary)
+        scope_row.addWidget(clear_tmp_btn)
+        clear_sess_btn = QPushButton("Clear session")
+        clear_sess_btn.setStyleSheet(f"color:{_MUTED};background:#171224;border:1px solid {_BORDER};border-radius:4px;padding:2px 6px;")
+        clear_sess_btn.clicked.connect(self._on_clear_session)
+        scope_row.addWidget(clear_sess_btn)
+        clear_perm_btn = QPushButton("Clear persistent")
+        clear_perm_btn.setStyleSheet(f"color:{_MUTED};background:#171224;border:1px solid {_BORDER};border-radius:4px;padding:2px 6px;")
+        clear_perm_btn.clicked.connect(self._on_clear_persistent)
+        scope_row.addWidget(clear_perm_btn)
+        auto_btn = QPushButton("Return to automatic")
+        auto_btn.setStyleSheet(f"color:{_TEXT};background:{_PURPLE};border:none;padding:4px 8px;border-radius:4px;")
+        auto_btn.clicked.connect(self._on_return_to_automatic)
+        scope_row.addWidget(auto_btn)
+        scope_row.addStretch(1)
+        layout.addLayout(scope_row)
+
+        layout.addStretch(1)
+
+    # ------------------------------------------------------------------ refresh
+    def refresh(self) -> None:
+        if self.alan is None or self.alan.runtime is None:
+            return
+        rt = self.alan.runtime
+
+        # Update selection controls
+        sm = getattr(rt, "selection_manager", None)
+        if sm is not None:
+            self.local_cb.setChecked(sm.get_local_only())
+            self.cloud_cb.setChecked(sm.get_cloud_only())
+        self.mode_label.setText("Mode: automatic")
+
+        # Providers table
+        pr = getattr(rt, "provider_registry", None)
+        self.providers_table.setRowCount(0)
+        if pr is not None:
+            for pid, profile in pr.all().items():
+                row = self.providers_table.rowCount()
+                self.providers_table.insertRow(row)
+                self.providers_table.setItem(
+                    row, 0, QTableWidgetItem(profile.stable_id)
+                )
+                self.providers_table.setItem(
+                    row, 1, QTableWidgetItem(profile.display_name)
+                )
+                self.providers_table.setItem(
+                    row, 2, QTableWidgetItem(profile.provider_locality)
+                )
+                self.providers_table.setItem(
+                    row, 3, QTableWidgetItem(str(profile.priority))
+                )
+                self.providers_table.setItem(
+                    row, 4, QTableWidgetItem(profile.status)
+                )
+
+        # Models table
+        mr = getattr(rt, "model_registry", None)
+        self.models_table.setRowCount(0)
+        if mr is not None:
+            for profile in mr.all().values():
+                row = self.models_table.rowCount()
+                self.models_table.insertRow(row)
+                self.models_table.setItem(
+                    row, 0, QTableWidgetItem(profile.provider_id)
+                )
+                self.models_table.setItem(
+                    row, 1, QTableWidgetItem(profile.model_id)
+                )
+                self.models_table.setItem(
+                    row, 2, QTableWidgetItem(profile.model_locality)
+                )
+                self.models_table.setItem(
+                    row, 3, QTableWidgetItem(profile.status)
+                )
+                tps = profile.measured_toks_per_s
+                self.models_table.setItem(
+                    row, 4, QTableWidgetItem(f"{tps:.1f}" if tps else "—")
+                )
+                lat = profile.measured_latency_s
+                self.models_table.setItem(
+                    row, 5, QTableWidgetItem(f"{lat:.3f}s" if lat else "—")
+                )
+                cost = profile.cost_per_1k_tokens
+                self.models_table.setItem(
+                    row, 6, QTableWidgetItem(f"{cost:.4f}" if cost else "—")
+                )
+                self.models_table.setItem(
+                    row, 7,
+                    QTableWidgetItem(profile.capabilities.tool_calling),
+                )
+
+        # Selected model
+        mr = getattr(rt, "model_registry", None)
+        sm = getattr(rt, "selection_manager", None)
+        if sm is not None and mr is not None:
+            sel = sm.active_selection("desktop")
+            if sel is not None:
+                model = mr.get(f"{sel.provider_id}-{sel.model_id or ''}")
+                if model is None:
+                    # Try by model_id only
+                    for m in mr.all().values():
+                        if m.model_id == sel.model_id:
+                            model = m
+                            break
+                if model is not None:
+                    self.selected_label.setText(
+                        f"Selected: {sel.provider_id}:{sel.model_id} "
+                        f"({model.model_locality}, {model.status})"
+                    )
+                else:
+                    self.selected_label.setText(
+                        f"Selected: {sel.provider_id}:{sel.model_id or '(auto)'}"
+                    )
+            else:
+                self.selected_label.setText("Selected: none (automatic)")
+            # Sync scope combo to current effective scope
+            scope = sm.current_scope("desktop")
+            idx = self.scope_combo.findText(scope)
+            if idx >= 0:
+                self.scope_combo.setCurrentIndex(idx)
+        else:
+            self.selected_label.setText("Selected: none")
+            self.scope_combo.setCurrentIndex(0)
+
+        # Actual responder: what provider/model actually answered the last request.
+        if self.alan is not None:
+            meta = getattr(self.alan, "_last_response_meta", {})
+            if meta:
+                provider = meta.get("provider", "unknown")
+                model = meta.get("model_name", "unknown")
+                local = meta.get("local", False)
+                fallback = meta.get("fallback", False)
+                locality = "local" if local else "remote"
+                fallback_str = " (fallback)" if fallback else ""
+                self.actual_responder_label.setText(
+                    f"Responded: {provider}:{model} ({locality}{fallback_str})"
+                )
+            else:
+                self.actual_responder_label.setText("Responded: none")
+        else:
+            self.actual_responder_label.setText("Responded: none")
+
+    # ------------------------------------------------------------------ controls
+    def _on_local_only(self, state: int) -> None:
+        sm = getattr(self.alan.runtime, "selection_manager", None) if self.alan else None
+        if sm is not None:
+            sm.set_local_only(state == 2)  # Qt.CheckState.Checked == 2
+        self.refresh()
+
+    def _on_cloud_only(self, state: int) -> None:
+        sm = getattr(self.alan.runtime, "selection_manager", None) if self.alan else None
+        if sm is not None:
+            sm.set_cloud_only(state == 2)  # Qt.CheckState.Checked == 2
+        self.refresh()
+
+    def set_actual_responder(
+        self,
+        provider: str | None = None,
+        model: str | None = None,
+        local: bool | None = None,
+        fallback: bool = False,
+    ) -> None:
+        """Update the actual responder display from the last response metadata.
+
+        Called by the desktop window after each response so the ModelPanel
+        shows what provider/model actually answered, not just what was
+        requested or selected.
+        """
+        if provider is None and model is None:
+            self.actual_responder_label.setText("Responded: none")
+            return
+        parts = []
+        if provider:
+            parts.append(str(provider))
+        if model:
+            parts.append(str(model))
+        locality = "local" if local else "remote"
+        fallback_str = " (fallback)" if fallback else ""
+        self.actual_responder_label.setText(
+            f"Responded: {': '.join(parts)} ({locality}{fallback_str})"
+        )
+
+    def _get_sm(self):
+        """Get the SelectionManager from the runtime, if available."""
+        if self.alan is None:
+            return None
+        return getattr(self.alan.runtime, "selection_manager", None)
+
+    def _on_scope_changed(self, scope_name: str) -> None:
+        """User changed the scope combo; update the combo selection."""
+        # The combo reflects the user's choice; setting is done via Set button.
+        pass
+
+    def _on_set_scope(self) -> None:
+        sm = self._get_sm()
+        if sm is None:
+            return
+        provider = self.scope_provider.text().strip()
+        model = self.scope_model.text().strip() or None
+        scope = self.scope_combo.currentText()
+        if scope == "temporary":
+            sm.set_temporary("desktop", provider, model, "exact_model" if model else "provider_only")
+        elif scope == "session":
+            sm.set_session(provider, model, "exact_model" if model else "provider_only")
+        elif scope == "persistent":
+            sm.set_persistent(provider, model, "exact_model" if model else "provider_only")
+        self.scope_provider.clear()
+        self.scope_model.clear()
+        self.refresh()
+
+    def _on_clear_temporary(self) -> None:
+        sm = self._get_sm()
+        if sm is not None:
+            sm.clear_temporary("desktop")
+        self.refresh()
+
+    def _on_clear_session(self) -> None:
+        sm = self._get_sm()
+        if sm is not None:
+            sm.clear_session()
+        self.refresh()
+
+    def _on_clear_persistent(self) -> None:
+        sm = self._get_sm()
+        if sm is not None:
+            sm.clear_persistent()
+        self.refresh()
+
+    def _on_return_to_automatic(self) -> None:
+        sm = self._get_sm()
+        if sm is not None:
+            sm.return_to_automatic("desktop")
+        self.refresh()
+
+
 class TerminalWidget(QWidget):
     """Responsive Alan desktop chat, preserving the existing command signal."""
 
@@ -352,6 +780,9 @@ class TerminalWidget(QWidget):
         self.history_index = -1
         self.current_input = ""
         self._messages: list[MessageBubble] = []
+        self.alan = None
+        self.model_panel = ModelPanel(self.alan, self)
+        self.model_panel.hide()
         self._build_ui()
 
     def _build_ui(self) -> None:
@@ -425,7 +856,7 @@ class TerminalWidget(QWidget):
         self.page_label = QLabel("CHAT")
         self.page_label.setStyleSheet(f"color:{_MUTED};font-size:10px;letter-spacing:2px;")
         layout.addWidget(self.page_label)
-        self._select_page("Chat")
+
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -440,12 +871,15 @@ class TerminalWidget(QWidget):
         self.scroll.setWidget(self.message_host)
         layout.addWidget(self.scroll, 1)
 
+        self._select_page("Chat")
+
         self.composer = MessageComposer()
         self.composer.send_requested.connect(self._send)
         layout.addWidget(self.composer)
         hint = QLabel("Enter to send  ·  Shift+Enter for a new line")
         hint.setStyleSheet(f"color:{_MUTED};font-size:10px;")
         layout.addWidget(hint)
+        layout.addWidget(self.model_panel, 1)
         outer.addWidget(main, 1)
         settings = QSettings("Alan", "AlanDesktop")
         self.energy.reduced_motion = settings.value("accessibility/reduced_motion", False, type=bool)
@@ -479,7 +913,16 @@ class TerminalWidget(QWidget):
         self.page_label.setText(name.upper())
         if name == "Settings":
             self._open_settings()
+        elif name == "Model":
+            self.scroll.hide()
+            self.model_panel.show()
+            self.model_panel.refresh()
+        elif name == "Chat":
+            self.scroll.show()
+            self.model_panel.hide()
         elif name not in ("Chat", "Memory", "VibeCoder"):
+            self.scroll.hide()
+            self.model_panel.hide()
             self.append_message(
                 f"{name} workspace selected. This section is not connected yet.",
                 user=False,

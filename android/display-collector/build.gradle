@@ -1,0 +1,4 @@
+// Phase 3D-D collector build configuration; built with the pinned Gradle 8.7 wrapper.
+plugins {
+    id "com.android.application" version "8.5.2" apply false
+}

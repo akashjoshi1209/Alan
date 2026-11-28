@@ -14,6 +14,7 @@ Three things are worth proving here, and only the third needs a server:
 from __future__ import annotations
 
 import json
+import io
 import re
 import sys
 import tempfile
@@ -21,6 +22,7 @@ import threading
 import textwrap
 import types
 import unittest
+import wave
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest import mock
@@ -166,8 +168,14 @@ class ForSpeechTest(unittest.TestCase):
         prose = "Alan answered in 1.5s, not 2.0s -- 40% faster (verified)."
         self.assertEqual(voice.for_speech(prose), prose)
 
-    def test_output_is_capped_to_what_the_sidecar_will_accept(self) -> None:
-        self.assertEqual(len(voice.for_speech("word " * 2000)), 1200)
+    def test_output_is_not_capped_but_chunked_instead(self) -> None:
+        """for_speech() no longer truncates; say() splits long text into chunks."""
+        spoken = voice.for_speech("word " * 2000)
+        self.assertEqual(len(spoken), 9999)
+        chunks = voice._split_into_chunks(spoken)
+        self.assertGreater(len(chunks), 1)
+        # Every chunk is within the sidecar's MAX_CHARS.
+        self.assertTrue(all(len(c) <= voice.MAX_SPEECH_CHARS for c in chunks))
 
     def test_empty_input_is_empty_not_an_error(self) -> None:
         self.assertEqual(voice.for_speech(""), "")
@@ -284,23 +292,47 @@ class SayTest(unittest.TestCase):
 
 
 class PlaySoundTest(unittest.TestCase):
-    """The real player reaches winsound, and only flags that exist may reach it."""
+    """Audio playback submits PCM frames to the AudioEngine sidecar buffer.
 
-    def test_play_calls_winsound_without_the_broken_constant(self) -> None:
-        fake = types.ModuleType("winsound")
-        fake.SND_FILENAME = 0x00020000
-        calls = []
-        fake.PlaySound = lambda name, flags: calls.append((name, flags))
+    The main process never touches winsound or a physical audio device --
+    playback goes through the sidecar's PyAudio output stream via the engine.
+    """
 
-        with mock.patch.dict(sys.modules, {"winsound": fake}):
-            voice._play(b"RIFF" + b"\x00" * 64)
+    def _make_wav(self, sample_rate: int = 16000, channels: int = 1,
+                  sample_width: int = 2, num_frames: int = 100) -> bytes:
+        """Build a minimal valid WAV file in memory."""
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as w:
+            w.setnchannels(channels)
+            w.setsampwidth(sample_width)
+            w.setframerate(sample_rate)
+            w.writeframes(b"\x00" * (num_frames * sample_width * channels))
+        return buf.getvalue()
 
-        self.assertEqual(len(calls), 1)
-        _, flags = calls[0]
-        # SND_SYNC does not exist on winsound (playback is synchronous by
-        # default); a future rewrite must not reach for it again.
-        self.assertEqual(flags, fake.SND_FILENAME)
-        self.assertFalse(hasattr(fake, "SND_SYNC"))
+    def test_play_submits_pcm_frames_to_engine(self) -> None:
+        """_play submits PCM frames to the engine's output buffer instead of
+        calling winsound directly. The main process never touches winsound."""
+        engine = mock.Mock()
+        engine._sample_rate = 16000
+        engine._frames_per_buffer = 1024
+        submit_calls: list = []
+        engine.submit_output_frame.side_effect = (
+            lambda chunk, **kw: submit_calls.append(chunk)
+        )
+
+        wav = self._make_wav()
+        voice._play(wav, engine=engine)
+
+        self.assertGreater(
+            len(submit_calls), 0,
+            "_play must submit frames to the engine",
+        )
+        # All PCM data (minus the 44-byte WAV header) should be submitted.
+        total = sum(len(c) for c in submit_calls)
+        pcm_size = len(wav) - 44
+        self.assertEqual(total, pcm_size, "all PCM data should be submitted")
+
+
 
 
 class SynthesizeRequestTest(unittest.TestCase):
@@ -388,7 +420,7 @@ class ConfigTest(unittest.TestCase):
 
     def test_voice_settings_carry_the_speech_defaults(self) -> None:
         settings = VoiceSettings()
-        self.assertFalse(settings.tts_enabled)
+        self.assertTrue(settings.tts_enabled)
         self.assertEqual(settings.tts_base_url, "http://127.0.0.1:8182")
         self.assertEqual(settings.tts_timeout, 300.0)
         self.assertTrue(settings.tts_play)
@@ -421,7 +453,7 @@ class ConfigTest(unittest.TestCase):
 
     def test_an_absent_voice_section_leaves_the_defaults_alone(self) -> None:
         settings = self._load("[memory]\nbackend = \"local\"\n").voice
-        self.assertFalse(settings.tts_enabled)
+        self.assertTrue(settings.tts_enabled)
         self.assertEqual(settings.tts_base_url, "http://127.0.0.1:8182")
 
 
@@ -521,15 +553,27 @@ class SayCostTest(unittest.TestCase):
         self.assertRegex(note, r"in \d+\.\d+s")
         self.assertGreater(float(re.search(r"in (\d+\.\d+)s", note).group(1)), 0.04)
 
-    def test_a_capped_reply_says_it_was_shortened(self) -> None:
-        """Hearing three quarters of an answer without being told is worse
-        than not hearing it -- the cap is real and should be visible."""
+    def test_a_long_reply_is_chunked_not_truncated(self) -> None:
+        """Long replies are split into chunks and all chunks are spoken, not
+        truncated with a 'shortened' note."""
+        spoken = []
+        notes = []
+
+        def capture_synth(_settings, text):
+            spoken.append(text)
+            return b"RIFF"
+
         ok, note = voice.say(
             VoiceSettings(tts_enabled=True, tts_play=False), "word " * 2000,
-            synthesizer=lambda *_: b"RIFF",
+            synthesizer=capture_synth,
         )
         self.assertTrue(ok, note)
-        self.assertIn("shortened", note)
+        # Every chunk should be under MAX_SPEECH_CHARS, none truncated.
+        self.assertTrue(all(len(t) <= voice.MAX_SPEECH_CHARS for t in spoken))
+        # Combined, they should cover the full text length (minus whitespace normalization).
+        self.assertGreaterEqual(sum(len(t) for t in spoken), 9000)
+        # No chunk should claim to be shortened.
+        self.assertNotIn("shortened", note)
 
     def test_an_uncapped_reply_does_not_claim_to_be_shortened(self) -> None:
         ok, note = voice.say(
@@ -538,6 +582,164 @@ class SayCostTest(unittest.TestCase):
         )
         self.assertTrue(ok, note)
         self.assertNotIn("shortened", note)
+
+
+class ChunkingTest(unittest.TestCase):
+    """Long responses are split into sentence-sized chunks and all chunks
+    are synthesized and played, never truncated."""
+
+    def _settings(self, **kw) -> VoiceSettings:
+        base = {"tts_enabled": True, "tts_play": True}
+        base.update(kw)
+        return VoiceSettings(**base)
+
+    def test_100_char_response_is_single_chunk(self) -> None:
+        spoken = []
+        ok, note = voice.say(
+            self._settings(tts_play=False), "A" * 100,
+            synthesizer=lambda _s, t: spoken.append(t) or b"RIFF",
+        )
+        self.assertTrue(ok, note)
+        self.assertEqual(len(spoken), 1)
+        self.assertEqual(len(spoken[0]), 100)
+
+    def test_1200_char_response_is_single_chunk(self) -> None:
+        spoken = []
+        ok, note = voice.say(
+            self._settings(tts_play=False), "A" * 1200,
+            synthesizer=lambda _s, t: spoken.append(t) or b"RIFF",
+        )
+        self.assertTrue(ok, note)
+        self.assertEqual(len(spoken), 1)
+        self.assertEqual(len(spoken[0]), 1200)
+
+    def test_1201_char_response_is_two_chunks(self) -> None:
+        spoken = []
+        ok, note = voice.say(
+            self._settings(tts_play=False), "A" * 1201,
+            synthesizer=lambda _s, t: spoken.append(t) or b"RIFF",
+        )
+        self.assertTrue(ok, note)
+        self.assertEqual(len(spoken), 2)
+        self.assertTrue(all(len(c) <= voice.MAX_SPEECH_CHARS for c in spoken))
+
+    def test_2000_char_response_is_split(self) -> None:
+        spoken = []
+        ok, note = voice.say(
+            self._settings(tts_play=False), "A" * 2000,
+            synthesizer=lambda _s, t: spoken.append(t) or b"RIFF",
+        )
+        self.assertTrue(ok, note)
+        self.assertGreater(len(spoken), 1)
+        self.assertTrue(all(len(c) <= voice.MAX_SPEECH_CHARS for c in spoken))
+
+    def test_5000_char_response_is_split(self) -> None:
+        spoken = []
+        ok, note = voice.say(
+            self._settings(tts_play=False), "A" * 5000,
+            synthesizer=lambda _s, t: spoken.append(t) or b"RIFF",
+        )
+        self.assertTrue(ok, note)
+        self.assertGreater(len(spoken), 1)
+        self.assertTrue(all(len(c) <= voice.MAX_SPEECH_CHARS for c in spoken))
+
+    def test_multiple_paragraphs_are_chunked_at_sentences(self) -> None:
+        text = (
+            "First sentence here. Second sentence here. "
+            "Third sentence here. Fourth sentence here. "
+            "Fifth sentence here. Sixth sentence here. "
+        )
+        spoken = []
+        ok, note = voice.say(
+            self._settings(tts_play=False), text,
+            synthesizer=lambda _s, t: spoken.append(t) or b"RIFF",
+        )
+        self.assertTrue(ok, note)
+        # Each chunk should end at a sentence boundary where possible.
+        self.assertEqual(
+            " ".join(spoken),
+            text.strip(),
+            f"Chunks don't reconstruct original: {spoken}",
+        )
+
+    def test_code_and_punctuation_are_preserved(self) -> None:
+        text = (
+            "Use `print('hello')` to output text. "
+            "The function takes a string argument and returns None. "
+            "See https://example.com/docs for more details."
+        )
+        spoken = []
+        ok, note = voice.say(
+            self._settings(tts_play=False), text,
+            synthesizer=lambda _s, t: spoken.append(t) or b"RIFF",
+        )
+        self.assertTrue(ok, note)
+        self.assertEqual(
+            " ".join(spoken),
+            "Use print('hello') to output text. The function takes a string argument and returns None. See https://example.com/docs for more details.",
+        )
+
+    def test_synthesis_failure_on_one_chunk_continues_with_others(self) -> None:
+        call_count = [0]
+
+        def flaky_synth(_settings, text):
+            call_count[0] += 1
+            if call_count[0] == 1:
+                raise URLError("connection refused")
+            return b"RIFF"
+
+        ok, note = voice.say(
+            self._settings(tts_play=False), "A" * 2000,
+            synthesizer=flaky_synth,
+        )
+        # Partial success: one chunk failed, one succeeded.
+        self.assertTrue(ok)
+        self.assertIn("failed", note.lower())
+        # Both chunks were attempted
+        self.assertEqual(call_count[0], 2)
+
+    def test_playback_failure_on_one_chunk_continues_with_others(self) -> None:
+        call_count = [0]
+
+        def flaky_play(_wav):
+            call_count[0] += 1
+            if call_count[0] == 1:
+                raise OSError("no audio device")
+
+        ok, note = voice.say(
+            self._settings(tts_play=True), "A" * 2000,
+            synthesizer=lambda *_: b"RIFF",
+            player=flaky_play,
+        )
+        # Partial success: one chunk failed playback, one succeeded.
+        self.assertTrue(ok)
+        self.assertIn("audio failed", note.lower())
+        # Both chunks were attempted
+        self.assertEqual(call_count[0], 2)
+
+    def test_chunks_play_in_order_without_overlap(self) -> None:
+        """Each chunk is synthesized and played synchronously before the next
+        starts, so audio chunks never overlap."""
+        order = []
+
+        def ordered_synth(_settings, text):
+            order.append(("synth", len(text)))
+            return b"RIFF"
+
+        def ordered_play(wav):
+            order.append(("play", len(wav)))
+
+        ok, note = voice.say(
+            self._settings(tts_play=True), "A" * 2000,
+            synthesizer=ordered_synth,
+            player=ordered_play,
+        )
+        self.assertTrue(ok, note)
+        # Each chunk should be synthesized then played before the next chunk
+        # starts: synth1, play1, synth2, play2, ...
+        for i in range(0, len(order) - 1, 2):
+            self.assertEqual(order[i][0], "synth")
+            self.assertEqual(order[i + 1][0], "play")
 
 
 class VoicemodeDiscoverabilityTest(unittest.TestCase):

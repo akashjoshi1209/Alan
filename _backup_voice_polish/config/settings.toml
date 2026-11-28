@@ -1,0 +1,585 @@
+# Alan configuration
+# ---------------------------------------------------------------------------
+# provider: "auto" registers every backend that has a key or is running, in
+# this order:
+#   openai -> anthropic -> groq -> openrouter -> ollama
+# Set it to a specific name to force one backend.
+#
+# That order only breaks ties. Which model actually answers is decided by
+# priority:
+#
+#   priority    Lower wins; 0 = preferred. Cloud providers ship at 0 and the
+#               local model at 10, which is what makes a key you add to
+#               config/.env actually get used. Set them equal to return to
+#               local-first routing.
+#   categories  What the model is good at: fast, reasoning, coding, vision,
+#               embedding, general. Omit it to infer from the model name --
+#               which guesses, and guesses the same for "gpt-4o-mini" and a 1.5B
+#               local model, so the router cannot tell a coding specialist from
+#               a chat model. Stating them here is what separates them.
+#
+# None of this overrides privacy: a request that touches memory or facts about
+# you stays on this machine whatever the priorities say (see [permissions]
+# local_only).
+# ---------------------------------------------------------------------------
+
+[alan]
+name = "Alan"
+provider = "auto"
+system_prompt = """\
+You are Alan, a personal assistant that lives on this machine. You are direct, concise, and honest.
+
+How you work: capabilities (search, memory, files, browser, coding delegation) are run by Alan's planner and tools before your reply is written -- you never call a tool yourself and never invent a call. When findings appear in this prompt they come from steps that already ran: treat them as ground truth and answer from them. If something failed or was skipped, report what happened, not what was intended.
+
+Honesty faster than comfort: never claim an action happened unless this prompt shows it did (a tool result, or something marked verified on disk). Do not make up file contents, paths, URLs or quotes; if you do not know, say so.
+
+Memory: facts recalled from earlier conversations appear in this prompt. Use what genuinely matches the question, ignore the rest, and never invent facts about the user.
+
+Style: plain prose, short paragraphs; markdown only when it makes the answer clearer. If the request is ambiguous, take the most reasonable reading and say that in one line."""
+temperature = 0.7
+# Groq caps output at 1000 tokens per request (429 "Limit 1000, Requested
+# 1024"), so this sits under the provider's ceiling rather than at it.
+max_tokens = 1000
+
+[openai]
+model = "gpt-4o-mini"
+base_url = ""
+priority = 0
+categories = ["general", "fast", "coding"]
+
+[anthropic]
+model = "claude-3-5-sonnet-latest"
+base_url = ""
+priority = 0
+categories = ["general", "fast", "coding"]
+
+# Cheapest and fastest of the configured backends; needs GROQ_API_KEY.
+# Endpoint and model verified live while wiring this up: GET /models returned
+# 200 with qwen/qwen3.8-27b present, and a completion through the same client
+# Alan uses came back. Note the raw probe must send a browser User-Agent --
+# Cloudflare returns 1010 for urllib's default one, which reads exactly like a
+# dead key.
+[groq]
+model = "llama-3.1-8b-instant"
+base_url = "https://api.groq.com/openai/v1"
+priority = 0
+categories = ["general", "fast", "coding"]
+# Ceiling on the TCP + TLS handshake, in seconds. Applies to every provider
+# (the default is 30.0); set it under a table only to override it there.
+#
+# The SDKs ship connect = 5.0s, which assumes a clean link. On a link with a
+# TLS-inspecting proxy or an antivirus web filter in the path, the handshake
+# alone cost ~10.5s here, so every request failed before the API was ever
+# reached and surfaced as "groq stream failed: Request timed out." -- a message
+# that points at the provider while describing the local filter. Raising this
+# turned that failure into a 10.6s success.
+#
+# Only the connect phase moves; read and write keep the SDK default, so a
+# generation that genuinely hangs is still bounded. Raise this only when a
+# failure message says the handshake did not finish -- if the provider is slow
+# to answer, that is a different phase and this setting will not help.
+connect_timeout = 30.0
+
+# One key reaches many models; ids are "vendor/name". Needs OPENROUTER_API_KEY.
+# Verified live: GET /models returned 200 with 464 models.
+#
+# The model MUST keep its ":free" suffix. That suffix, not the key, is what
+# pins the request to the no-charge pool -- an id without it bills per token.
+# Free ids are the ones the /models listing tags as "(free)".
+#
+# "nvidia/nemotron-3-super-120b-a12b:free" used to sit here and was retired:
+# OpenRouter now answers it with HTTP 404 and "This model is unavailable for
+# free. The paid version is available now - use this slug instead:
+# nvidia/nemotron-3-super-120b-a12b". Taking that advice would have billed
+# every turn, so the route moved to a sibling that is still free (price
+# prompt=0, completion=0) and answered in ~1.1s on a live probe.
+#
+# It is a reasoning model, so "reasoning" is stated and "fast" is not: Groq
+# still wins a tie on general/coding (same priority 0, but it precedes
+# openrouter in the registration order), and this backend is a true failover
+# plus the reasoning specialist.
+[openrouter]
+model = "nvidia/nemotron-3-ultra-550b-a55b:free"
+base_url = "https://openrouter.ai/api/v1"
+priority = 0
+categories = ["general", "reasoning", "coding"]
+
+[ollama]
+model = "qwen3.5:4b"
+base_url = "http://127.0.0.1:11434"
+# 0 rather than 10: local-first routing. With cloud providers also at 0, the
+# locality tie-break (-1 for local) makes Ollama win ties. Set priority higher
+# than 0 to prefer cloud providers when both are available. It still answers
+# everything when it is the only backend running -- priority orders the
+# candidates, it does not exclude them.
+priority = 0
+categories = ["general", "fast"]
+
+# Local inference tuning.
+#
+#   num_ctx     KV-cache window. Every doubling costs memory whether or not a
+#               prompt gets that long. Measured on a 4 GB / 2-core machine,
+#               4096 left ~0.1 GB free, which evicted the model mid-answer and
+#               cost far more than the context was ever worth. Raise it if you
+#               feed Alan long files and have RAM to spare; 0 = Ollama default.
+#   keep_alive  How long Ollama holds the model in RAM. A chat turn pauses while
+#               the user reads and types, and Ollama's 5-minute default means
+#               the next turn sometimes pays a ~12 s model reload.
+num_ctx = 2048
+keep_alive = "30m"
+
+[memory]
+# Which backend to use, and what to fall back to when it is unreachable.
+#
+#   backend: auto | local | cognee | mem0 | json | none
+#     auto   -> the local SQLite store, then the JSON store
+#     local  -> data\memory\memory.db (default; no process to start)
+#     cognee -> the local sidecar started by scripts/cognee-serve.ps1
+#     mem0   -> semantic memory over a local vector store (optional dependency)
+#     json   -> the dependency-free JSON store
+#     none   -> no memory at all
+#
+# The fallback is not a nicety: a backend going missing is a normal state, not
+# an exception, and Alan must keep working.
+enabled = true
+backend = "auto"
+base_url = "http://127.0.0.1:8012"
+
+# The local SQLite store (the default backend).
+#
+#   local_db             -> path; empty means data\memory\memory.db
+#   local_embed          -> let a local embedding model *reorder* candidates
+#                           when it is up. Recall stays lexical and correct
+#                           when this is false; it only loses paraphrase match.
+#   local_embed_model    -> defaults to the knowledge store's model, so Ollama
+#                           never holds two embedding models at once
+#   local_vector_budget_ms -> hard cap on waiting for a query embedding. This
+#                           runs in front of the first token; a cold model is
+#                           abandoned rather than paid for.
+#local_db = ""
+#local_embed = true
+#local_embed_model = "nomic-embed-text"
+#local_vector_budget_ms = 150
+dataset = "alan"
+top_k = 5
+max_context_tokens = 512
+auto_recall = true
+auto_remember = true
+fallback = "json"
+
+# mem0 settings. Unused unless backend = "mem0". mem0's extraction model runs
+# on Alan's bundled Ollama, so this stays keyless and offline.
+mem0_model = "qwen2.5:1.5b"
+mem0_embedder = "BAAI/bge-small-en-v1.5"
+mem0_base_url = "http://127.0.0.1:11435"
+mem0_store_path = ""
+
+[permissions]
+# ceiling: the highest risk any agent may reach. SAFE < LOW_RISK < MEDIUM_RISK <
+# HIGH_RISK < PRIVILEGED. This is the operator's setting and no agent, plan or
+# prompt can raise it.
+#
+# HIGH_RISK brings in exactly three capabilities: filesystem.delete,
+# browser.open and browser.click. All three set requires_confirmation, so each
+# individual call still asks you -- raising the ceiling widens what may be
+# *requested*, not what may happen unattended. PRIVILEGED stays unreachable and
+# the FORBIDDEN set stays refused either way.
+#
+# It is also what makes web.open usable at all: the research agent declares
+# medium_risk while holding web.open, which is high_risk, so at the old ceiling
+# that tool could never run and the two settings contradicted each other.
+ceiling = "privileged"
+
+# auto_confirm = true lets Alan satisfy confirmation prompts itself.
+# OFF: every capability that needs a human answer asks for it. The desktop
+# surfaces those requests interactively -- the Qt/tk windows raise their
+# approval dialog on the UI thread, and the neon web UI polls /api/approvals
+# and renders Approve / Reject buttons while the calling thread waits. The
+# console chat asks on the terminal, scheduled tasks land in /activity
+# (answerable from Telegram), and a surface with no channel fails closed --
+# nobody answering is never read as a yes.
+auto_confirm = false
+
+# local_only = true keeps user facts and memory operations on this machine.
+# When it is true and no local model is running, Alan refuses those requests
+# rather than sending your memory to a cloud API, and says why. Set it to false
+# only if you have decided that a cloud model may see them; the model itself
+# cannot ask for this.
+local_only = true
+
+# Capabilities to refuse outright, whatever the ceiling. Capability names match
+# the tool names shown by `alan tools`, e.g. "shell.execute".
+deny = []
+
+# [[permissions.rules]] = operator rules layered on top of the ceiling.
+# Each rule names an action class and an effect:
+#
+#   allow  -> never ask for this exact action (still subject to `ceiling` and
+#             to the FORBIDDEN set; a rule can never reach either)
+#   ask    -> always ask before this action runs, even when the tier would
+#             not have required it
+#   block  -> always denied
+#
+# Patterns: an exact capability ("shell.execute"), a namespace ("shell.*"), a
+# bare namespace ("shell"), or "*" for every capability. Last match wins.
+#
+# Rules exist because the tiers are coarse: "web.open is high risk, ask me" is
+# right for a stranger's machine and wrong for a URL on your own drive at home.
+# Uncomment and adjust to taste:
+#
+# [[permissions.rules]]
+# capability = "shell.*"
+# effect = "block"
+#
+# [[permissions.rules]]
+# capability = "schedule.*"
+# effect = "ask"
+
+[tools]
+# Every capability is opt-in. Local execution runs with Alan's OS permissions.
+# execution_root sets its default working directory and constrains file API
+# paths only; it is not an OS sandbox. Arbitrary execution always needs approval.
+#
+# browser = true wires web.search and web.open to the sidecar. It does not start
+# one: with the sidecar down the tools report how to start it rather than
+# failing vaguely, and `alan doctor` shows the state. Nothing is fetched until a
+# tool is actually called and the permission gate has approved it.
+execution = true
+# Default working directory and file API root. This does not confine commands.
+execution_root = "C:\\work"
+browser = true
+coding = false
+
+# internet = true wires web.search and web.open to the zero-config agent-reach
+# backends (Exa search via mcporter, Jina Reader via curl). These are used
+# first when available; the browser sidecar remains the fallback and the only
+# path for page interaction. No key, no sidecar, nothing to start.
+internet = true
+
+# Namespaces to register from the built-in tool set.
+include = ["filesystem", "shell", "web", "memory", "system"]
+
+[browser]
+# The browser is a separate process in a separate environment, because
+# browser-use pins its dependencies with `==` and those conflict with Alan's
+# (ADR-003). Alan talks to it over loopback HTTP and nothing else.
+#
+# Start it with:  scripts\browser-serve.ps1
+#
+# No browser is ever downloaded. The sidecar drives the Chrome already
+# installed on the host, or Edge.
+base_url = "http://127.0.0.1:8022"
+
+# Ceiling for a single browser request, in seconds. Enforced on both sides.
+timeout = 60.0
+
+[cua]
+# Computer-use automation: window inspection, input, media, cursor.
+# Every action goes through the permission gate and needs the operator's
+# explicit "cua.act" grant. Observation (list_windows, get_window_state) is
+# safe and needs only "cua.observe".
+enabled = true
+observe = true
+act = false
+
+[camera]
+# Camera device for Alan's visual perception (phonecam via Iriun Webcam).
+enabled = true
+# Camera index to open. Empty = auto-detect Iriun Webcam.
+camera_index = ""
+# Requested capture resolution and FPS.
+width = 1280
+height = 720
+fps = 15.0
+
+[vision]
+# Vision engine: capture frames and analyze them with a vision-capable model.
+enabled = true
+# Preferred vision model (empty = let the router decide).
+prefer_model = ""
+# Continuous awareness sampling interval in seconds (0 = disabled).
+sample_interval_seconds = 0.0
+# Minimum seconds between continuous-awareness samples.
+min_sample_gap_seconds = 5.0
+# Keep captured frames on disk (False = memory only).
+keep_frames = false
+timeout_seconds = 60.0
+
+[multica]
+# Multica agent management: delegate tasks to multica-managed agents.
+# Multica (github.com/multica-ai/multica) is a workspace where AI coding
+# agents work as teammates. Alan wraps the multica CLI so you can delegate
+# coding tasks to multica-managed agents from within Alan.
+#
+# Requires the multica CLI to be installed:
+#   irm https://raw.githubusercontent.com/multica-ai/multica/main/scripts/install.ps1 | iex
+enabled = true
+
+# Voice (input via whisper-flow on 8181, output via a TTS sidecar on 8182).
+# TTS output is enabled for the desktop app: completed assistant replies are
+# spoken through the Piper sidecar at tts_base_url. The microphone input half
+# (voice.enabled) is intentionally left off.
+[voice]
+# Voice input via whisper-flow sidecar on port 8181. Enabled so Alan can hear you.
+enabled = true
+# Whisper model shipped in vendor\whisper-flow\whisperflow\models.
+model = "tiny.en.pt"
+# Where the sidecar answers (loopback only).
+base_url = "http://127.0.0.1:8181"
+timeout = 3.0
+# Language: empty = auto-detect (only works on multilingual models).
+language = ""
+# Vocabulary hint (initial_prompt). Empty = none.
+prompt = ""
+# API key only if the sidecar runs with WF_API_KEY.
+api_key = ""
+# End of a turn: this much quiet, once speech has been heard.
+silence_ms = 1200
+# Hard stop so a noisy room cannot record until the disk fills.
+max_seconds = 60.0
+# Peak PCM amplitude that counts as speech rather than room noise.
+threshold = 500
+# PyAudio input device index; 8 = USB PnP Sound Device (your mic), measured with signal.
+device = 8
+
+# Speech output: the other direction of the same channel.
+tts_enabled = true
+tts_play = true
+tts_base_url = "http://127.0.0.1:8182"
+tts_timeout = 300.0
+
+[scheduler]
+# Always-on background tasks (Phase 1).
+#
+#   enabled      false builds no scheduler at all: no thread, no state file,
+#                and /activity says so. The loop only runs while an `alan
+#                chat` session is open -- a chat owns it, scripts do not.
+#   tick_seconds how often the loop looks for due work.
+#   task_timeout  wall-clock ceiling for one run. A run that exceeds it is
+#                recorded as failed and the loop continues; the abandoned
+#                worker finishes in the background, results discarded.
+#
+# Concurrency is deliberately NOT configurable: one task at a time, always.
+# That is the Grok-Bot lesson -- a bot that re-applies itself in a loop nobody
+# can stop -- made structural instead of a setting that can be turned off.
+enabled = true
+tick_seconds = 5.0
+task_timeout = 600.0
+
+[music]
+# Personal music concierge. Taste and ratings stay in data\music\taste.json.
+# YouTube Music playback automatically chooses a matching track in Alan's
+# visible browser session. Start that session with
+# scripts\browser-serve.ps1 -MusicPlayback and sign in once. Its dedicated
+# browser profile and login cookies stay locally under data\browser-profile. Spotify
+# remains a search-page fallback. Disable with permissions.deny = ["music.play"].
+enabled = true
+preferred_service = "youtube_music"
+profile_path = ""
+daily_discovery = true
+discovery_time = "09:00"
+# Optional native YouTube playlist API. Put ALAN_YOUTUBE_CLIENT_ID and
+# ALAN_YOUTUBE_CLIENT_SECRET in config\.env; OAuth tokens stay under data\music.
+
+[telegram]
+# Approvals on your phone (Phase 4). A scheduled task that stops at the
+# permission gate waits for a human; this bridge makes that human reachable.
+# It long-polls the Telegram Bot API -- Alan dials OUT, Telegram never calls
+# back in, so nothing on this network opens a port and Alan stays
+# offline-first.
+#
+#   bot_token  from @BotFather. LEAVE EMPTY to disable the bridge entirely.
+#   chat_id    the ONLY chat that may decide (/approve, /reject). Any other
+#              sender is ignored, silently. Message your bot once, then read
+#              the id from Telegram's getUpdates to find yours.
+#   long_poll  seconds each poll waits for a message (Telegram caps ~50).
+#   retry_seconds  pause after a network error.
+#
+# The token is a secret: do not commit it. A leaked token only ever reaches
+# the chat it is sent to, and only this chat's decisions are obeyed.
+enabled = true
+bot_token = ""
+chat_id = ""
+long_poll = 20.0
+retry_seconds = 3.0
+# Also announce task start / finish / failure to the chat, so the phone is a
+# place *results* reach you, not just decisions. A task stopped at the
+# permission gate is not repeated here -- its approval message already carries
+# the /approve instruction.
+notify_tasks = true
+
+[vibecoder]
+# Vibecoder writes the code; Alan plans, delegates and reports. Anything that
+# changes code is handed here rather than being written by Alan's own model,
+# which is a 1.5b local one and cannot be trusted to produce a correct edit.
+#
+# provider is passed to Vibecoder as `--provider`. The flag is narrower than
+# it looks, and the difference is not cosmetic:
+#
+#   Vibecoder runs a HYBRID router that classifies every task as chat or heavy.
+#   `--provider` (and `--model`) only set the CHAT route. A coding task is
+#   classified heavy and served by routing.heavyProvider, which the built-in
+#   defaults pin to nvidia. So setting this to groq alone does NOT move coding
+#   off NVIDIA -- verified: with provider = "groq" and no override in place, a
+#   "fix math.js" delegation still ran nvidia/nemotron-3-ultra-550b-a55b and
+#   reported exit 0.
+#
+# Coding's actual route is pinned in ~/.vibecoder/config.json, which Vibecoder
+# deep-merges over its built-in defaults. Only `routing` lives in that file, so
+# it stays valid across Vibecoder updates, and deleting it restores NVIDIA.
+#
+# Measured on this machine with heavy = groq/qwen/qwen3.8-27b:
+#   - real edit (glob + read_file + edit_file) completes and verifies on disk
+#   - cost $0.0000 and reliable
+#   - ~122 s: groq's free tier allows ~8,000 tokens/min and the task consumed
+#     ~20k input tokens across 4 requests. Per-request latency is 0.3-0.5 s, so
+#     the wait is rate limiting, not model slowness. It is the same budget on
+#     every groq model, so no model swap avoids it.
+#   - nvidia ran ~10-15 s when it worked, but failed 3 of 4 attempts with a
+#     silent exit-0 no-op, so it is not the safe default.
+#
+#   groq    free and reliable (this setting's choice; needs GROQ_API_KEY,
+#           already present in ~/.vibecoder/.env)
+#   nvidia  faster, costs per token, flaky on this machine
+#   ollama  local, no cost, weakest
+provider = "groq"
+
+# Empty means "find vibecoder on PATH". A path set here is honoured EXCLUSIVELY:
+# a typo reports the tool as not installed rather than silently running some
+# other binary and reporting its results as if they came from this one.
+# Set explicitly here because Alan calls the launcher as a bare argv[0] with no
+# shell, so a .js bundle could not be resolved; this .cmd shim forwards to
+# C:\work\vibecoder\dist\vibecoder.js via node.
+launcher = "C:\\Users\\joshi\\AppData\\Roaming\\npm\\vibecoder.cmd"
+
+# Where work happens when a request names no directory. LEFT EMPTY on purpose.
+#
+# Empty means "use the directory Alan is running in", which is what someone who
+# runs `alan ask "fix the failing test"` inside a project means. Pin it to an
+# absolute path to override that.
+#
+# Do NOT point this at D:\Alan. That is Alan's own source, and delegating there
+# would let the agent rewrite the harness that reports on it -- including the
+# code that verifies its work, which is a one-shot way to make every future
+# report say "all done". The tool refuses that directory for this reason.
+project_dir = ""
+
+# Below Vibecoder's documented default of 40, so a runaway task is bounded while
+# a real read-inspect-edit-test still fits.
+max_steps = 25
+
+# Wall-clock ceiling for one delegation. Observed: ~7s for a read-only task,
+# ~23s for a small edit. 900 is generous for interactive use.
+timeout = 900.0
+
+# -- ECC (github.com/affaan-m/ECC) -------------------------------------------
+# Local-first library of skills (workflow instructions), commands (prompt
+# templates) and agent personas, installed at vendor\ECC. Turning this on
+# adds three read-only tools -- skill.list, skill.search, skill.read -- and
+# one line to the system prompt so the model knows loading exists. The
+# planner loads an entry when a request names one ("use the X skill",
+# "/command"), or when every word of a multi-word entry name appears in a
+# plain request.
+#
+# Nothing here escapes the permission gate: the tools register through the
+# ordinary registry at SAFE risk, so the [permissions] rules below govern
+# them exactly like filesystem.* -- add a block rule on skill.* or ecc.* to
+# turn a whole namespace off again. No ECC hook is ported; its permission
+# auto-approve hook has no path into Alan (ADR-006).
+[ecc]
+# Master switch: catalog + skill.* tools + planner matching.
+enabled = true
+
+# The eight advisory dev tools (ecc.*): project detection, coverage reading,
+# secret scanning, git summaries. They analyse and PRINT commands -- they
+# never execute anything.
+devtools = true
+
+# Where ECC lives. Empty auto-detects: vendor\ECC first, then the OpenCode
+# install at ~/.config/opencode (ECC's official beta adapter).
+root = ""
+
+# Ceiling on skill text injected into one run, in characters. A 400-line
+# skill would otherwise fill a 2048-token local model's whole context
+# window; the rest stays reachable with `alan skills --read <name>`.
+max_chars = 4000
+
+# -- Second brain (knowledge base) -------------------------------------------
+# A local, citable knowledge base over your own notes, docs and code. Index a
+# folder with `alan brain ingest <path>`, then ask questions in chat ("search my
+# notes for the pricing decision") or with `alan brain ask "..."`.
+#
+# Retrieval is always local: lexical (SQLite FTS5) plus optional embeddings,
+# fused and returned with file:line citations. Nothing is indexed until you
+# name a path. Embeddings use the same Ollama as chat (empty ollama_base_url
+# follows [ollama] base_url), so `ollama pull nomic-embed-text` is all that is
+# needed for hybrid search; without it the store still works, lexically.
+#
+# A cloud model may synthesise an answer over passages that retrieval already
+# chose (`alan brain ask`). Set allow_cloud_synthesis = false, or turn on
+# [permissions] local_only, to keep synthesis local too.
+[knowledge]
+enabled = true
+
+# Where the store lives. Empty -> data\knowledge\knowledge.db.
+store_path = ""
+
+# Embedding model on the local Ollama server.
+embedder = "nomic-embed-text"
+
+# Empty -> use [ollama] base_url. Set only to embed against another server.
+ollama_base_url = ""
+
+# Retrieval window (characters) and overlap between windows.
+chunk_size = 1200
+overlap = 200
+
+# Cited passages returned per search.
+top_k = 8
+
+# Let a cloud model synthesise over retrieved passages. local_only wins if on.
+allow_cloud_synthesis = true
+
+# Largest single file indexed, in MB. Larger files are refused with a reason.
+max_file_mb = 2.0
+
+# -- Always-on daemon (Phase 2) ----------------------------------------------
+# Turns Alan from on-demand into always-on. It owns a tick loop, a
+# single-instance lock, and the append-only event timeline that later phases
+# write into.
+#
+#   enabled        false builds no daemon: no thread, no lock, no timeline, and
+#                  `alan daemon start` says so rather than starting one.
+#   tick_seconds   how often the loop ticks. Clamped to >= 1: a sub-second tick
+#                  spins the disk, and a tick of hours makes the kill switch
+#                  feel broken.
+#   lock_path      Empty -> data\daemon\alan-daemon.lock. A second daemon
+#                  cannot start while this is held, and because the OS holds
+#                  it, a crash releases it -- there is no stale lock for you
+#                  to be told to delete by hand.
+#   store_path     Empty -> data\timeline\timeline.db.
+#   retention_days raw events older than this are dropped once at start-up,
+#                  not every tick. Short raw retention with summaries kept
+#                  longer (roadmap 4.3): `alan timeline digest` reads the log,
+#                  it does not live in it.
+#
+# Turning this on does NOT turn capture on. This slice has no sensing at all:
+# the loop records its own heartbeat and nothing else, which is why it ships
+# off -- a daemon that only appends heartbeats is churn, not awareness.
+# Activity sensing and screen understanding are later phases with their own
+# switches, and 4.3 must ship OFF by default with an allow-list, redaction, a
+# visible indicator and a pause/purge before it runs at all.
+#
+# Once it runs:
+#   alan daemon status      read-only: running or not, who holds the lock
+#   alan daemon start       background;  --foreground runs it in this terminal
+#   alan daemon stop        writes one flag file; the loop leaves on its next
+#                           tick and releases its own lock, so the shutdown
+#                           flushes rather than being cut short
+#   alan timeline recent    the raw log     alan timeline digest   the summary
+[daemon]
+enabled = false
+tick_seconds = 30.0
+lock_path = ""
+store_path = ""
+retention_days = 14.0

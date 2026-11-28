@@ -1,0 +1,596 @@
+"""Focused, headless tests for the Neon mic/listen path.
+
+No microphone, audio device, HTTP server or sidecar is started. The voice
+module, the sidecar lifecycle holder and the HTTP handler's transport are all
+mocked; the UI contract is checked against the shipped HTML source.
+"""
+from __future__ import annotations
+
+import builtins
+import io
+import json
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
+from alan.config import VoiceSettings  # noqa: E402
+from alan.desktop import neon_server as ns  # noqa: E402
+from alan.desktop.neon_server import NeonHandler  # noqa: E402
+from alan.speech_output import SpeechOutput  # noqa: E402
+
+
+class _FakeHandler:
+    """Minimal BaseHTTPRequestHandler stand-in: no sockets, no real server."""
+
+    def __init__(self, path: str, body: bytes = b""):
+        self.path = path
+        self.rfile = io.BytesIO(body)
+        self.wfile = io.BytesIO()
+        self.headers = {"Content-Length": str(len(body))}
+        self.status = None
+        self.sent_headers = []
+
+    def send_response(self, code, *_args):
+        self.status = code
+
+    def send_header(self, key, value):
+        self.sent_headers.append((key, value))
+
+    def end_headers(self):
+        pass
+
+    def body_json(self) -> dict:
+        return json.loads(self.wfile.getvalue().decode("utf-8"))
+
+
+def _detailed(**overrides) -> dict:
+    """A speakable ``listen_detailed`` result, with sane defaults."""
+    result = {
+        "transcript": "",
+        "exit_code": 0,
+        "detail": "",
+        "log_detail": "",
+        "elapsed": 0.012,
+        "below_threshold": False,
+        "error": "",
+    }
+    result.update(overrides)
+    return result
+
+
+class VoiceStatusRouteTest(unittest.TestCase):
+    def setUp(self):
+        settings = SimpleNamespace(voice=VoiceSettings(enabled=True))
+        patchers = [
+            mock.patch.object(NeonHandler, "alan", object()),
+            mock.patch.object(ns, "load_settings", return_value=settings),
+            mock.patch.object(ns, "speech_output", None),
+        ]
+        for patcher in patchers:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_get_is_reachable_and_shares_the_post_payload(self):
+        note = "ready on http://127.0.0.1:8181/ready"
+        with mock.patch("alan.voice.ready", return_value=(True, note)):
+            get_handler = _FakeHandler("/api/voice/status")
+            NeonHandler.do_GET(get_handler)
+            post_handler = _FakeHandler("/api/voice/status", b"{}")
+            NeonHandler.do_POST(post_handler)
+
+        self.assertEqual(get_handler.status, 200)
+        self.assertEqual(post_handler.status, 200)
+        self.assertEqual(get_handler.body_json(), post_handler.body_json())
+        payload = get_handler.body_json()
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["note"], note)
+        self.assertIn("speaking", payload)
+        self.assertIn("can_start", payload)
+
+    def test_status_probe_failure_has_a_usable_error_shape(self):
+        with mock.patch("alan.voice.ready", side_effect=RuntimeError("probe exploded")):
+            handler = _FakeHandler("/api/voice/status")
+            NeonHandler.do_GET(handler)
+
+        payload = handler.body_json()
+        self.assertEqual(handler.status, 200)
+        self.assertFalse(payload["ok"])
+        self.assertFalse(payload["speaking"])
+        self.assertFalse(payload["can_start"])
+        self.assertIn("probe exploded", payload["error"])
+
+    def test_unreachable_sidecar_is_startable_but_not_ready(self):
+        launcher = mock.Mock()
+        patcher = mock.patch.object(ns, "voice_sidecar", launcher)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        note = "not reachable at http://127.0.0.1:8181/ready (nothing is listening)"
+
+        with mock.patch("alan.voice.ready", return_value=(False, note)):
+            handler = _FakeHandler("/api/voice/status")
+            NeonHandler.do_GET(handler)
+
+        payload = handler.body_json()
+        self.assertFalse(payload["ok"])
+        self.assertTrue(payload["can_start"])
+        self.assertIn("nothing is listening", payload["note"])
+
+    def test_status_exposes_capture_without_claiming_readiness(self):
+        note = "not reachable at http://127.0.0.1:8181/ready (nothing is listening)"
+        patcher = mock.patch.object(ns, "voice_state", {"capturing": True})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+        with mock.patch("alan.voice.ready", return_value=(False, note)):
+            handler = _FakeHandler("/api/voice/status")
+            NeonHandler.do_GET(handler)
+
+        payload = handler.body_json()
+        self.assertTrue(payload["capturing"])
+        self.assertFalse(payload["ok"])
+
+
+class ListenLazyStartTest(unittest.TestCase):
+    def _post_listen(self, launcher, timeout=0.0):
+        """POST /api/voice/listen with the desktop's AudioEngine wired in.
+
+        The real window always sets ``ns.audio_engine`` (window_neon.py:206),
+        so the test must exercise that condition: the old engine branch would
+        call listen_via_engine here and hide a missing pyaudio as "".
+        """
+        settings = SimpleNamespace(
+            voice=VoiceSettings(enabled=True, device=8, threshold=500)
+        )
+        engine = mock.Mock()
+        engine.acquire_cross_process_lock.return_value = True
+        patchers = [
+            mock.patch.object(NeonHandler, "alan", object()),
+            mock.patch.object(ns, "load_settings", return_value=settings),
+            mock.patch.object(ns, "voice_sidecar", launcher),
+            mock.patch.object(ns, "speech_output", None),
+            mock.patch.object(ns, "audio_coordinator", None),
+            mock.patch.object(ns, "audio_engine", engine),
+            mock.patch.object(ns, "voice_state", {"capturing": False}),
+            mock.patch.object(ns, "VOICE_START_TIMEOUT", timeout),
+        ]
+        for patcher in patchers:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        handler = _FakeHandler("/api/voice/listen", b"{}")
+        NeonHandler.do_POST(handler)
+        return handler
+
+    def test_launcher_failure_returns_a_clear_error_without_recording(self):
+        launcher = mock.Mock()
+        launcher.start_voice_sidecar.return_value = False
+        note = "not reachable at http://127.0.0.1:8181/ready (nothing is listening)"
+
+        with mock.patch("alan.voice.ready", return_value=(False, note)) as ready, \
+                mock.patch("alan.voice.listen_detailed") as listen:
+            handler = self._post_listen(launcher)
+
+        payload = handler.body_json()
+        self.assertEqual(handler.status, 200)
+        self.assertFalse(payload["ok"])
+        self.assertIn("could not be started", payload["error"])
+        ready.assert_called()
+        listen.assert_not_called()
+
+    def test_readiness_timeout_returns_a_clear_error(self):
+        launcher = mock.Mock()
+        launcher.start_voice_sidecar.return_value = True
+        note = "not reachable at http://127.0.0.1:8181/ready (nothing is listening)"
+
+        with mock.patch("alan.voice.ready", return_value=(False, note)), \
+                mock.patch("alan.voice.listen_detailed") as listen:
+            handler = self._post_listen(launcher)
+
+        payload = handler.body_json()
+        self.assertFalse(payload["ok"])
+        self.assertIn("did not become ready", payload["error"])
+        listen.assert_not_called()
+
+    def test_ready_sidecar_transcript_is_returned_to_the_page(self):
+        launcher = mock.Mock()
+        launcher.start_voice_sidecar.return_value = False
+
+        with mock.patch("alan.voice.ready", return_value=(True, "ready")), \
+                mock.patch("alan.voice.listen_detailed",
+                           return_value=_detailed(transcript="hello Alan")):
+            handler = self._post_listen(launcher)
+
+        payload = handler.body_json()
+        self.assertEqual(handler.status, 200)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["transcript"], "hello Alan")
+
+    def test_capture_failure_is_ok_false_with_a_real_reason(self):
+        """A missing mic library must never become ok:true with ""."""
+        launcher = mock.Mock()
+        launcher.start_voice_sidecar.return_value = False
+        reason = "no microphone: could not open the microphone (device 8)"
+        detail = "listening on device 8 ...\n" + reason
+
+        with mock.patch("alan.voice.ready", return_value=(True, "ready")), \
+                mock.patch("alan.voice.listen_detailed",
+                           return_value=_detailed(exit_code=3, detail=detail,
+                                                  log_detail=reason)) as listen, \
+                mock.patch("alan.voice.listen_via_engine") as engine_listen:
+            handler = self._post_listen(launcher)
+
+        payload = handler.body_json()
+        self.assertEqual(handler.status, 200)
+        self.assertFalse(payload["ok"])
+        self.assertTrue(payload["error"].startswith("Microphone error (exit 3):"))
+        self.assertIn(reason, payload["error"])
+        self.assertEqual(payload["detail"], detail)
+        self.assertNotIn("transcript", payload)
+        listen.assert_called_once()
+        engine_listen.assert_not_called()
+        self.assertFalse(ns.voice_state["capturing"])
+
+    def test_sidecar_exit_2_gets_a_sidecar_error(self):
+        launcher = mock.Mock()
+        launcher.start_voice_sidecar.return_value = False
+        reason = "whisper sidecar unreachable: connection refused"
+
+        with mock.patch("alan.voice.ready", return_value=(True, "ready")), \
+                mock.patch("alan.voice.listen_detailed",
+                           return_value=_detailed(exit_code=2, detail=reason,
+                                                  log_detail=reason)):
+            handler = self._post_listen(launcher)
+
+        payload = handler.body_json()
+        self.assertFalse(payload["ok"])
+        self.assertTrue(
+            payload["error"].startswith("Whisper sidecar problem (exit 2):")
+        )
+        self.assertIn(reason, payload["error"])
+        self.assertEqual(payload["detail"], reason)
+        self.assertNotIn("transcript", payload)
+
+    def test_below_threshold_exit_0_has_a_hint_naming_device_and_threshold(self):
+        launcher = mock.Mock()
+        launcher.start_voice_sidecar.return_value = False
+        detail = (
+            "listening on device 8 ...\n"
+            "heard nothing: the loudest frame reached 12, and the threshold is 500"
+        )
+
+        with mock.patch("alan.voice.ready", return_value=(True, "ready")), \
+                mock.patch("alan.voice.listen_detailed",
+                           return_value=_detailed(detail=detail,
+                                                  log_detail=detail,
+                                                  below_threshold=True)):
+            handler = self._post_listen(launcher)
+
+        payload = handler.body_json()
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["transcript"], "")
+        self.assertIn("device 8", payload["hint"])
+        self.assertIn("threshold 500", payload["hint"])
+        self.assertEqual(payload["detail"], detail)
+
+    def test_real_silence_still_returns_ok_true_with_empty_transcript(self):
+        launcher = mock.Mock()
+        launcher.start_voice_sidecar.return_value = False
+
+        with mock.patch("alan.voice.ready", return_value=(True, "ready")), \
+                mock.patch("alan.voice.listen_detailed",
+                           return_value=_detailed(transcript="")):
+            handler = self._post_listen(launcher)
+
+        payload = handler.body_json()
+        self.assertEqual(handler.status, 200)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["transcript"], "")
+
+    def test_capture_flag_is_true_during_capture_and_cleared_after(self):
+        launcher = mock.Mock()
+        launcher.start_voice_sidecar.return_value = False
+        seen = []
+
+        def capture(*_args, **_kwargs):
+            seen.append(ns.voice_state["capturing"])
+            return _detailed(transcript="hello")
+
+        with mock.patch("alan.voice.ready", return_value=(True, "ready")), \
+                mock.patch("alan.voice.listen_detailed", side_effect=capture):
+            handler = self._post_listen(launcher)
+
+        self.assertEqual(handler.status, 200)
+        self.assertEqual(seen, [True])
+        self.assertFalse(ns.voice_state["capturing"])
+
+
+class StuckSpeakingTest(unittest.TestCase):
+    def test_unexpected_speech_error_clears_is_playing(self):
+        output = SpeechOutput()
+        with mock.patch("alan.speech_output._say", side_effect=RuntimeError("boom")):
+            output.speak("a reply")
+            thread = output._thread
+            self.assertIsNotNone(thread)
+            thread.join(timeout=2.0)
+
+        self.assertFalse(thread.is_alive())
+        self.assertFalse(output.is_playing())
+
+
+class MicUiContractTest(unittest.TestCase):
+    """The browser logic checked as source so no browser is required."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.html = (ROOT / "src" / "alan" / "desktop" / "resources"
+                    / "neon" / "index.html").read_text(encoding="utf-8")
+
+    def test_status_poll_uses_get_and_shows_http_errors(self):
+        self.assertIn('fetch("/api/voice/status")', self.html)
+        self.assertIn('Voice status unavailable (HTTP " + r.status + ")"', self.html)
+        self.assertIn("Voice status unavailable (invalid response)", self.html)
+
+    def test_empty_transcript_shows_an_inline_message(self):
+        self.assertIn('I didn\'t catch that, try again', self.html)
+
+    def test_mic_returns_to_idle_in_all_outcomes(self):
+        self.assertRegex(
+            self.html,
+            r"finally\s*\{[\s\S]{0,120}?setMicState\(false\);[\s\S]{0,40}?\}",
+        )
+
+    def test_first_click_can_start_a_not_yet_running_sidecar(self):
+        self.assertIn("d.can_start === true", self.html)
+        self.assertIn("Starting voice…", self.html)
+
+    def test_transcript_goes_through_the_normal_send_flow(self):
+        self.assertRegex(
+            self.html,
+            r"input\.value\s*=\s*d\.transcript;[\s\S]{0,200}?send\(\);",
+        )
+
+    def test_indicator_element_is_present_and_announced(self):
+        self.assertIn('id="voiceIndicator"', self.html)
+        self.assertIn('role="status"', self.html)
+        self.assertIn('aria-live="polite"', self.html)
+
+    def test_indicator_shows_every_required_phase(self):
+        for text in (
+            "Starting voice…",
+            "Listening… speak now",
+            "Processing…",
+            "Heard: ",
+        ):
+            self.assertIn(text, self.html)
+        self.assertIn('dot.className = "voice-dot"', self.html)
+
+    def test_listening_is_driven_only_by_the_server_flag(self):
+        self.assertIn("d.capturing === true", self.html)
+        self.assertIn(
+            'micBtn.classList.toggle("listening", listening && micCapturing);',
+            self.html,
+        )
+        self.assertIn("setVoiceIndicator(\"Listening… speak now\", \"capturing\")", self.html)
+
+    def test_indicator_clears_after_an_outcome(self):
+        self.assertIn("setVoiceIndicator(\"\")", self.html)
+        self.assertIn("if (holdMs) voiceIndicatorTimer = setTimeout(", self.html)
+        self.assertIn("if (run === voiceRun) setVoiceIndicator(text, state, 5000)", self.html)
+
+    def test_real_capture_error_is_shown_instead_of_empty_transcript(self):
+        self.assertIn('d.error || "voice capture failed"', self.html)
+        self.assertIn('flashVoiceOutcome(reason, "error", run)', self.html)
+
+    def test_hint_is_preferred_over_error_for_the_indicator(self):
+        self.assertIn('d.hint || d.error ||', self.html)
+
+    def test_detail_is_shown_in_a_collapsible_element_using_text_content(self):
+        self.assertIn('id="voiceDetails"', self.html)
+        self.assertIn("<summary>Show details</summary>", self.html)
+        self.assertIn("text.textContent = String(detail).slice(0, 4000)", self.html)
+        self.assertIn("showVoiceDetail(d.detail)", self.html)
+
+    def test_below_threshold_warning_is_yellow_and_held_for_eight_seconds(self):
+        self.assertIn('setVoiceIndicator(text, "warning", 8000)', self.html)
+        self.assertIn(".voice-indicator.warning { color: #facc15; }", self.html)
+
+    def test_diagnostics_panel_fetches_the_read_only_route(self):
+        self.assertIn('fetch("/api/voice/diagnostics")', self.html)
+        self.assertIn('id="voiceDiagnostics"', self.html)
+
+
+class VoiceDiagnosticsRouteTest(unittest.TestCase):
+    """GET /api/voice/diagnostics is facts only: no mic, no sidecar, no secrets."""
+
+    def test_diagnostics_never_listens_starts_a_sidecar_or_imports_pyaudio(self):
+        from alan.config import VoiceSettings as Settings
+
+        fake_key = "sk-DIAGNOSTIC-SECRET-DO-NOT-LEAK"
+        settings = SimpleNamespace(voice=Settings(
+            enabled=True, api_key=fake_key, base_url="http://127.0.0.1:8181"
+        ))
+        launcher = mock.Mock()
+        listen = mock.Mock()
+        listen_detailed = mock.Mock()
+        real_import = builtins.__import__
+        imported = []
+
+        def guarded_import(name, *args, **kwargs):
+            imported.append(name)
+            return real_import(name, *args, **kwargs)
+
+        with TemporaryDirectory() as tmp:
+            patchers = [
+                mock.patch.object(NeonHandler, "alan", object()),
+                mock.patch.object(ns, "HOME", Path(tmp)),
+                mock.patch.object(ns, "load_settings", return_value=settings),
+                mock.patch.object(ns, "voice_sidecar", launcher),
+                mock.patch("alan.voice.ready", return_value=(True, "ready")),
+                mock.patch("alan.voice.listen", new=listen),
+                mock.patch("alan.voice.listen_detailed", new=listen_detailed),
+                mock.patch("builtins.__import__", side_effect=guarded_import),
+            ]
+            for patcher in patchers:
+                patcher.start()
+                self.addCleanup(patcher.stop)
+            handler = _FakeHandler("/api/voice/diagnostics")
+            NeonHandler.do_GET(handler)
+
+        payload = handler.body_json()
+        body = handler.wfile.getvalue().decode("utf-8")
+        self.assertEqual(handler.status, 200)
+        for key in ("recorder_settings", "recorder_files", "websocket_url",
+                    "sidecar", "sidecar_log"):
+            self.assertIn(key, payload)
+        listen.assert_not_called()
+        listen_detailed.assert_not_called()
+        launcher.start_voice_sidecar.assert_not_called()
+        self.assertFalse(
+            any(name == "pyaudio" or name.startswith("pyaudio.")
+                for name in imported)
+        )
+        self.assertNotIn(fake_key, body)
+
+    def test_diagnostics_redacts_credentials_in_the_sidecar_note(self):
+        from alan.config import VoiceSettings as Settings
+
+        settings = SimpleNamespace(voice=Settings(enabled=True))
+        note = "api_key=sk-NOTE-LEAK-1234 not reachable"
+        with TemporaryDirectory() as tmp:
+            patchers = [
+                mock.patch.object(NeonHandler, "alan", object()),
+                mock.patch.object(ns, "HOME", Path(tmp)),
+                mock.patch.object(ns, "load_settings", return_value=settings),
+                mock.patch("alan.voice.ready", return_value=(False, note)),
+            ]
+            for patcher in patchers:
+                patcher.start()
+                self.addCleanup(patcher.stop)
+            handler = _FakeHandler("/api/voice/diagnostics")
+            NeonHandler.do_GET(handler)
+
+        body = handler.wfile.getvalue().decode("utf-8")
+        self.assertIn("sk-NOTE-LEAK-1234", note)  # sanity: the raw note has it
+        self.assertNotIn("sk-NOTE-LEAK-1234", body)
+        self.assertIn("api_key=***", body)
+
+
+class VoiceOutcomeLoggingTest(ListenLazyStartTest):
+    """Reuse the listen harness; assert one structured log line per attempt."""
+
+    def test_successful_capture_logs_one_line_without_transcript_text(self):
+        launcher = mock.Mock()
+        launcher.start_voice_sidecar.return_value = False
+        result = _detailed(transcript="SECRET TRANSCRIPT TEXT", elapsed=0.25)
+
+        with mock.patch("alan.voice.ready", return_value=(True, "ready")), \
+                mock.patch("alan.voice.listen_detailed", return_value=result), \
+                self.assertLogs("alan.desktop.neon", level="INFO") as captured:
+            self._post_listen(launcher)
+
+        self.assertEqual(len(captured.records), 1)
+        line = captured.output[0]
+        self.assertIn("result=transcript", line)
+        self.assertIn("exit=0", line)
+        self.assertIn("elapsed=0.250s", line)
+        self.assertIn("device=8", line)
+        self.assertIn("threshold=500", line)
+        self.assertNotIn("SECRET TRANSCRIPT TEXT", line)
+
+    def test_error_capture_logs_one_warning_with_redacted_detail(self):
+        launcher = mock.Mock()
+        launcher.start_voice_sidecar.return_value = False
+        detail = "no microphone: api_key=sk-SECRET-1234 device 8"
+        result = _detailed(exit_code=3, detail=detail, log_detail=detail,
+                           elapsed=1.5)
+
+        with mock.patch("alan.voice.ready", return_value=(True, "ready")), \
+                mock.patch("alan.voice.listen_detailed", return_value=result), \
+                self.assertLogs("alan.desktop.neon", level="WARNING") as captured:
+            self._post_listen(launcher)
+
+        self.assertEqual(len(captured.records), 1)
+        self.assertEqual(captured.records[0].levelname, "WARNING")
+        line = captured.output[0]
+        self.assertIn("result=error", line)
+        self.assertIn("exit=3", line)
+        self.assertIn("api_key=***", line)
+        self.assertNotIn("sk-SECRET-1234", line)
+
+
+class SidecarLogCaptureTest(unittest.TestCase):
+    """The sidecar's own stdout/stderr must reach a real, timestamped log."""
+
+    def _run_start(self, tmp_path, *, fail_log_open=False):
+        from alan.desktop import window_neon as wn
+
+        (tmp_path / "scripts").mkdir(exist_ok=True)
+        (tmp_path / "env" / "whisper" / "python").mkdir(parents=True,
+                                                         exist_ok=True)
+        (tmp_path / "scripts" / "whisper-serve.ps1").write_text("")
+        (tmp_path / "env" / "whisper" / "python" / "python.exe").write_text("")
+
+        fake_self = SimpleNamespace(_voice_proc=None, _voice_job=None,
+                                    _voice_log=None)
+        fake_proc = SimpleNamespace(pid=4321)
+        target = str(tmp_path / "data" / "logs" / "whisper-sidecar.log")
+        real_open = builtins.open
+
+        def guarded_open(file, *args, **kwargs):
+            if fail_log_open and str(file) == target:
+                raise OSError("simulated log-open failure")
+            return real_open(file, *args, **kwargs)
+
+        with mock.patch.object(wn, "HOME", tmp_path), \
+                mock.patch.object(wn, "ctypes") as ctypes_mock, \
+                mock.patch.object(wn.subprocess, "Popen",
+                                  return_value=fake_proc) as popen, \
+                mock.patch("builtins.open", side_effect=guarded_open):
+            ctypes_mock.windll.kernel32.CreateJobObjectW.return_value = 0
+            with self.assertLogs("alan.desktop", level="INFO") as captured:
+                started = wn.AlanNeonWindow.start_voice_sidecar(fake_self)
+
+        return started, popen, fake_self, "\n".join(captured.output)
+
+    def test_stdout_stderr_go_to_a_timestamped_log_file(self):
+        with TemporaryDirectory() as tmp:
+            started, popen, fake_self, logs = self._run_start(Path(tmp))
+            try:
+                self.assertTrue(started)
+                log_path = Path(tmp) / "data" / "logs" / "whisper-sidecar.log"
+                self.assertTrue(log_path.is_file())
+                content = log_path.read_text(encoding="utf-8")
+                self.assertRegex(
+                    content, r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} sidecar start"
+                )
+                kwargs = popen.call_args.kwargs
+                self.assertIs(kwargs["stdout"], fake_self._voice_log)
+                self.assertIs(kwargs["stderr"], fake_self._voice_log)
+                self.assertIn("pid=4321", logs)
+                self.assertIn("whisper-serve.ps1", logs)
+            finally:
+                # The window keeps this handle open for the sidecar's lifetime;
+                # close it here so Windows lets the temp dir be removed.
+                if fake_self._voice_log is not None:
+                    fake_self._voice_log.close()
+
+    def test_log_open_failure_degrades_to_devnull(self):
+        with TemporaryDirectory() as tmp:
+            started, popen, fake_self, _logs = self._run_start(
+                Path(tmp), fail_log_open=True
+            )
+            self.assertTrue(started)
+            kwargs = popen.call_args.kwargs
+            self.assertIs(kwargs["stdout"], subprocess.DEVNULL)
+            self.assertIs(kwargs["stderr"], subprocess.DEVNULL)
+            self.assertIsNone(fake_self._voice_log)
+
+
+if __name__ == "__main__":
+    unittest.main()

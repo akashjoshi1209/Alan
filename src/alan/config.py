@@ -30,6 +30,12 @@ def _find_home() -> Path:
 
 
 HOME: Path = _find_home()
+
+#: The one Android device Phase 1 is allowed to touch. The gate script pins the
+#: same serial on every ADB call; Python repeats that pin structurally so an LLM
+#: argument can never redirect phone tools to another device.
+PHONE_PINNED_SERIAL = "QCAENF75C65P8SPB"
+
 CONFIG_DIR: Path = HOME / "config"
 DATA_DIR: Path = HOME / "data"
 LOG_DIR: Path = DATA_DIR / "logs"
@@ -62,11 +68,14 @@ class ProviderSettings:
     #: to local-first.
     priority: int = 100
     #: What the model is good at: fast, reasoning, coding, vision, embedding,
-    #: general. Empty means "infer from the model name", which is a guess --
-    #: "gpt-4o-mini" and "qwen2.5:1.5b" both guess as {fast, general}, so the
-    #: guess alone can never tell a coding specialist from a chat model. State
-    #: them here when you know them. Unknown names are ignored, not fatal.
+    #: general. Empty means UNKNOWN, not a name-based guess. Declare categories
+    #: explicitly when they are verified; ``vision`` is never inferred from a
+    #: model name. Unknown names are ignored, not fatal.
     categories: tuple[str, ...] = ()
+    #: Explicit, verified model capabilities: ``{model_id: (capability, ...)}``.
+    #: A model id must match exactly. This is the only config-driven way to
+    #: claim a model capability such as VISION; names are never inspected.
+    model_capabilities: dict[str, tuple[str, ...]] = field(default_factory=dict)
     #: KV-cache window for local models. Every doubling of this costs memory
     #: whether or not a prompt ever gets that long, and on a 4 GB machine that
     #: memory is the difference between a model that stays resident and one that
@@ -106,6 +115,76 @@ API_KEY_ENV: dict[str, str] = {
     "openrouter": "OPENROUTER_API_KEY",
 }
 
+#: The vocabulary accepted in ``categories`` and ``model_capabilities``.
+#: Kept as plain strings so config.py never imports the model stack (and cannot
+#: create an import cycle with it). Unknown names are dropped, never guessed.
+_ALLOWED_CATEGORIES = frozenset(
+    {"fast", "reasoning", "coding", "vision", "embedding", "general"}
+)
+_ALLOWED_CAPABILITIES = frozenset(
+    {
+        "tool_calling",
+        "vision",
+        "audio",
+        "reasoning",
+        "streaming",
+        "structured_output",
+    }
+)
+
+
+def _split_explicit_names(values: object) -> tuple[str, ...]:
+    """Split an explicit declaration into individual names.
+
+    Strings may be comma/pipe/semicolon separated (operator chat input), while
+    sequences come from settings files. Empty and unknown names are left for the
+    caller to filter; names are never guessed from surrounding text.
+    """
+    if isinstance(values, str):
+        parts = values.replace("|", ",").replace(";", ",").split(",")
+        return tuple(part.strip() for part in parts if part.strip())
+    try:
+        return tuple(
+            str(value).strip()
+            for value in (values or ())  # type: ignore[arg-type]
+            if str(value).strip()
+        )
+    except TypeError:
+        return ()
+
+
+def normalize_categories(values: object) -> tuple[str, ...]:
+    """Normalize an explicit category declaration, dropping unknown names."""
+    result: list[str] = []
+    for value in _split_explicit_names(values):
+        name = value.lower()
+        if name in _ALLOWED_CATEGORIES and name not in result:
+            result.append(name)
+    return tuple(result)
+
+
+def normalize_model_capabilities(values: object) -> dict[str, tuple[str, ...]]:
+    """Normalize ``{model_id: (capability, ...)}`` declarations.
+
+    Only exact model ids are preserved. No name-based capability inference is
+    performed: a missing entry is UNKNOWN, never SUPPORTED.
+    """
+    if not isinstance(values, dict):
+        return {}
+    result: dict[str, tuple[str, ...]] = {}
+    for model_id, declared in values.items():
+        if not isinstance(model_id, str) or not model_id:
+            continue
+        caps: list[str] = []
+        for value in _split_explicit_names(declared):
+            name = value.lower()
+            if name in _ALLOWED_CAPABILITIES and name not in caps:
+                caps.append(name)
+        if caps:
+            result[model_id] = tuple(caps)
+    return result
+
+
 #: Every provider Alan can construct, in registration order. Ties in the router
 #: fall back to this order, so it doubles as the precedence list; local comes
 #: last on purpose, so a cloud model that scores the same wins.
@@ -114,7 +193,24 @@ API_KEY_ENV: dict[str, str] = {
 #: ``runtime.build_router`` both import it -- they each used to carry their own
 #: copy, which meant a new provider could be constructed by one path and
 #: silently unknown to the other.
-PROVIDER_NAMES: tuple[str, ...] = ("openai", "anthropic", "groq", "openrouter", "ollama")
+PROVIDER_NAMES: tuple[str, ...] = (
+    "openai",
+    "anthropic",
+    "groq",
+    "openrouter",
+    "ollama",
+    "ollama-vision",
+)
+
+
+def _provider_attr(name: str) -> str:
+    """Field name on :class:`Settings` for a provider id.
+
+    Python identifiers cannot contain a hyphen, so ``ollama-vision`` is stored
+    as ``ollama_vision`` while config files, routing preferences and registries
+    keep the canonical hyphenated id.
+    """
+    return name.replace("-", "_")
 
 
 #: Built-in defaults per provider, and with them the shipped routing policy.
@@ -161,10 +257,25 @@ _PROVIDER_DEFAULTS: dict[str, dict] = {
         "categories": ("general", "reasoning", "coding"),
     },
     "ollama": {
-        "model": "qwen2.5:1.5b",
-        "base_url": "http://127.0.0.1:11435",
-        "priority": 10,
+        "model": "qwen3.5:4b",
+        "base_url": "http://127.0.0.1:11434",
+        "priority": 0,
         "categories": ("general", "fast"),
+        "num_ctx": 2048,
+        "keep_alive": "30m",
+    },
+    # Dedicated on-demand camera vision. Kept separate from chat so a VLM is
+    # never loaded for ordinary text turns, and a text model is never tricked
+    # into claiming image input. The capability is explicit: model names are
+    # never inspected for "vision".
+    "ollama-vision": {
+        "model": "qwen3-vl:4b",
+        "base_url": "http://127.0.0.1:11434",
+        "priority": 0,
+        "categories": ("vision",),
+        "model_capabilities": {"qwen3-vl:4b": ("vision",)},
+        "num_ctx": 2048,
+        "keep_alive": "30m",
     },
 }
 
@@ -178,9 +289,12 @@ def _provider_defaults(name: str) -> ProviderSettings:
         model=str(preset.get("model", "")),
         base_url=str(preset.get("base_url", "")),
         priority=int(preset.get("priority", 100)),
-        categories=tuple(preset.get("categories", ())),
-        num_ctx=0,
-        keep_alive="",
+        categories=normalize_categories(preset.get("categories", ())),
+        model_capabilities=normalize_model_capabilities(
+            preset.get("model_capabilities", {})
+        ),
+        num_ctx=int(preset.get("num_ctx", 0) or 0),
+        keep_alive=str(preset.get("keep_alive", "") or ""),
         connect_timeout=float(preset.get("connect_timeout", 30.0)),
     )
 
@@ -345,32 +459,121 @@ class CUASettings:
 
 
 @dataclass
-class VisionSettings:
-    """Vision grounding for CUA desktop automation.
+class PhoneSettings:
+    """Hidden-display phone tools for the one pre-authorized Android device.
 
-    Alan's CUA tools (click, type_text) are blind by default: they act on
-    raw screen coordinates with no idea what is under the cursor. When vision
-    is enabled, cua.click and cua.type_text first take a screenshot, then use
-    a vision model to locate the target element by natural language description
-    before acting. This prevents clicking the wrong thing and lets Alan verify
-    that an action actually changed the screen.
-
-    Requires a vision-capable model endpoint (OpenAI-compatible chat/completions
-    or responses API) with VISION_API_KEY, VISION_BASE_URL and VISION_MODEL set.
+    Phone support is off by default: opening the bridge is a deliberate operator
+    action, and Alan must start normally when no phone is present. The serial is
+    pinned here as well as in the transport, so a config typo cannot point these
+    tools at a different handset.
     """
 
     enabled: bool = False
-    #: Vision API key. Empty means vision is unavailable and CUA falls back
-    #: to raw coordinates.
-    api_key: str = field(
-        default_factory=lambda: os.environ.get("VISION_API_KEY", "").strip()
-    )
+    serial: str = PHONE_PINNED_SERIAL
+    adb_path: str = r"C:\Users\joshi\tools\android-sdk\platform-tools\adb.exe"
+    scrcpy_path: str = r"C:\Users\joshi\tools\scrcpy\scrcpy.exe"
+    command_timeout: float = 15.0
+    screenshot_timeout: float = 20.0
+    collector_timeout: float = 15.0
+    virtual_display_required: bool = True
+    logging_enabled: bool = True
+    #: Autonomous phone tasks are off until an operator explicitly enables them.
+    autonomy_enabled: bool = False
+    #: The Phase 3D-D collector bridge is off by default. Enabling it permits
+    #: the already-approved executor to invoke the pinned transport when its
+    #: validated collector queue is empty; it never widens allowed actions.
+    collector_bridge_enabled: bool = False
+    global_pause: bool = False
+    max_actions_per_task: int = 40
+    max_actions_per_minute: int = 30
+    max_task_duration_seconds: float = 600.0
+    max_consecutive_failures: int = 3
+    max_repeated_actions: int = 3
+    max_recovery_attempts: int = 3
+    require_action_verification: bool = True
+    #: Maximum span of one observation cycle. The three observation tools must
+    #: agree on display, correlation id and time inside this window; anything
+    #: older or wider is treated as stale and fails closed.
+    observation_max_window_seconds: float = 60.0
+
+    def __post_init__(self) -> None:
+        # Not a warning and not a prompt: there is no supported path that aims
+        # phone tools at another serial.
+        self.serial = PHONE_PINNED_SERIAL
+        # Programmatic construction must be as bounded as the config overlay.
+        self.collector_timeout = max(1.0, min(float(self.collector_timeout), 30.0))
+        self.collector_bridge_enabled = bool(self.collector_bridge_enabled)
+        self.max_actions_per_task = max(1, min(int(self.max_actions_per_task), 200))
+        self.max_actions_per_minute = max(1, min(int(self.max_actions_per_minute), 120))
+        self.max_task_duration_seconds = max(
+            1.0, min(float(self.max_task_duration_seconds), 3600.0)
+        )
+        self.max_consecutive_failures = max(1, min(int(self.max_consecutive_failures), 20))
+        self.max_repeated_actions = max(1, min(int(self.max_repeated_actions), 20))
+        self.max_recovery_attempts = max(0, min(int(self.max_recovery_attempts), 10))
+        self.observation_max_window_seconds = max(
+            5.0, min(float(self.observation_max_window_seconds), 300.0)
+        )
+
+
+@dataclass
+class VisionSettings:
+    """Vision: CUA grounding + camera-based visual perception.
+
+    CUA grounding (click, type_text): when enabled, cua.click and cua.type_text
+    first take a screenshot, then use a vision model to locate the target
+    element by natural language description before acting. Requires
+    VISION_API_KEY, VISION_BASE_URL and VISION_MODEL.
+
+    Camera-based visual perception: Alan can capture a frame from the Iriun
+    Webcam (or auto-detected camera) and send it to a vision-capable model for
+    analysis. Supports on-demand vision ("Alan, what am I holding?") and
+    continuous awareness (periodic sampling).
+    """
+
+    enabled: bool = False
+    #: Vision API key for CUA grounding. Empty means vision is unavailable and
+    #: CUA falls back to raw coordinates.
+    api_key: str = ""
     #: Base URL of the vision-capable model API (OpenAI-compatible).
     base_url: str = ""
     #: Model id for vision/grounding (e.g. a VLM that returns bounding boxes).
     model: str = ""
     #: Timeout in seconds for a single vision request.
     timeout: float = 30.0
+
+    # --- camera-based visual perception ---
+    #: Preferred provider for camera analysis (empty = router decides). This is
+    #: a provider id, not a model name; ``ollama-vision`` keeps the VLM path
+    # separate from ordinary chat.
+    prefer_provider: str = ""
+    #: Legacy preferred model for camera analysis (empty = router decides).
+    prefer_model: str = ""
+    #: Continuous awareness sampling interval in seconds (0 = disabled).
+    sample_interval_seconds: float = 0.0
+    #: Minimum seconds between continuous-awareness samples.
+    min_sample_gap_seconds: float = 5.0
+    #: Keep captured frames on disk (False = memory only).
+    keep_frames: bool = False
+
+
+@dataclass
+class CameraSettings:
+    """Camera device for Alan's visual perception (phonecam via Iriun Webcam).
+
+    Alan's camera manager opens the Iriun Webcam (Android phone camera over
+    USB) or auto-detects the first camera with real content. Frames are
+    captured on demand for vision analysis and can be shown in a live preview
+    window without starting OBS.
+    """
+
+    enabled: bool = True
+    #: Camera index to open. Empty = auto-detect Iriun Webcam.
+    camera_index: str = ""
+    #: Requested capture resolution and FPS.
+    width: int = 1280
+    height: int = 720
+    fps: float = 15.0
 
 
 @dataclass
@@ -466,7 +669,7 @@ class VoiceSettings:
 
     #: Master switch for speaking answers back. Independent of ``enabled``:
     #: it is legitimate to read every reply and still want Alan to say one.
-    tts_enabled: bool = False
+    tts_enabled: bool = True
     #: Where the TTS sidecar answers. Loopback only, as above.
     tts_base_url: str = "http://127.0.0.1:8182"
     #: Voice design: OmniVoice's attributes for how Alan sounds, e.g.
@@ -659,6 +862,9 @@ class Settings:
     ollama: ProviderSettings = field(
         default_factory=lambda: _provider_defaults("ollama")
     )
+    ollama_vision: ProviderSettings = field(
+        default_factory=lambda: _provider_defaults("ollama-vision")
+    )
     memory: MemorySettings = field(default_factory=MemorySettings)
     permissions: PermissionSettings = field(default_factory=PermissionSettings)
     scheduler: SchedulerSettings = field(default_factory=SchedulerSettings)
@@ -669,6 +875,8 @@ class Settings:
     voice: VoiceSettings = field(default_factory=VoiceSettings)
     vibecoder: VibecoderSettings = field(default_factory=VibecoderSettings)
     cua: CUASettings = field(default_factory=CUASettings)
+    phone: PhoneSettings = field(default_factory=PhoneSettings)
+    camera: CameraSettings = field(default_factory=CameraSettings)
     multica: MulticaSettings = field(default_factory=MulticaSettings)
     vision: VisionSettings = field(default_factory=VisionSettings)
     ecc: EccSettings = field(default_factory=EccSettings)
@@ -693,11 +901,50 @@ def _provider_from_table(name: str, table: dict) -> ProviderSettings:
         # value ("prefer this") and .get()'s `or 0` fallback style would treat
         # an explicit 0 as absent and silently reinstate the shipped default.
         priority=int(table["priority"]) if "priority" in table else default.priority,
-        categories=tuple(str(value) for value in (categories or ())),
+        categories=normalize_categories(categories),
+        model_capabilities=normalize_model_capabilities(
+            table.get("model_capabilities", default.model_capabilities)
+        ),
         num_ctx=int(table.get("num_ctx", 0) or 0),
         keep_alive=str(table.get("keep_alive", "") or ""),
         connect_timeout=float(table.get("connect_timeout", default.connect_timeout)),
     )
+
+
+def provider_declarations(settings: Settings | None = None) -> dict[str, dict]:
+    """Return one normalized declaration per built-in provider.
+
+    Both AMI registries consume this single projection so a category or an
+    explicit model capability declared in settings.toml is seen identically by
+    the provider, model and routing layers. ``None`` keeps the defaults used by
+    direct registry construction in tests and diagnostics.
+    """
+    declarations: dict[str, dict] = {}
+    for name in PROVIDER_NAMES:
+        # The dedicated vision endpoint is an explicitly configured capability.
+        # With no Settings object there is no configuration to declare it from,
+        # so diagnostics and tests that deliberately start from "no declared
+        # capabilities" keep that baseline instead of inheriting a VLM.
+        if settings is None and name == "ollama-vision":
+            continue
+        table = (
+            getattr(settings, _provider_attr(name), None)
+            if settings is not None
+            else None
+        )
+        if not isinstance(table, ProviderSettings):
+            table = _provider_defaults(name)
+        declarations[name] = {
+            "name": name,
+            "model": table.model,
+            "base_url": table.base_url,
+            "priority": table.priority,
+            "categories": normalize_categories(table.categories),
+            "model_capabilities": normalize_model_capabilities(
+                table.model_capabilities
+            ),
+        }
+    return declarations
 
 
 def load_settings() -> Settings:
@@ -718,7 +965,7 @@ def load_settings() -> Settings:
 
     for key in PROVIDER_NAMES:
         if key in raw:
-            setattr(settings, key, _provider_from_table(key, raw[key]))
+            setattr(settings, _provider_attr(key), _provider_from_table(key, raw[key]))
 
     return _apply_tables(settings, raw)
 
@@ -749,8 +996,8 @@ def _as_bool(value: Any, key: str) -> bool:
 
 def _apply_tables(settings: Settings, raw: dict) -> Settings:
     """Overlay the optional ``[memory]``, ``[permissions]``, ``[scheduler]``,
-    ``[telegram]``, ``[music]``, ``[tools]``, ``[browser]``, ``[voice]``, ``[vibecoder]``,
-    ``[ecc]``, ``[knowledge]`` and ``[daemon]`` tables.
+    ``[telegram]``, ``[music]``, ``[tools]``, ``[phone]``, ``[browser]``, ``[voice]``,
+    ``[vibecoder]``, ``[ecc]``, ``[knowledge]`` and ``[daemon]`` tables.
 
     Every key is optional and every section absent from settings.toml keeps its
     built-in default, so an older config file still loads unchanged.
@@ -871,6 +1118,76 @@ def _apply_tables(settings: Settings, raw: dict) -> Settings:
         t.internet = _as_bool(tools.get("internet", t.internet), "tools.internet")
         t.include = tuple(str(x) for x in tools.get("include", t.include))
 
+    phone = raw.get("phone", {})
+    if phone:
+        p = settings.phone
+        p.enabled = _as_bool(phone.get("enabled", p.enabled), "phone.enabled")
+        # Read and discard a configured serial rather than storing it: the
+        # pinned value is the only valid one, and an old config should still
+        # load instead of failing at startup.
+        phone.get("serial", p.serial)
+        p.adb_path = str(phone.get("adb_path", p.adb_path))
+        p.scrcpy_path = str(phone.get("scrcpy_path", p.scrcpy_path))
+        p.command_timeout = max(1.0, min(float(phone.get("command_timeout", p.command_timeout)), 30.0))
+        p.screenshot_timeout = max(
+            1.0, min(float(phone.get("screenshot_timeout", p.screenshot_timeout)), 60.0)
+        )
+        p.collector_timeout = max(
+            1.0, min(float(phone.get("collector_timeout", p.collector_timeout)), 30.0)
+        )
+        p.virtual_display_required = _as_bool(
+            phone.get("virtual_display_required", p.virtual_display_required),
+            "phone.virtual_display_required",
+        )
+        p.logging_enabled = _as_bool(
+            phone.get("logging_enabled", p.logging_enabled), "phone.logging_enabled"
+        )
+        p.autonomy_enabled = _as_bool(
+            phone.get("autonomy_enabled", p.autonomy_enabled), "phone.autonomy_enabled"
+        )
+        p.collector_bridge_enabled = _as_bool(
+            phone.get("collector_bridge_enabled", p.collector_bridge_enabled),
+            "phone.collector_bridge_enabled",
+        )
+        p.global_pause = _as_bool(
+            phone.get("global_pause", p.global_pause), "phone.global_pause"
+        )
+        p.max_actions_per_task = max(
+            1, min(int(phone.get("max_actions_per_task", p.max_actions_per_task)), 200)
+        )
+        p.max_actions_per_minute = max(
+            1, min(int(phone.get("max_actions_per_minute", p.max_actions_per_minute)), 120)
+        )
+        p.max_task_duration_seconds = max(
+            1.0,
+            min(
+                float(phone.get("max_task_duration_seconds", p.max_task_duration_seconds)),
+                3600.0,
+            ),
+        )
+        p.max_consecutive_failures = max(
+            1, min(int(phone.get("max_consecutive_failures", p.max_consecutive_failures)), 20)
+        )
+        p.max_repeated_actions = max(
+            1, min(int(phone.get("max_repeated_actions", p.max_repeated_actions)), 20)
+        )
+        p.max_recovery_attempts = max(
+            0, min(int(phone.get("max_recovery_attempts", p.max_recovery_attempts)), 10)
+        )
+        p.observation_max_window_seconds = max(
+            5.0,
+            min(
+                float(phone.get(
+                    "observation_max_window_seconds", p.observation_max_window_seconds
+                )),
+                300.0,
+            ),
+        )
+        p.require_action_verification = _as_bool(
+            phone.get("require_action_verification", p.require_action_verification),
+            "phone.require_action_verification",
+        )
+
     browser = raw.get("browser", {})
     if browser:
         b = settings.browser
@@ -941,6 +1258,30 @@ def _apply_tables(settings: Settings, raw: dict) -> Settings:
             0.0, min(float(dn.get("retention_days", d.retention_days)), 3650.0)
         )
 
+    cam = raw.get("camera", {})
+    if cam:
+        c = settings.camera
+        c.enabled = _as_bool(cam.get("enabled", c.enabled), "camera.enabled")
+        c.camera_index = str(cam.get("camera_index", c.camera_index))
+        c.width = int(cam.get("width", c.width))
+        c.height = int(cam.get("height", c.height))
+        c.fps = float(cam.get("fps", c.fps))
+
+    vis = raw.get("vision", {})
+    if vis:
+        v = settings.vision
+        v.enabled = _as_bool(vis.get("enabled", v.enabled), "vision.enabled")
+        v.prefer_provider = str(vis.get("prefer_provider", v.prefer_provider))
+        v.prefer_model = str(vis.get("prefer_model", v.prefer_model))
+        v.sample_interval_seconds = float(
+            vis.get("sample_interval_seconds", v.sample_interval_seconds)
+        )
+        v.min_sample_gap_seconds = float(
+            vis.get("min_sample_gap_seconds", v.min_sample_gap_seconds)
+        )
+        v.keep_frames = _as_bool(vis.get("keep_frames", v.keep_frames), "vision.keep_frames")
+        v.timeout = float(vis.get("timeout_seconds", v.timeout))
+
     return settings
 
 
@@ -970,7 +1311,21 @@ def load_custom_providers() -> list:
         if not isinstance(data, list):
             return []
         for provider in data:
-            name = provider.get("name") if isinstance(provider, dict) else None
+            if not isinstance(provider, dict):
+                continue
+            # Explicit declarations are normalized here so every consumer sees
+            # the same answer. Missing declarations stay missing; no capability
+            # is inferred from a provider or model name.
+            if "categories" in provider:
+                provider["categories"] = list(normalize_categories(provider["categories"]))
+            if "model_capabilities" in provider:
+                provider["model_capabilities"] = {
+                    model_id: list(caps)
+                    for model_id, caps in normalize_model_capabilities(
+                        provider["model_capabilities"]
+                    ).items()
+                }
+            name = provider.get("name")
             if isinstance(name, str) and name:
                 key = os.environ.get(_custom_provider_env(name))
                 if key:
@@ -1010,6 +1365,17 @@ def save_custom_providers(providers: list) -> None:
             env_name = _custom_provider_env(name)
             set_key(str(ENV_FILE), env_name, api_key, quote_mode="always")
             os.environ[env_name] = api_key
+        # Preserve arbitrary provider keys, but persist only normalized explicit
+        # capability declarations. Names never grant VISION.
+        if "categories" in safe:
+            safe["categories"] = list(normalize_categories(safe["categories"]))
+        if "model_capabilities" in safe:
+            safe["model_capabilities"] = {
+                model_id: list(caps)
+                for model_id, caps in normalize_model_capabilities(
+                    safe["model_capabilities"]
+                ).items()
+            }
         safe_providers.append(safe)
 
     CUSTOM_PROVIDERS_FILE.parent.mkdir(parents=True, exist_ok=True)

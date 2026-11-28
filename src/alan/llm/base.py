@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import re
 from abc import ABC, abstractmethod
-from typing import Iterable, Iterator, Sequence
+from typing import Iterable, Iterator, Optional, Sequence
 
 Message = dict  # {"role": "user"|"assistant"|"system", "content": str}
 
@@ -56,7 +57,12 @@ class Provider(ABC):
             self.categories = frozenset(categories)
 
     @abstractmethod
-    def chat(self, messages: Sequence[Message], system: str | None = None) -> str:
+    def chat(
+        self,
+        messages: Sequence[Message],
+        system: str | None = None,
+        images: Optional[Sequence[str]] = None,
+    ) -> str:
         """Return the assistant's full reply for the given conversation."""
 
     def priority(self) -> int:
@@ -64,10 +70,13 @@ class Provider(ABC):
         return self.priority_value
 
     def stream(
-        self, messages: Sequence[Message], system: str | None = None
+        self,
+        messages: Sequence[Message],
+        system: str | None = None,
+        images: Optional[Sequence[str]] = None,
     ) -> Iterator[str]:
         """Yield reply text incrementally. Default: fall back to chat()."""
-        yield self.chat(messages, system)
+        yield self.chat(messages, system, images=images)
 
     def available(self) -> tuple[bool, str]:
         """Return (is_available, reason)."""
@@ -94,6 +103,55 @@ def _merge_system(
 
 def as_text(chunks: Iterable[str]) -> str:
     return "".join(chunks)
+
+
+#: Image media types Alan is willing to send to a provider. An unknown format
+#: is rejected rather than forwarded: a provider may silently drop it, and a
+#: "vision" result then looks successful while no image was ever interpreted.
+_SUPPORTED_IMAGE_MEDIA_TYPES = frozenset(
+    {"image/jpeg", "image/png", "image/webp"}
+)
+#: Upper bound on a direct ``images=`` data URI. The vision engine applies its
+#: own tighter configured cap before base64 expansion; this catches oversized
+#: payloads that bypass that engine.
+_MAX_IMAGE_DATA_URI_CHARS = 12 * 1024 * 1024
+_DATA_URI_RE = re.compile(
+    r"^data:(image/[A-Za-z0-9.+-]+);base64,([A-Za-z0-9+/=\s]+)$"
+)
+
+
+def image_block_url(block: object) -> str | None:
+    """Return the data URI carried by an OpenAI-style image block, if any."""
+    if not isinstance(block, dict) or block.get("type") != "image_url":
+        return None
+    value = block.get("image_url")
+    if isinstance(value, str):
+        return value
+    if isinstance(value, dict):
+        url = value.get("url")
+        return url if isinstance(url, str) else None
+    return None
+
+
+def parse_image_data_uri(url: object) -> tuple[str, str]:
+    """Validate an image data URI and return ``(media_type, base64_payload)``.
+
+    The payload is returned as text, not decoded, so providers can hand the
+    original base64 to their SDK without an extra byte copy. Credentials are
+    never included in the error: the payload may itself be screenshot content.
+    """
+    if not isinstance(url, str):
+        raise ProviderError("invalid image payload")
+    match = _DATA_URI_RE.fullmatch(url.strip())
+    if not match or len(url.strip()) > _MAX_IMAGE_DATA_URI_CHARS:
+        raise ProviderError("invalid image payload")
+    media_type = match.group(1).lower()
+    if media_type not in _SUPPORTED_IMAGE_MEDIA_TYPES:
+        raise ProviderError("unsupported image format")
+    payload = re.sub(r"\s+", "", match.group(2))
+    if not payload:
+        raise ProviderError("invalid image payload")
+    return media_type, payload
 
 
 #: Phrases the SDKs and their HTTP layer use for a handshake that never

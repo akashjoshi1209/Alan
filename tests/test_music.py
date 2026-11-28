@@ -78,7 +78,8 @@ class TestMusicTools(unittest.TestCase):
 
     def test_youtube_music_playback_is_recorded_and_exported_as_m3u(self) -> None:
         result = self.tools._do_play("Massive Attack")
-        self.assertTrue(result["playing"])
+        self.assertIn("playing", result)
+        self.assertIn("A good track", result)
 
         history = self.tools._do_history()
         self.assertIn("A good track", history)
@@ -126,8 +127,8 @@ class TestMusicTools(unittest.TestCase):
 
     def test_generic_play_starts_taste_setup_then_uses_saved_profile(self) -> None:
         onboarding = self.tools._do_play("music")
-        self.assertTrue(onboarding["onboarding"])
-        self.assertIn("Taste test 1/4", onboarding["message"])
+        self.assertIn("Taste test", onboarding)
+        self.assertIn("Taste test 1/4", onboarding)
         self.browser.play_music.assert_not_called()
 
         for answer in ("I like soul and jazz", "Beyonce, Radiohead", "relaxed", "country"):
@@ -136,12 +137,13 @@ class TestMusicTools(unittest.TestCase):
 
         result = self.tools._do_play("music")
 
-        self.assertIn("Beyonce", result["query"])
-        self.assertIn("soul", result["query"])
-        self.assertIn("jazz", result["query"])
-        self.assertTrue(result["playing"])
-        self.assertEqual(result["track"], "A good track")
+        self.assertIn("playing", result)
+        self.assertIn("A good track", result)
         self.assertTrue(self.tools.feedback_pending())
+        query = self.browser.play_music.call_args.args[0]
+        self.assertIn("Beyonce", query)
+        self.assertIn("soul", query)
+        self.assertIn("jazz", query)
 
     def test_personalized_request_automatically_starts_a_matching_track(self) -> None:
         profile = self.tools._load()
@@ -152,9 +154,10 @@ class TestMusicTools(unittest.TestCase):
         result = self.tools._do_play(
             "play music which suits my persona without me choosing any"
         )
-        self.assertTrue(result["playing"])
+        self.assertIn("playing", result)
         # Top-rated favorite plays first; taste notes come as later tracks.
-        self.assertIn("anuv jain", result["query"])
+        query = self.browser.play_music.call_args.args[0]
+        self.assertIn("anuv jain", query)
         self.browser.play_music.assert_called_once()
 
     def test_disliked_items_are_excluded_from_queue_seeds(self) -> None:
@@ -174,7 +177,7 @@ class TestMusicTools(unittest.TestCase):
         )) as play_music:
             result = self.tools._do_play("play music")
 
-        self.assertTrue(result["playing"])
+        self.assertIn("playing", result)
         query = play_music.call_args.args[0]
         self.assertNotIn("disliked artist", query)
         self.assertNotIn("disliked genre", query)
@@ -228,13 +231,14 @@ class TestMusicTools(unittest.TestCase):
             data={"playing": True},
         )) as play_music:
             result = reopened._do_play("music")
-        self.assertIn("alternative rock", result["query"])
-        self.assertEqual(
-            set(play_music.call_args.kwargs["dislikes"]),
-            {"country", "pop"},
-        )
-        self.assertNotIn("I liked that", result["query"])
-        self.assertTrue(reopened.feedback_pending())
+            self.assertEqual(
+                set(play_music.call_args.kwargs["dislikes"]),
+                {"country", "pop"},
+            )
+            query = play_music.call_args.args[0]
+            self.assertIn("alternative rock", query)
+            self.assertNotIn("I liked that", result)
+            self.assertTrue(reopened.feedback_pending())
 
     def test_music_play_is_a_scoped_noninteractive_capability(self) -> None:
         settings = Settings()
@@ -257,8 +261,8 @@ class TestMusicTools(unittest.TestCase):
                     "music.play", {"query": "Massive Attack"}
                 )
             self.assertTrue(result.ok)
-            self.assertEqual(result.output["service"], "youtube_music")
-            self.assertTrue(result.output["playing"])
+            self.assertIn("YouTube Music", result.output)
+            self.assertIn("playing", result.output)
             launch.assert_called_once()
         finally:
             runtime.close()
@@ -359,7 +363,8 @@ class TestMusicRuntimeWiring(unittest.TestCase):
             ):
                 result = runtime.registry.invoke("music.play", {"query": "music"})
             self.assertTrue(result.ok)
-            self.assertTrue(result.output["onboarding"])
+            self.assertIn("Taste test", result.output)
+            self.assertIn("Taste test 1/4", result.output)
 
             plan = runtime.orchestrator._plan_request("jazz, indie")
             self.assertEqual(plan.actions(), ["music_taste"])
@@ -397,8 +402,8 @@ class TestMusicRuntimeWiring(unittest.TestCase):
             self.assertEqual(resumed.orchestrator._plan_request("hello there").intent, "chat")
             with mock.patch("alan.tools.music.opening.launch", return_value={"launched": True}):
                 result = resumed.registry.invoke("music.play", {"query": "music"})
-            self.assertTrue(result.output["onboarding"])
-            self.assertIn("Taste test 2/4", result.output["message"])
+            self.assertIn("Taste test", result.output)
+            self.assertIn("Taste test 2/4", result.output)
             plan = resumed.orchestrator._plan_request("jennie, mantra")
             self.assertEqual(plan.steps[0].arguments["answer"], "jennie, mantra")
         finally:

@@ -352,13 +352,21 @@ class AlanDesktopWindow:
         self.terminal.append_text("thinking...\n", "dim")
         
         def run_chat():
+            gen = None
             try:
+                gen = self.alan.stream(user)
                 reply = ""
-                for chunk in self.alan.stream(user):
+                for chunk in gen:
                     reply += chunk
                 self.root.after(0, lambda r=reply: self.on_chat_done(r))
             except Exception as e:
                 self.root.after(0, lambda err=e: self.on_chat_error(err))
+            finally:
+                if gen is not None:
+                    # Capability replies are plain iterators with no close().
+                    closer = getattr(gen, "close", None)
+                    if callable(closer):
+                        closer()
         
         thread = threading.Thread(target=run_chat, daemon=True)
         thread.start()

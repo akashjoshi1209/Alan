@@ -1,0 +1,292 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=1920, height=1080" />
+    <script src="https://cdn.jsdelivr.net/npm/gsap@3.15.0/dist/gsap.min.js"></script>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=DM+Sans:ital,wght@0,400;0,500;0,700;1,400;1,500&display=swap" rel="stylesheet">
+    <style>
+      :root {
+        /* Alan brand teal */
+        --alan-teal: #3776AB;
+        --alan-teal-light: #4a8cb8;
+        --alan-cream: #faf6e9;
+        --alan-ink: #1e1e1e;
+        --alan-dim: #484848;
+
+        --s1:4px; --s2:8px; --s3:12px; --s4:16px;
+        --s5:24px; --s6:36px; --s7:56px; --s8:80px; --s9:112px;
+
+        --display: 'JetBrains Mono', 'DM Sans', monospace;
+        --semi:    'DM Sans', sans-serif;
+        --sans:    system-ui, -apple-system, sans-serif;
+        --ease: cubic-bezier(0.22, 1, 0.36, 1);
+        --gutter: clamp(20px, 5vw, 72px);
+        --maxw: 1180px;
+      }
+
+      *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+      html { scroll-behavior: smooth; }
+      body {
+        background: var(--alan-cream);
+        color: var(--alan-ink);
+        font-family: var(--sans);
+        font-weight: 400;
+        line-height: 1.6;
+        font-size: 16px;
+        -webkit-font-smoothing: antialiased;
+        overflow: hidden;
+      }
+      svg { display: block; }
+      a { color: inherit; text-decoration: none; }
+
+      h1, h2 {
+        font-family: var(--display);
+        font-weight: 600;
+        line-height: 1.1;
+        letter-spacing: -0.02em;
+      }
+      h1 { font-size: clamp(3rem, 6vw, 4.5rem); color: var(--alan-teal); }
+      h2 { font-size: clamp(1.5rem, 3vw, 2rem); }
+
+      .kicker {
+        font-family: var(--semi);
+        font-size: 0.65rem;
+        font-weight: 600;
+        letter-spacing: 0.1em;
+        text-transform: uppercase;
+        color: var(--alan-teal);
+      }
+
+      /* ---- Masthead: badge row ---- */
+      .masthead {
+        max-width: var(--maxw);
+        margin: 0 auto;
+        padding: var(--s5) var(--gutter) var(--s4);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        gap: var(--s4);
+        flex-wrap: wrap;
+        background: var(--alan-cream);
+        border-bottom: 1px solid var(--alan-dim);
+      }
+      .badge {
+        display: inline-flex;
+        align-items: center;
+        gap: var(--s2);
+        padding: var(--s2) var(--s3);
+        background: var(--alan-cream);
+        border: 1px solid var(--alan-dim);
+        border-radius: 4px;
+        font-family: var(--semi);
+        font-size: 0.65rem;
+        font-weight: 600;
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+        color: var(--alan-teal);
+      }
+      .badge svg { width: 16px; height: 16px; fill: var(--alan-teal); }
+
+      /* ---- Terminal prompt ---- */
+      .prompt {
+        margin: var(--s5) 0;
+        font-family: var(--display);
+        font-size: 1.2rem;
+        font-weight: 500;
+        letter-spacing: -0.02em;
+        color: var(--alan-teal);
+        user-select: none;
+      }
+
+      /* ---- Permission gate ---- */
+      .modal-overlay {
+        position: fixed;
+        inset: 0;
+        background: rgba(0,0,0,0.4);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        backdrop-filter: blur(4px);
+        z-index: 100;
+        opacity: 0;
+        visibility: hidden;
+        transition: opacity 200ms ease, visibility 200ms ease;
+      }
+      .modal-overlay.active { opacity: 1; visibility: visible; }
+      .modal {
+        background: var(--alan-cream);
+        border: 1px solid var(--alan-dim);
+        padding: var(--s5) var(--s6);
+        border-radius: 6px;
+        box-shadow: 0 4px 24px rgba(0,0,0,0.15);
+        max-width: 480px;
+        width: 90%;
+        animation: modalIn 220ms ease-out;
+      }
+      @keyframes modalIn { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: translateY(0); } }
+      .modal h3 { margin: 0 0 var(--s3); font-size: 1rem; color: var alan-ink; }
+      .modal p { margin: 0 0 var(--s3); font-size: 0.875rem; color: var(--alan-dim); }
+      .modal-actions { display: flex; gap: var(--s3); margin-top: var(--s3); justify-content: flex-end; }
+      .btn { padding: var(--s2) var(--s4); font-family: var(--semi); font-size: 0.75rem; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; border: 1px solid var(--alan-teal); color: var(--alan-teal); background: transparent; cursor: pointer; transition: background 150ms ease, color 150ms ease; }
+      .btn:hover { background: var(--alan-teal); color: #fff; }
+
+      /* ---- Doctor screen ---- */
+      .doctor-screen {
+        max-width: var(--maxw);
+        margin: 0 auto;
+        padding: var(--s7) var(--gutter);
+        overflow-x: auto;
+      }
+      .doctor-grid {
+        width: 100%;
+        border-collapse: collapse;
+        font-family: var(--sans);
+        font-size: 0.75rem;
+      }
+      .doctor-grid th,
+      .doctor-grid td {
+        border: 1px solid var(--alan-dim);
+        padding: var(--s2) var(--s3);
+        text-align: center;
+        vertical-align: middle;
+      }
+      .doctor-grid th {
+        font-family: var(--semi);
+        font-size: 0.65rem;
+        text-transform: uppercase;
+        color: var(--alan-teal);
+        padding: var(--s2) var(--s3);
+      }
+      .doctor-grid td {
+        color: var(--alan-ink);
+      }
+      .check { color: #2b5b2e; }
+      .uncheck { color: #5b2b2e; }
+
+      /* ---- Clip timing ---- */
+      .clip { }
+      .clip.animate-in { animation-play-state: running; }
+
+      /* ---- Reduced motion ---- */
+      @media (prefers-reduced-motion: reduce) {
+        .modal { animation: none; }
+        .btn { transition: none; }
+      }
+    </style>
+  </head>
+  <body>
+    <!-- Root composition container -->
+    <div
+      id="root"
+      data-composition-id="alan-launch"
+      data-start="0"
+      data-duration="18"
+      data-width="1920"
+      data-height="1080"
+    >
+      <!-- Masthead: badge row (0.0s - 2.5s) -->
+      <header class="masthead">
+      <span class="badge"><svg viewBox="0 0 24 24"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-12S17.52 2 12 2zm-4 16c-1.1 0-2-.9-2-2s1.09-2 2-2 2 .9 2 2-.9 2-2 2z"/></svg>Offline-first</span>
+      <span class="badge"><svg viewBox="0 0 24 24"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-12S17.52 2 12 2zm-4 16c-1.1 0-2-.9-2-2s1.09-2 2-2 2 .9 2 2-.9 2-2 2z"/></svg>Python</span>
+      <span class="badge"><svg viewBox="0 0 24 24"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-12S17.52 2 12 2zm-2-4c0-1.66 1.34-3 3-3s3 1.34 3 3s-1.34 3-3 3-3-1.34-3-3z"/></svg>Memory</span>
+      <span class="badge"><svg viewBox="0 0 24 24"><path d="M6.27 6.27L2 2l1.73 1.73L6.27 6.27zM10.9 10.9L2 2l1.73 1.73L10.9 10.9zM15.68 15.68L2 2l1.73 1.73L15.68 15.68z"/></svg>License</span>
+    </header>
+
+    <main>
+      <!-- Prompt area (2.5s - 5.5s) -->
+      <section class="prompt-area">
+        <div class="prompt" id="prompt">you></div>
+
+        <!-- Permission gate (5.5s - 9.0s) -->
+        <div class="modal-overlay" id="modal-overlay">
+          <div class="modal">
+            <h3>Confirm action</h3>
+            <p>Is it okay if Alan touches <span class="target">/memory ingest "pizza"</span>?</p>
+            <div class="modal-actions">
+              <button class="btn allow">Allow</button>
+              <button class="btn cancel">Cancel</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Memory flow (9.0s - 13.0s) -->
+        <section class="memory-flow">
+          <div class="flow-step">
+            <div class="step-num">1</div>
+            <div class="step-desc">
+              <kbd class="prompt" id="kbd1">you>/memory ingest "pizza"</kbd>
+              <span class="result">Stored in memory.</span>
+            </div>
+          </div>
+          <div class="flow-step">
+            <div class="step-num">2</div>
+            <div class="step-desc">
+              <kbd class="prompt" id="kbd2">you>/recall pizza</kbd>
+              <span class="result">Gotcha, it was pepperoni too.</span>
+            </div>
+          </div>
+        </section>
+
+        <!-- Doctor screen (13.0s - 15.5s) -->
+        <section class="doctor-screen">
+          <table class="doctor-grid">
+            <thead>
+              <tr>
+                <th scope="col">✔</th>
+                <th scope="col">Component</th>
+                <th scope="col">Status</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr><td class="check">✔</td><td>Models</td><td>qwen2.5:1.5b</td></tr>
+              <tr><td class="check">✔</td><td>Memory</td><td>local SQLite</td></tr>
+              <tr><td class="check">✔</td><td>Internet</td><td>Exa + Jina</td></tr>
+              <tr><td class="check">✔</td><td>Voice</td><td>Whisper small</td></tr>
+              <tr><td></td><td>Agents</td><td>orchestrator, browser, coding</td></tr>
+              <tr><td></td><td>Tools</td><td>33 registered</td></tr>
+            </tbody>
+          </table>
+        </section>
+      </section>
+    </main>
+
+    <!-- Footer: alan doctor pulse (15.5s - 17.5s) -->
+    <footer class="footer-pulse">
+      <div class="doctor-grid" style="margin:0;">
+        <tbody>
+          <tr><td class="check">✔</td><td>Models</td><td>ready</td></tr>
+          <tr><td class="check">✔</td><td>Memory</td><td>ready</td></tr>
+          <tr><td class="check">✔</td><td>Internet</td><td>ready</td></tr>
+          <tr><td class="check">✔</td><td>Voice</td><td>ready</td></tr>
+        </tbody>
+      </div>
+    </footer>
+
+    <script>
+      // GSAP timelines registered for HyperFrames
+      window.__timelines = window.__timelines || {};
+      window.__timelines["alan-launch"] = gsap.timeline({ paused: true });
+
+      // Scene timeline
+      const mainTl = gsap.timeline({ paused: true });
+      mainTl
+        .from(".prompt", { opacity: 0, y: 20, duration: 0.3, ease: "power2.out" }, 0)
+        .to(".prompt", { opacity: 1, duration: 2.5 }, "+=0.1")
+        .to(".badge", { opacity: 1, duration: 1.5, ease: "power2.out" }, "+=0.5")
+        .from(".modal-overlay", { opacity: 0, visibility: "hidden", duration: 0 }, "+=0.1")
+        .add(() => { document.getElementById("modal-overlay").classList.add("active"); }, "+=0.1")
+        .from(".target", { background: "none", borderColor: "transparent" }, "+=0.2")
+        .from(".allow", { opacity: 0, y: -10, duration: 0.2 }, "+=0.3")
+        .to("#kbd1", { background: "var(--alan-cream)", border: "1px solid var(--alan-dim)", duration: 0.1 }, "+=0.5")
+        .from("#kbd2", { opacity: 0, duration: 0.1 }, "+=2.0")
+        .from(".doctor-grid", { opacity: 0, duration: 0.5 }, "+=0.5")
+        .to(".footer-pulse", { opacity: 1, duration: 0.5 }, "+=1.0");
+
+      window.__timelines["alan-launch"] = mainTl;
+      mainTl.seek(0);
+    </script>
+  </body>
+</html>

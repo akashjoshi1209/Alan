@@ -1,0 +1,4 @@
+﻿7d5a36b60aad91d808040d409825d9c7172d9ad3570a99ff4f8845cfc3cdea26  src\list_audio_devices.py
+6873316a3f03d205d6e84ae885f11fb733da7044d033bbfd3f4c39058c393a33  src\alan\desktop\neon_server.py
+c76308ed5d0549949d6a66168e1874e8af5c17930892ee72273aba290e553d29  src\alan\desktop\resources\neon\index.html
+6306402e4fbc1a1514726d923271bf2870d801b14fdc74323a32032123118053  tests\test_neon_mic_flow.py

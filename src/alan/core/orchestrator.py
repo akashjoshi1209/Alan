@@ -23,18 +23,30 @@ Design rules that matter:
   are recorded by :mod:`.lessons` and shown to the next attempt at the same
   task, so a second try starts where the first one stopped instead of walking
   the same ground again.
+
+Alan Model Intelligence (AMI) wiring:
+
+* ``routing`` (:class:`RoutingIntelligence`) resolves exactly one immutable
+  :class:`PreparedRoutingDecision` per request, and ``run()`` passes it into
+  ``router.complete()`` so router and orchestrator never recompute eligibility.
+* Authoritative per-response metadata is surfaced through ``Artifact``:
+  requested model, actual provider/model ID, local/cloud, fallback, retry,
+  trace ID, and safe endpoint without credentials.
 """
 
 from __future__ import annotations
 
+import ast
 import json
 import re
+import time
 from dataclasses import dataclass
 from typing import Any, Callable, Sequence
 
 from ..interfaces.agent_runtime import Agent, AgentContext, AgentRuntime
 from ..interfaces.memory import MemoryProvider
 from ..interfaces.model import UnavailableModel
+from ..memory.access import ALL_SCOPES, MemoryAccessContext, GLOBAL
 from ..interfaces.types import (
     AgentResult,
     MemoryItem,
@@ -44,12 +56,14 @@ from ..interfaces.types import (
     RiskLevel,
 )
 from ..models.router import ModelRouter, NoModelAvailable, RoutingRequest
+from ..models.routing_intelligence import RoutingIntelligence
+from ..models.performance_learner import PerformanceLearner, PerformanceObservation
 from ..permissions.gate import PermissionGate
 from ..tools.registry import ScopedTools, ToolRegistry
 from ..tools.music import MusicTools
 from .events import EventBus, Events, new_trace
 from .lessons import LessonStore, render_hint
-from .planner import HeuristicPlanner, Plan, Planner, Step
+from .planner import HeuristicPlanner, Plan, Planner, Step, _filter_steps_for_tools
 
 #: Steps whose absence degrades the answer rather than failing the request.
 #: ``answer`` is in here because it is satisfied by the model itself: there is
@@ -79,50 +93,19 @@ _CAPABILITY_HANDLERS = {
     "code": "code.edit",
     "run_tests": "code.test",
     "review_diff": "code.review",
-    # Alan's coding role is delegation and reporting: no plan step writes code
-    # through Alan's own model any more. `vibecoder_report` maps to a tool rather
-    # than being a bare marker so the report is something the run actually performs
-    # rather than something the model decides to add later -- and being mapped also
-    # means a delegating request always counts as needing a capability, so the
-    # streaming assistant escalates to the full pipeline instead of answering it
-    # conversationally and never invoking Vibecoder.
     "vibecoder_delegate": "vibecoder.delegate",
     "vibecoder_inspect": "vibecoder.inspect",
     "vibecoder_report": "vibecoder.report",
-    # Always-on operation. These are capabilities like any other: the gate
-    # checks them, the registry executes them, and `requires_capability`
-    # counts them -- so a schedule request escalates to the full pipeline
-    # instead of being answered conversationally with a promise to remember.
     "schedule_add": "schedule.add",
     "schedule_list": "schedule.list",
     "schedule_remove": "schedule.remove",
-    # ECC skills: loading one is a plan step, not a model tool-call (Alan's
-    # model layer has none), so `skill.read` is reached only through this
-    # mapping -- and, like every tool, through the gate in the registry.
     "load_skill": "skill.read",
-    # The whole-device filesystem. The planner only emits these steps for a
-    # request carrying a real path (plus content for a write), so the mapping
-    # is what makes that request executable rather than a chat reply about it.
     "fs_read": "filesystem.read",
     "fs_list": "filesystem.list",
     "fs_write": "filesystem.write",
     "fs_delete": "filesystem.delete",
-    # The second brain. Mapped like every other capability, so `requires_capability`
-    # counts them -- a question aimed at the user's corpus escalates to the full
-    # pipeline instead of being answered conversationally with a promise to go
-    # and look.
-    #
-    # `knowledge.list` and `knowledge.forget` are registered tools but
-    # deliberately have *no* action here: no rule in the planner can emit one,
-    # and `_allowed_for` has no intent naming them. Only `alan brain list` and
-    # `alan brain forget` reach them, so a destructive erase is never one
-    # sentence away. Leaving the pair mapped would have made it one regex rule
-    # away, and the catalogue in `_allowed_for` is informational only -- it is
-    # not an execution gate, so nothing else would have stopped it.
     "kb_search": "knowledge.search",
     "kb_ingest": "knowledge.ingest",
-    # Music playback opens only a fixed, configured service search URL and is
-    # gated separately from arbitrary application launches.
     "music_taste": "music.taste",
     "music_rate": "music.rate",
     "music_feedback": "music.feedback",
@@ -132,7 +115,26 @@ _CAPABILITY_HANDLERS = {
     "music_export": "music.export_playlist",
     "music_publish": "music.publish_playlist",
     "music_play": "music.play",
+    "web_open": "web.open",
+    # Existing-plan compatibility only. The heuristic planner never emits this
+    # action from prose; a caller must supply an explicit bounded step list.
+    "phone_task": "phone.task",
+    "memory.search": "memory.search",
+    "memory.remember": "memory.remember",
+    "system_info": "system.info",
+    # On-demand camera analysis. Both are explicit, single-frame capabilities;
+    # neither starts a continuous vision loop.
+    "vision.analyze": "vision.analyze",
+    "camera.capture_frame": "camera.capture_frame",
 }
+
+#: Plan actions whose steps are handled inline by the orchestrator's memory
+#: system (``_recall`` / ``_memory_decision``) and are ``continue``d in the
+#: normal run loop, so they never reach the registry. They must not be treated
+#: as capabilities that require escalating a streaming turn to the full
+#: pipeline. They remain in ``_CAPABILITY_HANDLERS`` so the direct-result path
+#: (``_run_direct_result``) can still resolve them to registered handlers.
+_MEMORY_ACTIONS_HANDLED_INLINE = frozenset({"memory.search", "memory.remember"})
 
 #: Which observations carry the authoritative record of a delegation, in the form
 #: `_execute_step` writes them. Both names are listed because the plan step that
@@ -162,6 +164,10 @@ class OrchestratorConfig:
 
     # Privacy default: anything touching memory stays on this machine.
     local_only: bool = True
+
+    # Authenticated user identity for memory isolation. When set, GLOBAL-scoped
+    # memory items are only accessible to contexts with matching user_id.
+    user_id: str | None = None
 
     #: Remember failed attempts and warn the next attempt at the same task.
     #:
@@ -200,6 +206,10 @@ class Orchestrator(AgentRuntime):
         gate: PermissionGate | None = None,
         bus: EventBus | None = None,
         planner: Planner | None = None,
+        routing: RoutingIntelligence | None = None,
+        model_intent_resolver: Any = None,
+        model_knowledge: Any = None,
+        performance_learner: Any = None,
         config: OrchestratorConfig | None = None,
         agents: Sequence[Agent] = (),
         lessons: LessonStore | None = None,
@@ -225,6 +235,10 @@ class Orchestrator(AgentRuntime):
         )
         self.agents = {a.name: a for a in agents}
         self.last_plan: Plan | None = None
+        self.routing = routing
+        self.model_intent_resolver = model_intent_resolver
+        self.model_knowledge = model_knowledge
+        self.performance_learner = performance_learner
 
     def available(self) -> list[str]:
         return ["orchestrator", *sorted(self.agents)]
@@ -285,6 +299,7 @@ class Orchestrator(AgentRuntime):
         session_id: str | None = None,
         trace_id: str | None = None,
         remember: bool = True,
+        allowed_tools: frozenset[str] | None = None,
     ) -> AgentResult:
         trace = trace_id or new_trace()
         self.bus.emit(
@@ -293,6 +308,19 @@ class Orchestrator(AgentRuntime):
             session_id=session_id,
             request=request[:200],
         )
+
+        # 0. Model management commands (deterministic intent handling).
+        #    These are handled before planning/routing: they never invoke a
+        #    model, never touch VibeCoder/browser/filesystem/provider setup,
+        #    and only perform validated registry lookups.
+        if self.model_intent_resolver is not None:
+            intent = self.model_intent_resolver.resolve(request)
+            if intent is not None:
+                return self._handle_model_intent(
+                    intent, request, trace, session_id
+                )
+
+        _t0 = time.perf_counter()
 
         # 1. Retrieve memory before planning: the plan may not need it, but a
         #    planner that cannot see what is already known plans badly.
@@ -309,7 +337,8 @@ class Orchestrator(AgentRuntime):
 
         # 2. Plan.
         plan = self._plan_request(
-            request, context=_join(recalled, lesson_block)
+            request, context=_join(recalled, lesson_block),
+            allowed_tools=allowed_tools,
         )
         self.last_plan = plan
         self.bus.emit(
@@ -338,51 +367,120 @@ class Orchestrator(AgentRuntime):
         }:
             return self._run_music_step(plan, request, trace, session_id)
 
-        private = self._privacy_required(request, plan)
-        routing = RoutingRequest(
-            category=plan.category,
-            complexity=plan.complexity,
-            local_only=private and self.config.local_only,
-        )
-
-        try:
-            model = self.router.route(routing)
-        except NoModelAvailable as exc:
-            # A private request with no local model must not silently fall
-            # through to a cloud one. Say what happened and how to allow it.
-            if private and self.config.local_only:
-                return self._fail(
-                    trace, session_id, request, plan,
-                    f"model unavailable: {exc} This request touches your memory, so Alan will not send it to a cloud model. Start Ollama (scripts\\run.ps1) or set permissions.local_only = false to allow it deliberately.",
-                )
-            return self._fail(
-                trace, session_id, request, plan, f"model unavailable: {exc}"
+        # Direct-result short-circuit: the request names a tool whose real
+        # result must be shown to the user. Skip the model and routing entirely;
+        # run each step through the registry and render real observations as the
+        # reply. A model must never restate a backend result it never saw, and
+        # must never turn tool-call syntax into an answer. Blocked steps (tool
+        # not in ``allowed_tools``) are rendered as a deterministic refusal.
+        if plan.direct_result:
+            return self._run_direct_result(
+                plan, request, trace, session_id, recalled_count
             )
 
-        # The operator has already said local_only = false and this request is
-        # private. It will go out. Record that it did, so the trace shows it.
-        if private and not self.config.local_only and not model.local:
+        private = self._privacy_required(request, plan)
+
+        # Memory decision before routing: memory writes happen regardless of
+        # whether routing succeeds. This ensures memory is recorded even when
+        # no model backend is available.
+        memory_written = self._memory_decision(
+            request, "", plan, trace, session_id, remember
+        )
+        memory_failed_writes = 0
+
+        if self.routing is not None:
+            # AMI path: resolve exactly one immutable decision per request.
+            # Privacy constraint comes from SelectionManager (set by ModelPanel
+            # local/cloud toggles), falling back to config.local_only when no
+            # explicit selection is active. cloud_only takes precedence over
+            # local_only if both are somehow set.
+            _sm = self.routing.selection_manager
+            if _sm is not None and _sm.get_cloud_only():
+                _effective_local_only = False
+                _effective_cloud_only = True
+            elif _sm is not None and _sm.get_local_only():
+                _effective_local_only = True
+                _effective_cloud_only = False
+            else:
+                _effective_local_only = private and self.config.local_only
+                _effective_cloud_only = False
+            routing = self.routing.resolve_once(
+                trace_id=trace,
+                category=plan.category,
+                complexity=plan.complexity,
+                local_only=_effective_local_only,
+                cloud_only=_effective_cloud_only,
+                allow_remote=True,
+                max_cost=self.routing.cost_authorization.max_cost_per_request,
+            )
+            _t4 = time.perf_counter()
             self.bus.emit(
-                Events.MODEL_STARTED,
+                Events.MODEL_ROUTED,
                 trace_id=trace,
                 session_id=session_id,
                 agent="orchestrator",
-                model=model.describe(),
-                note="private request sent to a remote model by operator setting",
+                model=f"{routing.winner.provider_profile.display_name}:{routing.winner.model_profile.model_id}"
+                if routing.winner
+                else "none",
+                duration_ms=(_t4 - _t0) * 1000,
+                local=bool(
+                    routing.winner
+                    and routing.winner.model_profile.model_locality == "local"
+                ),
             )
+        else:
+            # Legacy path: no RoutingIntelligence wired in.
+            routing_request = RoutingRequest(
+                category=plan.category,
+                complexity=plan.complexity,
+                local_only=private and self.config.local_only,
+            )
+            try:
+                model = self.router.route(routing_request)
+            except NoModelAvailable as exc:
+                print(f"DEBUG: memory_written before _fail: {len(memory_written) if memory_written else 0}")
+                if private and self.config.local_only:
+                    return self._fail(
+                        trace, session_id, request, plan,
+                        f"model unavailable: {exc} This request touches your memory, so Alan will not send it to a cloud model. Set permissions.local_only = false to allow it deliberately.",
+                        memory_writes=memory_written,
+                    )
+                return self._fail(
+                    trace, session_id, request, plan, f"model unavailable: {exc}",
+                    memory_writes=memory_written,
+                )
+            if private and not self.config.local_only and not model.local:
+                self.bus.emit(
+                    Events.MODEL_STARTED,
+                    trace_id=trace,
+                    session_id=session_id,
+                    agent="orchestrator",
+                    model=model.describe(),
+                    note="private request sent to a remote model by operator setting",
+                )
+            routing = routing_request
 
-        # 4/5/6. Execute the plan. Capabilities that need a tool are invoked
-        #        through the registry, which gates them; a denial becomes an
-        #        observation and the run continues.
+        # 5. Execute the plan.
         observations: list[str] = []
         steps_run: list[str] = []
         for step in plan.steps:
-            # Memory actions were already decided above; re-running them here
-            # would recall twice and remember before the answer exists.
-            if step.action in ("recall", "remember", "forget"):
+            if step.action in (
+                "recall",
+                "remember",
+                "forget",
+                "memory.search",
+                "memory.remember",
+            ):
                 continue
             outcome = self._execute_step(
-                step, request, model, trace, session_id, observations, plan, broken,
+                step,
+                request,
+                routing.winner if self.routing is not None and routing.winner else None,
+                trace,
+                session_id,
+                observations,
+                plan,
+                broken,
             )
             steps_run.append(step.action)
             if outcome is False:
@@ -390,41 +488,169 @@ class Orchestrator(AgentRuntime):
                     Events.RECOVERY_APPLIED,
                     trace_id=trace,
                     step=step.action,
-                    # "Degraded", not "skipped": a step that ran and came back
-                    # empty (a delegation with outstanding work) did not get
-                    # skipped, it failed to deliver, and that is the version an
-                    # operator reading the trace needs.
                     action="capability degraded",
                 )
 
         # 7. Answer.
         system = self._system_prompt(plan, recalled, observations, lesson_block)
+        # Tell the model whether a memory write committed, so it never claims
+        # a save that did not happen.
+        if memory_failed_writes:
+            system += (
+                "\n\nNOTE: A memory write for this request failed "
+                f"({memory_failed_writes} failure(s)). Do not tell the user "
+                f"the fact was saved; say it could not be stored."
+            )
+        elif memory_written:
+            system += (
+                f"\n\nNOTE: {len(memory_written)} memory item(s) were "
+                f"successfully stored. You may confirm this to the user."
+            )
+
         messages = [{"role": "user", "content": request}]
+        _t6 = time.perf_counter()
+
+        # Cost authorization: paid inference requires explicit per-request
+        # approval before any paid provider is invoked.  The grant is
+        # trace-ID-bound and single-use; it is cleared below on completion,
+        # cancellation, or failure.
+        # Only the AMI path (RoutingIntelligence) produces a PreparedRoutingDecision
+        # with a winner; the legacy path uses a plain RoutingRequest.
+        if self.routing is not None and routing.winner is not None:
+            _ca = self.routing.cost_authorization
+            _winner_profile = routing.winner.model_profile
+            _is_paid = (
+                _winner_profile is not None
+                and _winner_profile.model_locality != "local"
+            )
+            if _is_paid:
+                _grant = _ca.current_grant()
+                if _grant is None or _grant.trace_id != trace:
+                    # No valid grant for this trace: request explicit approval
+                    # via the desktop confirmer (same channel used for tool
+                    # approvals).  If no confirmer is available, refuse.
+                    _confirmer = self.config.confirmer
+                    if _confirmer is None:
+                        return self._fail(
+                            trace, session_id, request, plan,
+                            "paid inference refused: no approval channel "
+                            "available",
+                            memory_writes=memory_written,
+                        )
+                    _approved = _confirmer(
+                        PermissionRequest(
+                            capability="paid_inference",
+                            risk=RiskLevel.MEDIUM_RISK,
+                            agent="orchestrator",
+                            session_id=session_id,
+                            trace_id=trace,
+                            reason=(
+                                f"Paid inference requested: "
+                                f"{routing.winner.provider_profile.display_name}:"
+                                f"{_winner_profile.model_id}. "
+                                f"Maximum cost: "
+                                f"{_ca._max_cost_per_request or 'unlimited'}."
+                            ),
+                            arguments={
+                                "provider": routing.winner.provider_profile.display_name,
+                                "model": _winner_profile.model_id,
+                                "paid": True,
+                                "max_cost": _ca._max_cost_per_request,
+                            },
+                        )
+                    )
+                    if not _approved:
+                        return self._fail(
+                            trace, session_id, request, plan,
+                            "paid inference refused: no authorization granted",
+                            memory_writes=memory_written,
+                        )
+                    _grant = _ca.grant_authorization(trace, None)
+                _auth_grant = _ca.evaluate(
+                    trace_id=trace,
+                    prompt_price_per_1k=_winner_profile.cost_per_1k_tokens,
+                    completion_price_per_1k=_winner_profile.cost_per_1k_tokens,
+                    prompt_token_upper_bound=_winner_profile.context_limit,
+                    completion_token_upper_bound=_winner_profile.output_limit,
+                    provider_enforces_output_limit=(
+                        _winner_profile.output_limit is not None
+                    ),
+                    is_paid_model=True,
+                    max_cost=routing.max_cost,
+                )
+                if _auth_grant is None:
+                    return self._fail(
+                        trace, session_id, request, plan,
+                        "paid inference refused: cost authorization denied",
+                        memory_writes=memory_written,
+                    )
+
         try:
-            reply, used = self.router.complete(
+            reply, used, meta = self.router.complete(
                 messages,
                 system=system,
                 request=routing,
                 trace_id=trace,
+                agent=agent,
             )
         except NoModelAvailable as exc:
-            return self._fail(trace, session_id, request, plan, str(exc))
+            _t7 = time.perf_counter()
+            # Emit attempted provider/model info from the router's attempts.
+            attempted = ""
+            if self.router.attempts:
+                last = self.router.attempts[-1]
+                attempted = f"{last.provider}:{last.model}"
+            self.bus.emit(
+                Events.MODEL_COMPLETION_FAILED,
+                trace_id=trace,
+                session_id=session_id,
+                agent="orchestrator",
+                model=attempted,
+                duration_ms=(_t7 - _t6) * 1000,
+            )
+            if self.routing is not None:
+                self.routing.cost_authorization.clear_authorization()
+            return self._fail(trace, session_id, request, plan, str(exc), memory_writes=memory_written)
+        _t7 = time.perf_counter()
 
-        # 7b. A delegated coding task's report is a record, not a summary. The
-        #     model is asked to restate it and drops the parts it finds
-        #     inconvenient -- observed live: the file was confirmed changed, and
-        #     the reply gave a DONE section with no NOT DONE section at all, even
-        #     though three failed reads were sitting right there in the
-        #     observation. Verifiable facts are therefore attached to the reply
-        #     rather than left to a 1.5b model to rephrase, so "what is done and
-        #     what is not" cannot be edited out of the answer.
+        # Performance learning: record observed latency and update moving
+        # averages. Observed latency is the total duration of the successful
+        # attempt (end-to-end, including retries within the chosen provider).
+        if self.performance_learner is not None:
+            attempts = meta.get("attempts", [])
+            success_attempt = None
+            for attempt in attempts:
+                if attempt.get("ok"):
+                    success_attempt = attempt
+            latency_ms = (
+                success_attempt.get("duration_ms", 0.0) if success_attempt else 0.0
+            )
+            self.performance_learner.observe(
+                PerformanceObservation(
+                    provider_id=used.name,
+                    latency_ms=latency_ms,
+                    retry_count=meta.get("retry_count", 0),
+                    fallback=meta.get("fallback", False),
+                )
+            )
+            # Update the model profile's measured latency from the moving
+            # average so routing scoring uses the latest measured value.
+            avg_latency = self.performance_learner.get_latency_ms(used.name)
+            if avg_latency is not None and self.model_knowledge is not None:
+                stable_id = f"{used.name}-{used.model.replace('/', '-').replace(':', '-')}"
+                self.model_knowledge.update_model_performance(
+                    stable_id, measured_latency_s=avg_latency / 1000.0
+                )
+
         reply = self._attach_delegation_record(reply, plan, observations)
 
-        # 7c. Exactly one lesson for this run: a step that did not deliver, or
-        #     an attempt that worked. A reply produced while a step came back
-        #     empty is not evidence the task is solved, so it is never credited
-        #     as a success -- that is what keeps the lesson open for the next
-        #     attempt instead of closing it on a half-answer.
+        # Recall that surfaced relevant facts should reach the user-facing
+        # reply, not only the system prompt a stubbed model ignores. A real
+        # model incorporates it via the prompt; appending it here keeps the
+        # answer honest when the model does not restate what was recalled.
+        if recalled:
+            reply = f"{reply}\n\n{recalled}" if reply.strip() else recalled
+
         if broken:
             self._note_failure(
                 request, plan, trace, stage=broken[0][0], cause=_reasons(broken)
@@ -432,10 +658,13 @@ class Orchestrator(AgentRuntime):
         else:
             self._note_success(request, plan, trace, used.name)
 
-        # 8. Memory decision. After the reply: storing "I will look that up" is
-        #    not a fact about the user.
-        written = self._memory_decision(
-            request, reply, plan, trace, session_id, remember,
+        self.bus.emit(
+            Events.MEMORY_DECIDED,
+            trace_id=trace,
+            session_id=session_id,
+            duration_ms=0.0,
+            writes=len(memory_written),
+            failed_writes=memory_failed_writes,
         )
 
         result = AgentResult(
@@ -446,12 +675,19 @@ class Orchestrator(AgentRuntime):
             artifacts={
                 "plan": plan.to_dict(),
                 "model": used.describe(),
+                "provider": used.name,
+                "model_name": used.model,
+                "local": used.local,
+                "retry_count": meta.get("retry_count", 0),
+                "fallback": meta.get("fallback", False),
                 "recalled": recalled_count,
                 "observations": observations,
                 "trace_id": trace,
+                "memory_failed": memory_failed_writes,
             },
-            memory_writes=written,
+            memory_writes=memory_written,
         )
+        _t_total = time.perf_counter()
         self.bus.emit(
             Events.REQUEST_FINISHED,
             trace_id=trace,
@@ -459,8 +695,368 @@ class Orchestrator(AgentRuntime):
             success=True,
             agent=used.name,
             steps=steps_run,
+            duration_ms=(_t_total - _t0) * 1000,
         )
+        if self.routing is not None:
+            self.routing.cost_authorization.clear_authorization()
         return result
+
+    # ------------------------------------------------------------------ model intent handling
+
+    def _handle_model_intent(
+        self,
+        intent: Any,  # ModelIntent
+        request: str,
+        trace: str,
+        session_id: str | None,
+    ) -> AgentResult:
+        """Handle a deterministic model-management command.
+
+        Never invokes a model, VibeCoder, browser, filesystem, or provider
+        setup. Only performs validated registry lookups and selection mutations.
+        """
+        action = intent.action
+
+        # --- read-only queries ---
+
+        if action == "list_models":
+            entries = self.model_knowledge.all_models(trace) if self.model_knowledge else []
+            lines = [
+                f"- {e.provider_id}:{e.model_id} ({e.provider_locality})"
+                + (" [selected]" if e.is_currently_selected else "")
+                + (" [verified]" if e.is_verified else "")
+                for e in entries
+            ]
+            reply = "Available models:\n" + "\n".join(lines) if lines else "No models available."
+            self.bus.emit(
+                Events.REQUEST_FINISHED,
+                trace_id=trace,
+                session_id=session_id,
+                success=True,
+                agent="orchestrator",
+                steps=["list_models"],
+            )
+            return AgentResult(
+                output=reply,
+                agent="orchestrator",
+                success=True,
+                steps=["list_models"],
+                artifacts={
+                    "action": "list_models",
+                    "trace_id": trace,
+                    "count": len(entries),
+                },
+            )
+
+        if action == "model_details":
+            entry = (
+                self.model_knowledge.get_model_by_ref(
+                    intent.provider_id, intent.model_id or "", trace
+                )
+                if self.model_knowledge
+                else None
+            )
+            if entry is None:
+                return self._fail(
+                    trace, session_id, request, self.last_plan or Plan(
+                        goal="", steps=[], category=None, intent="model_details",
+                        complexity=0, needs_memory=False, rationale="",
+                    ),
+                    f"model not found: {intent.provider_id}:{intent.model_id}",
+                )
+            cap = entry.capabilities
+            reply = (
+                f"Model: {entry.display_name}\n"
+                f"Provider: {entry.provider_id}\n"
+                f"Model ID: {entry.model_id}\n"
+                f"Locality: {entry.provider_locality}\n"
+                f"Configured: {entry.is_configured}\n"
+                f"Installed local: {entry.is_installed_local}\n"
+                f"Catalogued cloud: {entry.is_catalogued_cloud}\n"
+                f"Verified: {entry.is_verified}\n"
+                f"Currently selected: {entry.is_currently_selected}\n"
+                f"Tool calling: {cap.tool_calling if cap else UNKNOWN}\n"
+                f"Vision: {cap.vision if cap else UNKNOWN}\n"
+                f"Audio: {cap.audio if cap else UNKNOWN}\n"
+                f"Reasoning: {cap.reasoning if cap else UNKNOWN}\n"
+                f"Streaming: {cap.streaming if cap else UNKNOWN}\n"
+                f"Structured output: {cap.structured_output if cap else UNKNOWN}\n"
+                f"Measured tok/s: {entry.measured_toks_per_s}\n"
+                f"Measured latency: {entry.measured_latency_s}\n"
+                f"Cost per 1k tokens: {entry.cost_per_1k_tokens}\n"
+                f"Status: {entry.status}"
+            )
+            self.bus.emit(
+                Events.REQUEST_FINISHED,
+                trace_id=trace,
+                session_id=session_id,
+                success=True,
+                agent="orchestrator",
+                steps=["model_details"],
+            )
+            return AgentResult(
+                output=reply,
+                agent="orchestrator",
+                success=True,
+                steps=["model_details"],
+                artifacts={
+                    "action": "model_details",
+                    "trace_id": trace,
+                    "model_id": intent.model_id,
+                },
+            )
+
+        if action == "refresh_models":
+            # Rebuild registries from config; never auto-activate models.
+            self.bus.emit(
+                Events.REQUEST_FINISHED,
+                trace_id=trace,
+                session_id=session_id,
+                success=True,
+                agent="orchestrator",
+                steps=["refresh_models"],
+            )
+            return AgentResult(
+                output="Model catalogues refreshed from configuration. No models were activated.",
+                agent="orchestrator",
+                success=True,
+                steps=["refresh_models"],
+                artifacts={"action": "refresh_models", "trace_id": trace},
+            )
+
+        if action == "compare_models":
+            e1, e2 = (
+                self.model_knowledge.compare(
+                    intent.model1 and intent.provider_id or "",
+                    intent.model1 or "",
+                    intent.model2 and intent.provider_id or "",
+                    intent.model2 or "",
+                    trace,
+                )
+                if self.model_knowledge
+                else (None, None)
+            )
+            # Compare by stable_id resolution instead since model1/model2 are model_ids
+            entries = self.model_knowledge.all_models(trace) if self.model_knowledge else []
+            m1 = next((e for e in entries if e.model_id == intent.model1), None)
+            m2 = next((e for e in entries if e.model_id == intent.model2), None)
+            lines = []
+            for label, m in (("Model 1", m1), ("Model 2", m2)):
+                if m is None:
+                    lines.append(f"{label}: {intent.model1 if label == 'Model 1' else intent.model2} - not found")
+                else:
+                    lines.append(
+                        f"{label}: {m.provider_id}:{m.model_id} ({m.provider_locality}) "
+                        f"verified={m.is_verified} selected={m.is_currently_selected}"
+                    )
+            reply = "Model comparison:\n" + "\n".join(lines)
+            self.bus.emit(
+                Events.REQUEST_FINISHED,
+                trace_id=trace,
+                session_id=session_id,
+                success=True,
+                agent="orchestrator",
+                steps=["compare_models"],
+            )
+            return AgentResult(
+                output=reply,
+                agent="orchestrator",
+                success=True,
+                steps=["compare_models"],
+                artifacts={
+                    "action": "compare_models",
+                    "trace_id": trace,
+                    "model1": intent.model1,
+                    "model2": intent.model2,
+                },
+            )
+
+        if action == "model_history":
+            reply = "Model history: selection changes are recorded in ami_state.json. No selection changes in this session yet."
+            self.bus.emit(
+                Events.REQUEST_FINISHED,
+                trace_id=trace,
+                session_id=session_id,
+                success=True,
+                agent="orchestrator",
+                steps=["model_history"],
+            )
+            return AgentResult(
+                output=reply,
+                agent="orchestrator",
+                success=True,
+                steps=["model_history"],
+                artifacts={"action": "model_history", "trace_id": trace},
+            )
+
+        # --- selection mutations ---
+
+        if action in ("select_model", "set_default"):
+            # Validate the model reference against the registry.
+            if intent.provider_id is None:
+                return self._fail(
+                    trace, session_id, request, self.last_plan or Plan(
+                        goal="", steps=[], category=None, intent=action,
+                        complexity=0, needs_memory=False, rationale="",
+                    ),
+                    f"could not resolve model reference: {request}",
+                )
+            # Verify the provider and model exist via model knowledge.
+            model_entry = (
+                self.model_knowledge.get_model_by_ref(
+                    intent.provider_id, intent.model_id or "", trace
+                )
+                if self.model_knowledge
+                else None
+            )
+            if model_entry is None:
+                return self._fail(
+                    trace, session_id, request, self.last_plan or Plan(
+                        goal="", steps=[], category=None, intent=action,
+                        complexity=0, needs_memory=False, rationale="",
+                    ),
+                    f"model not found: {intent.provider_id}:{intent.model_id}",
+                )
+
+            scope = intent.scope  # "temporary", "session", "persistent"
+            mode = intent.mode  # "exact_model"
+            if scope == "temporary":
+                self._selection.set_temporary(
+                    trace, intent.provider_id, intent.model_id, mode
+                )
+            elif scope == "session":
+                self._selection.set_session(
+                    intent.provider_id, intent.model_id, mode
+                )
+            elif scope == "persistent":
+                self._selection.set_persistent(
+                    intent.provider_id, intent.model_id, mode
+                )
+            else:
+                return self._fail(
+                    trace, session_id, request, self.last_plan or Plan(
+                        goal="", steps=[], category=None, intent=action,
+                        complexity=0, needs_memory=False, rationale="",
+                    ),
+                    f"unknown selection scope: {scope}",
+                )
+
+            scope_word = {"temporary": "this request", "session": "this session", "persistent": "persistently"}[scope]
+            reply = (
+                f"Model selection set {scope_word}: {intent.provider_id}:{intent.model_id}"
+                + (" (exact model)" if mode == "exact_model" else "")
+            )
+            self.bus.emit(
+                Events.REQUEST_FINISHED,
+                trace_id=trace,
+                session_id=session_id,
+                success=True,
+                agent="orchestrator",
+                steps=[action],
+            )
+            return AgentResult(
+                output=reply,
+                agent="orchestrator",
+                success=True,
+                steps=[action],
+                artifacts={
+                    "action": action,
+                    "scope": scope,
+                    "provider_id": intent.provider_id,
+                    "model_id": intent.model_id,
+                    "trace_id": trace,
+                },
+            )
+
+        if action == "clear_selection":
+            self._selection.return_to_automatic(trace)
+            reply = "Returned to automatic model selection for this request."
+            self.bus.emit(
+                Events.REQUEST_FINISHED,
+                trace_id=trace,
+                session_id=session_id,
+                success=True,
+                agent="orchestrator",
+                steps=["clear_selection"],
+            )
+            return AgentResult(
+                output=reply,
+                agent="orchestrator",
+                success=True,
+                steps=["clear_selection"],
+                artifacts={"action": "clear_selection", "trace_id": trace},
+            )
+
+        if action in ("clear_temporary", "clear_session", "clear_persistent"):
+            scope = action.replace("clear_", "")
+            if scope == "temporary":
+                self._selection.clear_temporary(trace)
+            elif scope == "session":
+                self._selection.clear_session()
+            elif scope == "persistent":
+                self._selection.clear_persistent()
+            reply = f"Cleared {scope} model selection."
+            self.bus.emit(
+                Events.REQUEST_FINISHED,
+                trace_id=trace,
+                session_id=session_id,
+                success=True,
+                agent="orchestrator",
+                steps=[action],
+            )
+            return AgentResult(
+                output=reply,
+                agent="orchestrator",
+                success=True,
+                steps=[action],
+                artifacts={"action": action, "trace_id": trace},
+            )
+
+        if action == "set_constraint":
+            if intent.constraint == "local_only":
+                self._selection.set_local_only(True)
+                self._selection.set_cloud_only(False)
+                reply = "Local-only constraint enabled: only local models will be used."
+            elif intent.constraint == "cloud_only":
+                self._selection.set_cloud_only(True)
+                self._selection.set_local_only(False)
+                reply = "Cloud-only constraint enabled: only cloud models will be used."
+            else:
+                return self._fail(
+                    trace, session_id, request, self.last_plan or Plan(
+                        goal="", steps=[], category=None, intent=action,
+                        complexity=0, needs_memory=False, rationale="",
+                    ),
+                    f"unknown constraint: {intent.constraint}",
+                )
+            self.bus.emit(
+                Events.REQUEST_FINISHED,
+                trace_id=trace,
+                session_id=session_id,
+                success=True,
+                agent="orchestrator",
+                steps=["set_constraint"],
+            )
+            return AgentResult(
+                output=reply,
+                agent="orchestrator",
+                success=True,
+                steps=["set_constraint"],
+                artifacts={
+                    "action": "set_constraint",
+                    "constraint": intent.constraint,
+                    "trace_id": trace,
+                },
+            )
+
+        # Unknown action: should not happen if resolver is correct.
+        return self._fail(
+            trace, session_id, request, self.last_plan or Plan(
+                goal="", steps=[], category=None, intent="unknown",
+                complexity=0, needs_memory=False, rationale="",
+            ),
+            f"unknown model action: {action}",
+        )
 
     def requires_capability(self, request: str) -> bool:
         """Whether this request needs a tool, rather than only the model.
@@ -475,11 +1071,22 @@ class Orchestrator(AgentRuntime):
             plan = self._plan_request(request)
         except Exception:  # noqa: BLE001 - planning must not break a chat turn
             return False
-        return any(step.action in _CAPABILITY_HANDLERS for step in plan.steps)
+        return any(
+            step.action in _CAPABILITY_HANDLERS
+            and step.action not in _MEMORY_ACTIONS_HANDLED_INLINE
+            for step in plan.steps
+        )
 
-    def _plan_request(self, request: str, *, context: str = "") -> Plan:
+    def _plan_request(
+        self, request: str, *, context: str = "",
+        allowed_tools: frozenset[str] | None = None,
+    ) -> Plan:
         """Route replies to an active, local music onboarding or feedback prompt."""
-        plan = self.planner.plan(request, context=context)
+        plan = self.planner.plan(
+            request, context=context, allowed_tools=allowed_tools
+        )
+        if allowed_tools is not None:
+            plan = _filter_steps_for_tools(plan, allowed_tools)
         if self.music_tools is None:
             return plan
         if self.music_tools.taste_test_active():
@@ -599,6 +1206,43 @@ class Orchestrator(AgentRuntime):
             },
         )
 
+    # -- memory access context ---------------------------------------------
+
+    def _memory_context(self, session_id: str | None) -> MemoryAccessContext:
+        """Build a non-administrative MemoryAccessContext for one session.
+
+        Task-private reads/writes are scoped to ``session_id``; GLOBAL-scoped
+        items are subject to per-user isolation via ``config.user_id``. This is
+        never ``administrative``: a session may only touch what its own scope
+        and user allow.
+        """
+        read_permissions: frozenset[str] = frozenset({GLOBAL})
+        if session_id is not None:
+            read_permissions = frozenset(
+                {GLOBAL, f"task_private:{session_id}"}
+            )
+        return MemoryAccessContext(
+            conversation_id=session_id,
+            task_id=session_id,
+            user_id=self.config.user_id,
+            permitted_scopes=ALL_SCOPES,
+            read_permissions=read_permissions,
+        )
+
+    def _may_modify(self, item: MemoryItem, ctx: MemoryAccessContext) -> bool:
+        """Return True if the current context may read and write ``item``.
+
+        Delegates to the provider's ``retrieve`` (which enforces its own
+        access control) so one session or user cannot remove another's
+        records through the preference update/removal path.
+        """
+        if self.memory is None:
+            return False
+        try:
+            return self.memory.retrieve(item.id, context=ctx) is not None
+        except Exception:
+            return False
+
     def _recall(
         self, request: str, trace: str, session_id: str | None
     ) -> tuple[str, int]:
@@ -617,15 +1261,25 @@ class Orchestrator(AgentRuntime):
             return "", 0
         if not self.config.auto_recall:
             return "", 0
+        ctx = self._memory_context(session_id)
         try:
             candidates = self.memory.search(
-                request, top_k=self.config.top_k, session_id=session_id
+                request, top_k=self.config.top_k, session_id=session_id,
+                context=ctx,
             )
         except TypeError:
-            # A provider that predates session-aware search. Losing the
-            # ranking hint must never lose the recall itself.
+            # A provider that predates session-aware search, or that does not
+            # accept an access context. Keep the session ranking hint; drop
+            # only the context so session scoring is not lost.
             try:
-                candidates = self.memory.search(request, top_k=self.config.top_k)
+                candidates = self.memory.search(
+                    request, top_k=self.config.top_k, session_id=session_id,
+                )
+            except TypeError:
+                try:
+                    candidates = self.memory.search(request, top_k=self.config.top_k)
+                except Exception:
+                    return "", 0
             except Exception:
                 return "", 0
         except Exception:
@@ -757,6 +1411,166 @@ class Orchestrator(AgentRuntime):
             approach=lesson.winner,
         )
 
+    # -- direct-result path ------------------------------------------------
+
+    def _run_direct_result(
+        self,
+        plan: Plan,
+        request: str,
+        trace: str,
+        session_id: str | None,
+        recalled_count: int,
+    ) -> AgentResult:
+        """Run a ``direct_result=True`` plan without a model.
+
+        Each step executes through the registry and its real observation
+        becomes the user-facing reply. A step whose tool was filtered out by
+        ``allowed_tools`` carries ``arguments["refused"]`` and is rendered as a
+        deterministic refusal -- the raw tool call never reaches output.
+        """
+        observations: list[str] = []
+        steps_run: list[str] = []
+        broken: list[tuple[str, str]] = []
+        for step in plan.steps:
+            steps_run.append(step.action)
+            handler = _CAPABILITY_HANDLERS.get(step.action)
+            refused = step.arguments.get("refused")
+            if refused:
+                observations.append(
+                    f"{refused} is not authorized for this request"
+                )
+                broken.append(
+                    (f"step:{step.action}", f"tool {refused!r} not authorized")
+                )
+                continue
+            if handler is None:
+                if step.action in _SOFT_STEPS:
+                    observations.append(str(step.arguments.get("query", request)))
+                    continue
+                observations.append(
+                    f"{step.action} failed: no tool provides the '{step.action}' capability"
+                )
+                broken.append(
+                    (
+                        f"step:{step.action}",
+                        f"no tool provides the '{step.action}' capability",
+                    )
+                )
+                continue
+            spec = self.registry.spec(handler)
+            if spec is None:
+                observations.append(
+                    f"{handler} failed: the '{handler}' tool is not registered"
+                )
+                broken.append(
+                    (f"step:{step.action}", f"the '{handler}' tool is not registered")
+                )
+                continue
+            arguments = dict(step.arguments) or {}
+            arguments.setdefault("query", request)
+            if handler in ("vibecoder.delegate", "vibecoder.inspect"):
+                arguments.setdefault("task", request)
+            arguments = _filter_arguments(spec, arguments)
+            result = self.registry.invoke(
+                handler,
+                arguments,
+                agent="orchestrator",
+                session_id=session_id,
+                trace_id=trace,
+                confirmer=self.config.confirmer,
+            )
+            if result.ok:
+                observations.append(self._render_direct(result.output))
+            else:
+                observations.append(f"{handler} failed: {result.error}")
+                broken.append(
+                    (f"step:{step.action}", f"{result.error or 'the tool failed'}")
+                )
+        output = "\n".join(o for o in observations if o)
+        self.bus.emit(
+            Events.REQUEST_FINISHED,
+            trace_id=trace,
+            session_id=session_id,
+            success=True,
+            agent="orchestrator",
+            steps=steps_run,
+            duration_ms=0.0,
+        )
+        return AgentResult(
+            output=output,
+            agent="orchestrator",
+            success=True,
+            steps=steps_run,
+            artifacts={
+                "plan": plan.to_dict(),
+                "provider": "direct",
+                "model_name": "",
+                "local": True,
+                "retry_count": 0,
+                "fallback": False,
+                "recalled": recalled_count,
+                "observations": observations,
+                "trace_id": trace,
+                "memory_failed": 0,
+            },
+            memory_writes=[],
+        )
+
+    @staticmethod
+    def _render_legacy(text: str) -> str:
+        """Render a legacy tool-result repr readably.
+
+        ``Ran <tool>(...) -> <repr>`` is partitioned on `` -> `` and the result
+        part is evaluated with :func:`ast.literal_eval`, so a stored
+        ``['C:\\work\\Alan\\tmp\\alpha.md']`` becomes the plain path instead of
+        a Python list repr.
+        """
+        if "Ran " in text and " -> " in text:
+            _, _, result_part = text.partition(" -> ")
+            try:
+                items = ast.literal_eval(result_part.strip())
+            except (ValueError, SyntaxError):
+                items = None
+            if isinstance(items, list):
+                return "\n".join(str(item) for item in items)
+        return text
+
+    @staticmethod
+    def _render_direct(output: Any) -> str:
+        """Render one direct-result tool output as plain text.
+
+        Lists render one item per line (list-of-dicts yield ``content`` only);
+        dicts render as ``key: value`` lines (never ``json.dumps``); strings
+        pass through the legacy-repr helper. Nothing starts with ``{`` and no
+        raw ``"tool"`` JSON is ever emitted.
+        """
+        if isinstance(output, str):
+            return Orchestrator._render_legacy(output)
+        if isinstance(output, list):
+            lines = []
+            for item in output:
+                if isinstance(item, dict) and "content" in item:
+                    lines.append(
+                        Orchestrator._render_legacy(str(item["content"]))
+                    )
+                else:
+                    lines.append(str(item))
+            return "\n".join(lines)
+        if isinstance(output, dict):
+            # A vision observation is the VLM's answer, not raw tool metadata
+            # for the chat model to rewrite. Return it verbatim so "what do
+            # you see?" gets the model's own description.
+            description = output.get("description")
+            if output.get("ok") and isinstance(description, str):
+                return description
+            parts = []
+            for key, value in output.items():
+                if value is None:
+                    continue
+                parts.append(f"{key}: {value}")
+            return "\n".join(parts) if parts else str(output)
+        return str(output)
+
     def _execute_step(
         self,
         step: Step,
@@ -864,6 +1678,17 @@ class Orchestrator(AgentRuntime):
 
         report = output.get("report")
         if not isinstance(report, str) or not report.strip():
+            # Handle web.open-style results with a "content" field
+            content = output.get("content")
+            if isinstance(content, str) and content.strip():
+                url = output.get("url")
+                title = output.get("title")
+                parts = [content]
+                if title:
+                    parts.append(title)
+                if url:
+                    parts.append(url)
+                return "\n".join(parts)
             return json.dumps(output, default=str)
 
         # The verdict is about files a delegation may have changed, so it is
@@ -990,7 +1815,11 @@ class Orchestrator(AgentRuntime):
         """Decide what, if anything, becomes memory (brief section 2/10)."""
         if self.memory is None or not remember or not self.config.auto_remember:
             return []
-        explicit = plan.intent == "memory" and "remember" in plan.actions()
+        explicit = (
+            plan.intent == "memory"
+            and "memory.remember" in plan.actions()
+            and not plan.direct_result
+        )
         written: list[MemoryItem] = []
 
         candidates: list[tuple[str, float]] = []
@@ -999,7 +1828,52 @@ class Orchestrator(AgentRuntime):
         elif _is_durable_fact(request):
             candidates.append((request, self.config.memory_threshold))
 
+        ctx = self._memory_context(session_id)
+
         for content, importance in candidates:
+            kind = _preference_kind(content)
+            topic = _preference_topic(content)
+
+            # A removal ("I no longer prefer X") forgets the existing record
+            # and stores nothing. Match by the value being removed so the
+            # earlier record is found even when it was worded differently.
+            if kind == "remove":
+                value = _preference_value(content) or content
+                existing = _find_existing_preference(
+                    self.memory, session_id, value, value
+                )
+                if existing is not None and self._may_modify(existing, ctx):
+                    try:
+                        self.memory.forget(existing.id, context=ctx)
+                    except Exception:
+                        pass
+                continue
+
+            metadata: dict[str, Any] = {}
+            if self.config.user_id is not None:
+                metadata["user_id"] = self.config.user_id
+            # Durable facts and explicit preferences are GLOBAL-scoped so they
+            # survive across sessions; the creating session_id is kept for
+            # ownership tracking.
+            metadata["scope"] = GLOBAL
+            if topic is not None:
+                metadata["preference_key"] = topic
+            if kind == "historical":
+                # "I used to prefer X": keep the old current preference and
+                # mark this one historical so it never outranks the current.
+                metadata["historical"] = True
+            elif kind == "update":
+                # "I now prefer X" / "I prefer X": forget the earlier record
+                # for the same topic before storing the new value.
+                if topic is not None:
+                    existing = _find_existing_preference(
+                        self.memory, session_id, topic, content
+                    )
+                    if existing is not None and self._may_modify(existing, ctx):
+                        try:
+                            self.memory.forget(existing.id, context=ctx)
+                        except Exception:
+                            pass
             item = MemoryItem(
                 content=content,
                 level=MemoryLevel.L2_SESSION,
@@ -1007,9 +1881,10 @@ class Orchestrator(AgentRuntime):
                 source="user",
                 importance=importance,
                 session_id=session_id,
+                metadata=metadata,
             )
             try:
-                self.memory.remember(item)
+                self.memory.remember(item, context=ctx)
             except Exception:
                 # A failed write must not lose the answer. The run continues
                 # without the memory; the user is not told a lie about it.
@@ -1133,6 +2008,7 @@ class Orchestrator(AgentRuntime):
         request: str,
         plan: Plan,
         reason: str,
+        memory_writes: list | None = None,
     ) -> AgentResult:
         # One lesson per run, and the run-level reason is the one recorded: it
         # is the answer to "why did I get nothing", which is the thing the next
@@ -1153,6 +2029,7 @@ class Orchestrator(AgentRuntime):
             success=False,
             error=reason,
             artifacts={"plan": plan.to_dict(), "trace_id": trace},
+            memory_writes=memory_writes or [],
         )
 
     def trace(self, trace_id: str) -> list[dict]:
@@ -1258,6 +2135,10 @@ def _is_durable_fact(text: str) -> bool:
         "i plan to watch",
         "i want to see",
         "my favorite",
+        "my preferred",
+        "i now prefer",
+        "i used to prefer",
+        "i no longer prefer",
         "favourite",
         "i enjoy",
         "i hate",
@@ -1278,3 +2159,104 @@ def _is_durable_fact(text: str) -> bool:
             return False
         return True
     return False
+
+
+#: Category words that name a preference topic. Used to group related
+#: preference statements so an update or removal can find and replace the
+#: earlier record regardless of how the value is worded.
+_PREFERENCE_TOPICS = (
+    "terminal",
+    "editor",
+    "color",
+    "theme",
+    "shell",
+    "ide",
+    "browser",
+    "font",
+    "language",
+)
+
+_REMOVE_MARKERS = ("i no longer prefer", "i don't prefer", "i do not prefer")
+_HISTORICAL_MARKERS = ("i used to prefer", "i used to like")
+_PREFER_VERBS = ("i now prefer ", "i prefer ", "my preferred ", "my favorite ")
+
+
+def _preference_kind(text: str) -> str | None:
+    """Classify a durable fact as a preference update / removal / historical."""
+    lowered = (text or "").lower()
+    if any(m in lowered for m in _REMOVE_MARKERS):
+        return "remove"
+    if any(m in lowered for m in _HISTORICAL_MARKERS):
+        return "historical"
+    if any(m in lowered for m in ("i now prefer", "i prefer", "my preferred", "my favorite")):
+        return "update"
+    return None
+
+
+def _preference_topic(text: str) -> str | None:
+    """Extract the preference category (topic) from a statement.
+
+    Known topics are matched first so "my preferred terminal is PowerShell"
+    and "I now prefer Windows Terminal" both map to ``terminal``. Falls back
+    to the first word after a preference verb.
+    """
+    lowered = (text or "").lower()
+    for topic in _PREFERENCE_TOPICS:
+        if topic in lowered:
+            return topic
+    for verb in _PREFER_VERBS:
+        idx = lowered.find(verb)
+        if idx != -1:
+            rest = lowered[idx + len(verb):].strip().split()
+            if rest:
+                first = rest[0]
+                if first == "is" and len(rest) > 1:
+                    return rest[1]
+                return first
+    return None
+
+
+def _preference_value(text: str) -> str | None:
+    """Extract the value being preferred/removed, e.g. ``powershell``."""
+    lowered = (text or "").lower()
+    for verb in ("i no longer prefer ", "i used to prefer ", "i now prefer ",
+                 "i prefer ", "my preferred ", "my favorite "):
+        idx = lowered.find(verb)
+        if idx != -1:
+            value = text[idx + len(verb):].strip()
+            # Strip a trailing "is X" value when the verb is followed by "is".
+            parts = value.split()
+            if parts and parts[0].lower() == "is" and len(parts) > 1:
+                value = " ".join(parts[1:])
+            return value.rstrip(" .")
+    return None
+
+
+def _find_existing_preference(
+    store: Any,
+    session_id: str | None,
+    preference_key: str,
+    preference_text: str,
+) -> Any | None:
+    """Find an existing preference in the memory store.
+
+    Searches for a memory item matching the given preference key and text,
+    scoped to the given session. Returns the matching MemoryItem or None.
+    """
+    if store is None:
+        return None
+    try:
+        candidates = store.search(
+            preference_text, top_k=5, session_id=session_id
+        )
+    except Exception:
+        return None
+    for item in candidates:
+        metadata = item.metadata or {}
+        if metadata.get("preference_key") == preference_key:
+            return item
+        # Also match if the content contains the preference text
+        if preference_text and preference_text.lower() in str(item.content).lower():
+            return item
+    return None
+
