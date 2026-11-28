@@ -24,6 +24,7 @@ $script:AlanPolls = 0
 $script:AlanExitAfter = 2
 $script:AudioReady = $true
 $script:PiperReady = $true
+$script:PiperModel = 'en_US-lessac-high'
 $script:AudioTokenPresent = $true
 $script:Scenario = $Scenario
 
@@ -96,9 +97,14 @@ if ($Scenario -eq 'decision') {
     $audioRestart = Get-AlanAudioReuseDecision -Identity $audio -TokenPresent $false -Root $root
     $audioUnrelated = Get-AlanAudioReuseDecision -Identity $unrelated -TokenPresent $true -Root $root
 
+    $staleReadyState = [pscustomobject]@{
+        Model       = 'en_US-ryan-medium'
+        ModelLoaded = $true
+    }
     $ttsNone = Get-AlanTtsReuseDecision -Identity $null -Root $root
     $ttsReuse = Get-AlanTtsReuseDecision -Identity $piper -Root $root
     $ttsReuseOmniVoice = Get-AlanTtsReuseDecision -Identity $omnivoice -Root $root
+    $ttsStaleVoice = Get-AlanTtsReuseDecision -Identity $piper -ReadyState $staleReadyState -Root $root
     $ttsUnrelated = Get-AlanTtsReuseDecision -Identity $unrelated -Root $root
 
     $reusedPid = Test-AlanProcessIdentityMatch -Expected $audio `
@@ -119,6 +125,7 @@ if ($Scenario -eq 'decision') {
         tts_none        = $ttsNone
         tts_reuse       = $ttsReuse
         tts_reuse_omnivoice = $ttsReuseOmniVoice
+        tts_stale_voice = $ttsStaleVoice
         tts_unrelated   = $ttsUnrelated
         reused_pid      = $reusedPid
         same_identity   = $sameIdentity
@@ -169,6 +176,16 @@ function Test-AlanAudioReady {
     param([int]$Port, [int]$TimeoutSeconds, [string]$Root = '')
     $script:Calls.Add('ready:audio:' + $script:AudioReady)
     return $script:AudioReady
+}
+
+function Get-AlanPiperReadyState {
+    param([int]$Port, [int]$TimeoutSeconds)
+    $script:Calls.Add('ready-state:piper:' + $script:PiperModel)
+    if (-not $script:PiperReady) { return $null }
+    return [pscustomobject]@{
+        Model       = $script:PiperModel
+        ModelLoaded = $true
+    }
 }
 
 function Test-AlanPiperReady {
@@ -307,6 +324,11 @@ switch ($Scenario) {
     'reuse-omnivoice' {
         $script:PortState[8183] = Get-FakeAudioIdentity
         $script:PortState[8182] = Get-FakeOmniVoiceIdentity
+    }
+    'stale-voice' {
+        $script:PortState[8183] = Get-FakeAudioIdentity
+        $script:PortState[8182] = Get-FakePiperIdentity
+        $script:PiperModel = 'en_US-ryan-medium'
     }
     'stale-audio' {
         $script:PortState[8183] = Get-FakeAudioIdentity

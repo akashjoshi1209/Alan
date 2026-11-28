@@ -24,6 +24,15 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
+# Piper voice chosen for live talkback: the high-quality Lessac model sounds
+# markedly less flat than ryan-medium while still synthesising in ~0.5s here.
+# The launcher owns this choice so both a fresh start and a relaunch after a
+# voice change end up on the same voice.
+$script:AlanTtsVoice = 'en_US-lessac-high'
+$script:AlanTtsLengthScale = '1.0'
+$script:AlanTtsNoiseScale = '0.667'
+$script:AlanTtsNoiseWidth = '0.8'
+
 function Get-AlanLauncherRoot {
     if ($PSScriptRoot) { return (Split-Path -Parent $PSScriptRoot) }
     return (Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path))
@@ -410,10 +419,20 @@ function Get-AlanAudioReuseDecision {
 function Get-AlanTtsReuseDecision {
     param(
         [AllowNull()][object]$Identity,
+        [AllowNull()][object]$ReadyState = $null,
         [string]$Root = (Get-AlanLauncherRoot)
     )
     if ($null -eq $Identity) { return 'start' }
-    if (Test-AlanPiperEngineIdentity -Identity $Identity -Root $Root) { return 'reuse' }
+    if (Test-AlanPiperEngineIdentity -Identity $Identity -Root $Root) {
+        # A verified Piper process is reusable only while it serves the voice
+        # this launcher starts. Otherwise a shortcut relaunch keeps the old,
+        # disliked voice and no restart ever picks up the replacement.
+        $model = if ($null -eq $ReadyState) { '' } else { [string]$ReadyState.Model }
+        if (-not [string]::IsNullOrWhiteSpace($model) -and $model -ne $script:AlanTtsVoice) {
+            return 'restart'
+        }
+        return 'reuse'
+    }
     if (Test-AlanOmniVoiceIdentity -Identity $Identity -Root $Root) { return 'restart' }
     return 'unrelated'
 }
@@ -550,7 +569,7 @@ function Test-AlanAudioReady {
     return $false
 }
 
-function Test-AlanPiperReady {
+function Get-AlanPiperReadyState {
     param(
         [Parameter(Mandatory = $true)][int]$Port,
         [Parameter(Mandatory = $true)][int]$TimeoutSeconds
@@ -559,15 +578,27 @@ function Test-AlanPiperReady {
     while ((Get-Date) -lt $deadline -and -not (Test-AlanCancelRequested)) {
         try {
             $response = Invoke-RestMethod -Uri ("http://127.0.0.1:{0}/ready" -f $Port) -TimeoutSec 3
-            if ($response.status -eq 'ok' -and $response.model_loaded -eq $true) {
-                return $true
+            if ($response.status -eq 'ok') {
+                return [pscustomobject]@{
+                    Model       = [string]$response.model
+                    ModelLoaded = [bool]$response.model_loaded
+                }
             }
         } catch {
             # Not listening yet, or the model is still loading. Retry.
         }
         Start-Sleep -Milliseconds 250
     }
-    return $false
+    return $null
+}
+
+function Test-AlanPiperReady {
+    param(
+        [Parameter(Mandatory = $true)][int]$Port,
+        [Parameter(Mandatory = $true)][int]$TimeoutSeconds
+    )
+    $state = Get-AlanPiperReadyState -Port $Port -TimeoutSeconds $TimeoutSeconds
+    return ($null -ne $state -and $state.ModelLoaded)
 }
 
 function Start-AlanAudioService {
@@ -607,7 +638,7 @@ function Start-AlanPiperService {
     )
     $python = Join-Path $Root 'env\tts\python\python.exe'
     $scriptPath = Join-Path $Root 'src\tts_server_piper.py'
-    $model = Join-Path $Root 'data\tts\piper\en_US-ryan-medium.onnx'
+    $model = Join-Path $Root ('data\tts\piper\{0}.onnx' -f $script:AlanTtsVoice)
     if (-not (Test-Path -LiteralPath $python)) { throw "Piper interpreter not found: $python" }
     if (-not (Test-Path -LiteralPath $scriptPath)) { throw "Piper server not found: $scriptPath" }
     if (-not (Test-Path -LiteralPath $model)) { throw "Piper model not found: $model" }
@@ -620,10 +651,13 @@ function Start-AlanPiperService {
 
     $old = @{}
     $values = @{
-        TTS_HOST      = '127.0.0.1'
-        TTS_PORT      = [string]$Port
-        TTS_VOICE     = 'en_US-ryan-medium'
-        TTS_VOICES_DIR = (Join-Path $Root 'data\tts\piper')
+        TTS_HOST         = '127.0.0.1'
+        TTS_PORT         = [string]$Port
+        TTS_VOICE        = $script:AlanTtsVoice
+        TTS_VOICES_DIR   = (Join-Path $Root 'data\tts\piper')
+        TTS_LENGTH_SCALE = $script:AlanTtsLengthScale
+        TTS_NOISE_SCALE  = $script:AlanTtsNoiseScale
+        TTS_NOISE_W_SCALE = $script:AlanTtsNoiseWidth
     }
     try {
         foreach ($key in $values.Keys) {
@@ -787,13 +821,15 @@ function Stop-AlanStaleTtsService {
         [string]$Root = (Get-AlanLauncherRoot)
     )
     # Same rule as the audio sidecar: recheck identity, and stop only the exact
-    # verified OmniVoice process that is too slow to be usable on this box.
+    # verified Alan TTS process that is being replaced (slow OmniVoice or a
+    # Piper instance still holding the previous voice).
     $current = Get-AlanServiceIdentityForPort -Port $Port -Root $Root
     if (-not (Test-AlanProcessIdentityMatch -Expected $Identity -Actual $current)) {
         throw 'stale TTS sidecar identity changed before replacement'
     }
-    if (-not (Test-AlanOmniVoiceIdentity -Identity $current -Root $Root)) {
-        throw 'refusing to replace TTS port owner that is no longer the verified OmniVoice sidecar'
+    if (-not (Test-AlanOmniVoiceIdentity -Identity $current -Root $Root) -and
+        -not (Test-AlanPiperEngineIdentity -Identity $current -Root $Root)) {
+        throw 'refusing to replace TTS port owner that is no longer a verified Alan sidecar'
     }
     $record = New-AlanManagedRecord -Kind 'piper-stale' -CleanupOrder 2 -Process $null -Identity $current
     Stop-AlanManagedProcess -Record $record -Root $Root
@@ -953,9 +989,18 @@ function Invoke-AlanDesktopLauncher {
             Write-AlanLauncherLog -Message ("reusing audio pid={0}" -f $audioIdentity.ProcessId) -Root $root
         }
 
-        $ttsDecision = Get-AlanTtsReuseDecision -Identity $piperIdentity -Root $root
+        $piperReadyState = $null
+        if ($null -ne $piperIdentity -and (Test-AlanPiperEngineIdentity -Identity $piperIdentity -Root $root)) {
+            # Short probe: enough to learn the current voice, not enough to
+            # compete with the full readiness wait after a fresh start.
+            $piperReadyState = Get-AlanPiperReadyState -Port $PiperPort -TimeoutSeconds 5
+        }
+        $ttsDecision = Get-AlanTtsReuseDecision `
+            -Identity $piperIdentity `
+            -ReadyState $piperReadyState `
+            -Root $root
         if ($ttsDecision -eq 'restart') {
-            Write-AlanLauncherLog -Message ("replacing slow OmniVoice TTS pid={0} with Piper" -f $piperIdentity.ProcessId) -Root $root
+            Write-AlanLauncherLog -Message ("replacing unusable TTS pid={0} with Piper voice {1}" -f $piperIdentity.ProcessId, $script:AlanTtsVoice) -Root $root
             Stop-AlanStaleTtsService -Identity $piperIdentity -Port $PiperPort -Root $root
             $ttsDecision = 'start'
         }

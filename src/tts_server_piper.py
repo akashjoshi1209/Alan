@@ -48,7 +48,7 @@ Endpoints
 ---------
 ``GET /ready``
     ``{status, protocol_version, model, device, model_loaded, load_error,
-    dtype, max_chars}``. ``model`` is the voice name, e.g. ``en_US-ryan-medium``.
+    dtype, max_chars}``. ``model`` is the voice name, e.g. ``en_US-lessac-high``.
 
 ``POST /synthesize``
     JSON ``{text, length_scale?, speaker_id?}`` in; ``audio/wav`` bytes back.
@@ -58,10 +58,12 @@ Endpoints
 
 Environment
 -----------
-``TTS_VOICE``        voice name without extension. Default ``en_US-ryan-medium``.
+``TTS_VOICE``        voice name without extension. Default ``en_US-lessac-high``.
 ``TTS_VOICES_DIR``   directory holding ``<voice>.onnx`` (+ ``.onnx.json``).
                      Default ``<repo>\\data\\tts\\piper``.
 ``TTS_LENGTH_SCALE`` Piper phoneme length scale (< 1 faster, > 1 slower).
+``TTS_NOISE_SCALE``  phoneme variation; lower is steadier, higher livelier.
+``TTS_NOISE_W_SCALE`` word-timing variation; lower is more even.
 ``TTS_SPEAKER_ID``   speaker index for a multi-speaker voice.
 ``TTS_USE_CUDA``     ``1`` to load on CUDA when present (still CPU here).
 ``TTS_HOST``/``TTS_PORT``   bind address. Loopback, like every other sidecar.
@@ -89,15 +91,17 @@ HOST = os.environ.get("TTS_HOST", "127.0.0.1")
 PORT = int(os.environ.get("TTS_PORT", "8182"))
 #: A voice name, not a path: the file is resolved against VOICES_DIR so the
 #: serve script can name one and the operator can see which.
-VOICE_NAME = os.environ.get("TTS_VOICE", "en_US-ryan-medium")
+VOICE_NAME = os.environ.get("TTS_VOICE", "en_US-lessac-high")
 #: Where the voices live. Defaults to the repo's own data tree -- this file is
 #: ``<repo>\\src\\tts_server_piper.py``, so two parents up is the root. Data is
 #: git-ignored with the rest of the runtime tree: voices stay on this machine.
 VOICES_DIR = Path(os.environ.get("TTS_VOICES_DIR")
                   or Path(__file__).resolve().parent.parent / "data" / "tts" / "piper")
-#: Piper is not a diffusion model: one pass, no step count. The knob left is
-#: how long it draws each phoneme, which changes tempo, not quality.
+#: Piper is not a diffusion model: one pass, no step count. Length changes
+#: tempo; the noise scales shape how steady or lively the voice sounds.
 LENGTH_SCALE = os.environ.get("TTS_LENGTH_SCALE") or None
+NOISE_SCALE = os.environ.get("TTS_NOISE_SCALE") or None
+NOISE_W_SCALE = os.environ.get("TTS_NOISE_W_SCALE") or None
 SPEAKER_ID = os.environ.get("TTS_SPEAKER_ID") or None
 USE_CUDA = os.environ.get("TTS_USE_CUDA", "0").strip().lower() in ("1", "true", "yes", "on")
 
@@ -171,15 +175,26 @@ def load_model() -> bool:
             return False
 
 
-def _syn_config():
-    """Piper's synthesis config, or None to take its own defaults."""
-    if LENGTH_SCALE is None and SPEAKER_ID is None:
+def _syn_config(*, length_scale: float | None = None,
+                speaker_id: int | None = None):
+    """Piper's synthesis config, or None to take the voice file's defaults.
+
+    Request values win over the launcher's environment defaults. Keeping all
+    four knobs in one place matters: rebuilding a config in ``synthesize`` used
+    to drop the voice-shaping values and silently undo the tuning.
+    """
+    resolved_length = length_scale if length_scale is not None else LENGTH_SCALE
+    resolved_speaker = speaker_id if speaker_id is not None else SPEAKER_ID
+    if (resolved_length is None and resolved_speaker is None
+            and NOISE_SCALE is None and NOISE_W_SCALE is None):
         return None
     from piper import SynthesisConfig
 
     return SynthesisConfig(
-        speaker_id=int(SPEAKER_ID) if SPEAKER_ID is not None else None,
-        length_scale=float(LENGTH_SCALE) if LENGTH_SCALE is not None else None,
+        speaker_id=int(resolved_speaker) if resolved_speaker is not None else None,
+        length_scale=float(resolved_length) if resolved_length is not None else None,
+        noise_scale=float(NOISE_SCALE) if NOISE_SCALE is not None else None,
+        noise_w_scale=float(NOISE_W_SCALE) if NOISE_W_SCALE is not None else None,
     )
 
 
@@ -189,16 +204,7 @@ def synthesize(text: str, *, length_scale: float | None = None,
     if _VOICE is None and not load_model():
         raise RuntimeError(_LOAD_ERROR or "voice failed to load")
 
-    syn = _syn_config()
-    if length_scale is not None or speaker_id is not None:
-        from piper import SynthesisConfig
-
-        syn = SynthesisConfig(
-            speaker_id=int(speaker_id) if speaker_id is not None
-            else (syn.speaker_id if syn else None),
-            length_scale=float(length_scale) if length_scale is not None
-            else (syn.length_scale if syn else None),
-        )
+    syn = _syn_config(length_scale=length_scale, speaker_id=speaker_id)
 
     with _GEN_LOCK:
         started = time.perf_counter()

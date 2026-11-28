@@ -5,7 +5,8 @@
 # minutes per sentence on this CPU box; it remains available as an opt-in.
 param(
     [Parameter()][int]$Port = 8182,
-    [Parameter()][ValidateSet('Piper', 'OmniVoice')][string]$Engine = 'Piper'
+    [Parameter()][ValidateSet('Piper', 'OmniVoice')][string]$Engine = 'Piper',
+    [Parameter()][string]$Voice = 'en_US-lessac-high'
 )
 
 $ErrorActionPreference = "Continue"
@@ -56,8 +57,11 @@ $startInfo.CreateNoWindow = $true
 $env:TTS_PORT = $Port
 $env:TTS_HOST = "127.0.0.1"
 if ($Engine -eq 'Piper') {
-    $env:TTS_VOICE = "en_US-ryan-medium"
+    $env:TTS_VOICE = $Voice
     $env:TTS_VOICES_DIR = (Join-Path $alanHome "data\tts\piper")
+    $env:TTS_LENGTH_SCALE = "1.0"
+    $env:TTS_NOISE_SCALE = "0.667"
+    $env:TTS_NOISE_W_SCALE = "0.8"
 }
 
 $proc = [System.Diagnostics.Process]::Start($startInfo)

@@ -20,6 +20,7 @@ import json
 import sys
 import tempfile
 import threading
+import types
 import unittest
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -103,6 +104,40 @@ class VoicePathsTest(unittest.TestCase):
     def test_default_dir_is_the_repo_data_tree(self) -> None:
         # Two parents up from src\tts_server_piper.py is the repo root.
         self.assertEqual(piper.VOICES_DIR.parts[-3:], ("data", "tts", "piper"))
+
+
+class SynthesisConfigTest(unittest.TestCase):
+    """Launcher-set tuning must reach Piper rather than being written but ignored."""
+
+    def test_tuning_env_is_passed_to_piper(self) -> None:
+        captured: dict = {}
+
+        class FakeConfig:
+            def __init__(self, **kwargs):
+                captured.update(kwargs)
+
+        fake_piper = types.SimpleNamespace(SynthesisConfig=FakeConfig)
+        with mock.patch.dict(sys.modules, {"piper": fake_piper}), \
+             mock.patch.object(piper, "LENGTH_SCALE", "1.0"), \
+             mock.patch.object(piper, "SPEAKER_ID", None), \
+             mock.patch.object(piper, "NOISE_SCALE", "0.62"), \
+             mock.patch.object(piper, "NOISE_W_SCALE", "0.78"):
+            config = piper._syn_config()
+
+        self.assertIsInstance(config, FakeConfig)
+        self.assertEqual(captured, {
+            "speaker_id": None,
+            "length_scale": 1.0,
+            "noise_scale": 0.62,
+            "noise_w_scale": 0.78,
+        })
+
+    def test_no_tuning_uses_the_voice_file_defaults(self) -> None:
+        with mock.patch.object(piper, "LENGTH_SCALE", None), \
+             mock.patch.object(piper, "SPEAKER_ID", None), \
+             mock.patch.object(piper, "NOISE_SCALE", None), \
+             mock.patch.object(piper, "NOISE_W_SCALE", None):
+            self.assertIsNone(piper._syn_config())
 
 
 class ReadyTest(unittest.TestCase):

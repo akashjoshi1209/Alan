@@ -8,6 +8,7 @@ stopping any real process.
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -67,6 +68,7 @@ def test_decision_matrix_and_pid_reuse_guard() -> None:
     assert data["tts_none"] == "start"
     assert data["tts_reuse"] == "reuse"
     assert data["tts_reuse_omnivoice"] == "restart"
+    assert data["tts_stale_voice"] == "restart"
     assert data["tts_unrelated"] == "unrelated"
 
 
@@ -87,6 +89,12 @@ def test_decision_matrix_and_pid_reuse_guard() -> None:
         ),
         (
             "reuse-omnivoice",
+            True,
+            ["piper", "alan"],
+            ["piper-stale", "alan", "piper"],
+        ),
+        (
+            "stale-voice",
             True,
             ["piper", "alan"],
             ["piper-stale", "alan", "piper"],
@@ -183,14 +191,22 @@ def test_audio_serve_pins_alan_home_before_start() -> None:
     assert text.index(assignment) < text.index(start)
 
 
-def test_tts_serve_defaults_to_fast_piper_engine() -> None:
-    """The standalone sidecar launcher must not default back to slow OmniVoice."""
-    script = Path(__file__).parents[1] / "scripts" / "tts-serve.ps1"
-    text = script.read_text(encoding="utf-8")
+def test_tts_scripts_use_the_same_natural_piper_voice() -> None:
+    """Both launchers must choose the same high-quality, fast Piper voice."""
+    scripts = Path(__file__).parents[1] / "scripts"
+    serve = (scripts / "tts-serve.ps1").read_text(encoding="utf-8")
+    desktop = (scripts / "alan-desktop.ps1").read_text(encoding="utf-8")
 
-    assert "src\\tts_server_piper.py" in text
-    assert '$env:TTS_VOICE = "en_US-ryan-medium"' in text
-    assert '$env:TTS_VOICES_DIR = (Join-Path $alanHome "data\\tts\\piper")' in text
+    assert "src\\tts_server_piper.py" in serve
+    assert "[string]$Voice = 'en_US-lessac-high'" in serve
+    assert "$env:TTS_VOICE = $Voice" in serve
+    assert "'en_US-lessac-high'" in desktop
+    assert re.search(r"TTS_VOICE\s*=\s*\$script:AlanTtsVoice", desktop)
+    assert "[Environment]::SetEnvironmentVariable" in desktop
+    assert "TTS_NOISE_SCALE" in serve
+    assert "TTS_NOISE_SCALE" in desktop
+    assert "TTS_NOISE_W_SCALE" in serve
+    assert "TTS_NOISE_W_SCALE" in desktop
 
 
 def test_unrelated_owner_is_never_started_or_stopped() -> None:
