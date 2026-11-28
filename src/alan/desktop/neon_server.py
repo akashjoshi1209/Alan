@@ -832,6 +832,88 @@ def _voice_diagnostics_payload() -> dict:
     return payload
 
 
+def _active_speech_output():
+    """Return the adapter whose state the status endpoints should report.
+
+    The window binds the same adapter to both the module global and the
+    handler class attribute.  The module global is authoritative here because
+    headless mic tests replace it to control the speaking guard; falling back
+    to a stale class attribute would make those tests refuse every mic click.
+    Chat enqueue itself uses ``NeonHandler.speech_output`` directly, so status
+    must not invent a speaker from a test-only class-level mock.
+    """
+    return speech_output
+
+
+def _speech_is_playing() -> bool:
+    """Fail-closed speaking guard shared by mic and mic-test endpoints.
+
+    ``None`` means no Neon speech adapter is installed (headless tests), so it
+    is not treated as an active speaker.  A real adapter whose state cannot be
+    read is treated as speaking: it is safer to refuse a mic click than to
+    record Alan's own voice.
+    """
+    output = _active_speech_output()
+    if output is None:
+        return False
+    try:
+        return bool(output.is_playing())
+    except Exception:
+        return True
+
+
+def _tts_status_payload() -> dict:
+    """Truthful TTS state for the Neon UI, backed by the live adapter."""
+    payload = {
+        "ok": False,
+        "enabled": False,
+        "playable": False,
+        "speaking": False,
+        "queued": False,
+        "audible": False,
+        "note": "speech output unavailable",
+        "last_error": "",
+        "engine": "",
+        "sidecar_connected": False,
+        "playback_active": False,
+    }
+    output = _active_speech_output()
+    if output is None:
+        return payload
+
+    try:
+        health = output.health_check() or {}
+    except Exception as exc:  # noqa: BLE001 - status must never raise
+        health = {"ok": False, "note": f"TTS status failed: {exc}"}
+    payload.update({
+        "ok": bool(health.get("ok")),
+        "enabled": bool(health.get("enabled")),
+        "playable": bool(health.get("playable")),
+        "speaking": bool(
+            health.get("in_progress") or health.get("queue_size", 0)
+        ),
+        "queued": bool(health.get("queue_size", 0)),
+        "audible": bool(health.get("audible")),
+        "note": redact(str(health.get("note") or "")),
+        "last_error": redact(str(health.get("last_error") or "")),
+        "engine": str(health.get("engine") or ""),
+    })
+
+    if audio_engine is not None:
+        try:
+            payload["sidecar_connected"] = bool(
+                audio_engine.sidecar_connected()
+            )
+        except Exception:
+            payload["sidecar_connected"] = False
+        try:
+            playback = audio_engine.get_playback_status() or {}
+            payload["playback_active"] = bool(playback.get("playback_active"))
+        except Exception:
+            payload["playback_active"] = False
+    return payload
+
+
 def _voice_status_payload() -> dict:
     """Build /api/voice/status once for both GET and POST.
 
@@ -843,12 +925,16 @@ def _voice_status_payload() -> dict:
     """
     with _alan_lock:
         alan = NeonHandler.alan
+    tts = _tts_status_payload()
     status = {
         "ok": False,
-        "speaking": False,
+        "speaking": bool(tts["speaking"]),
         "can_start": False,
         "capturing": bool(voice_state["capturing"]),
         "error": "",
+        "tts": tts,
+        "tts_speaking": bool(tts["speaking"]),
+        "tts_degraded": not tts["ok"],
     }
     if alan is None:
         status["error"] = "Alan not initialized"
@@ -870,11 +956,9 @@ def _voice_status_payload() -> dict:
             status["can_start"] = True
     except Exception as e:
         status["error"] = redact(str(e))
-    try:
-        if speech_output is not None:
-            status["speaking"] = bool(speech_output.is_playing())
-    except Exception:
-        pass
+    speaking = _speech_is_playing()
+    status["speaking"] = speaking
+    status["tts_speaking"] = speaking
     return status
 
 
@@ -899,12 +983,7 @@ def _handle_voice_test_device(handler, data: dict) -> None:
         }, 409)
         return
 
-    speaking = False
-    try:
-        if speech_output is not None:
-            speaking = bool(speech_output.is_playing())
-    except Exception:
-        speaking = False
+    speaking = _speech_is_playing()
     if speaking:
         _send_json(handler, {
             "ok": False,
@@ -1399,6 +1478,10 @@ class NeonHandler(BaseHTTPRequestHandler):
             _send_json(self, _voice_status_payload())
             return
 
+        if path == "/api/tts/status":
+            _send_json(self, _tts_status_payload())
+            return
+
         if path == "/api/voice/diagnostics":
             # Read-only facts for the UI's diagnostics panel. No mic, no
             # sidecar launch, no listen() and no secrets leave this endpoint.
@@ -1868,6 +1951,30 @@ class NeonHandler(BaseHTTPRequestHandler):
                     result = {"ok": False, "error": redact(str(e))}
             out = json.dumps(result, default=str).encode("utf-8")
 
+        # ---- TTS: audible output control ----------------------------------
+
+        elif parsed.path == "/api/tts/status":
+            _send_json(self, _tts_status_payload())
+            return
+
+        elif parsed.path == "/api/tts/stop":
+            output = _active_speech_output()
+            if output is None:
+                _send_json(self, {
+                    "ok": False,
+                    "error": "speech output is not available",
+                })
+                return
+            try:
+                output.stop()
+                _send_json(self, {"ok": True, "status": _tts_status_payload()})
+            except Exception as exc:  # noqa: BLE001 - stop must report truth
+                _send_json(self, {
+                    "ok": False,
+                    "error": redact(f"{type(exc).__name__}: {exc}"),
+                })
+            return
+
         # ---- Talk mode: voice input --------------------------------------
 
         elif parsed.path == "/api/voice/status":
@@ -1998,12 +2105,7 @@ class NeonHandler(BaseHTTPRequestHandler):
 
             # Echo prevention: never open the mic while Alan is speaking.
             # Reject with HTTP 409 rather than interrupting TTS playback.
-            speaking = False
-            try:
-                if speech_output is not None:
-                    speaking = bool(speech_output.is_playing())
-            except Exception:
-                speaking = False  # fail closed: treat unknown as not speaking
+            speaking = _speech_is_playing()
 
             if speaking:
                 _listen_json(
@@ -2065,12 +2167,7 @@ class NeonHandler(BaseHTTPRequestHandler):
 
                 # Re-check speaking state after decay: TTS could have started
                 # between the first check and the decay wait.
-                speaking = False
-                try:
-                    if speech_output is not None:
-                        speaking = bool(speech_output.is_playing())
-                except Exception:
-                    speaking = False
+                speaking = _speech_is_playing()
 
                 if speaking:
                     _listen_json(

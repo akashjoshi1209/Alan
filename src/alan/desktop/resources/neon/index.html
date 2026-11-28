@@ -101,6 +101,9 @@
   .voice-indicator.success { color: #22c55e; }
   .voice-indicator.warning { color: #facc15; }
   .voice-indicator.error { color: #ef4444; }
+  .tts-status { font-size: 11px; color: var(--text-muted); }
+  .tts-status.degraded { color: #facc15; }
+  .tts-status.active { color: var(--violet); }
   .voice-details, .voice-diagnostics { max-width: 768px; margin: 0 auto 6px; font-size: 11px; color: var(--text-muted); }
   .voice-details summary, .voice-diagnostics summary { cursor: pointer; }
   .voice-details pre, .voice-diag-body { white-space: pre-wrap; word-break: break-word; margin: 6px 0 0; padding: 8px; background: var(--surface); border: 1px solid var(--border); border-radius: 6px; max-height: 180px; overflow: auto; font-family: Consolas, "Courier New", monospace; color: var(--text-muted); }
@@ -204,6 +207,7 @@
       </div>
       <div class="composer-wrap">
         <div id="voiceIndicator" class="voice-indicator" role="status" aria-live="polite"></div>
+        <div id="ttsStatus" class="tts-status" role="status" aria-live="polite"></div>
         <details id="voiceDetails" class="voice-details" style="display:none">
           <summary>Show details</summary>
           <pre id="voiceDetailText"></pre>
@@ -230,6 +234,9 @@
             <button class="mic" id="micBtn" title="Talk to Alan" disabled>
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg>
             </button>
+            <div id="ttsControls" style="display:none;gap:8px">
+              <button class="voice-stop" id="ttsStopBtn" title="Stop Alan speaking">Stop voice</button>
+            </div>
             <div id="voiceControls" style="display:none;gap:8px">
               <button class="voice-stop" id="voiceStopBtn" title="Stop and transcribe what was captured">Stop</button>
               <button class="voice-cancel" id="voiceCancelBtn" title="Discard this capture and send nothing">Cancel</button>
@@ -966,6 +973,45 @@ function voiceReason(d) {
   return reason ? ": " + String(reason).slice(0, 120) : "";
 }
 
+function setTtsStatus(tts) {
+  const box = document.getElementById("ttsStatus");
+  const controls = document.getElementById("ttsControls");
+  if (!box || !tts) return;
+  const speaking = tts.speaking === true || tts.audible === true || tts.queued === true;
+  if (controls) controls.style.display = speaking ? "flex" : "none";
+  if (speaking) {
+    box.textContent = tts.audible ? "Alan is speaking" : "Voice queued…";
+    box.className = "tts-status active";
+    return;
+  }
+  if (tts.ok !== true) {
+    const reason = String(tts.last_error || tts.note || "voice unavailable").slice(0, 160);
+    box.textContent = "Voice degraded: " + reason;
+    box.className = "tts-status degraded";
+    return;
+  }
+  box.textContent = "";
+  box.className = "tts-status";
+}
+
+async function requestTtsStop() {
+  try {
+    const r = await fetch("/api/tts/stop", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+    });
+    const d = await r.json();
+    if (!r.ok || d.ok !== true) {
+      showVoiceMessage(d.error || "could not stop voice");
+    } else {
+      setTtsStatus(d.status);
+    }
+  } catch (e) {
+    showVoiceMessage(e.message || "could not stop voice");
+  }
+}
+
 function showVoiceMessage(text) {
   // Neutral system notice: never a blue right-aligned user-style bubble.
   addMsg("system", "[voice] " + text, nowTime(), false);
@@ -981,6 +1027,7 @@ async function checkVoiceStatus() {
     let d;
     try { d = await r.json(); }
     catch (e) { setVoiceUnavailable("Voice status unavailable (invalid response)"); return; }
+    setTtsStatus(d.tts);
     const ready = d.ok === true;
     const speaking = d.speaking === true;
     micCanStart = !ready && !speaking && d.can_start === true;
@@ -1098,6 +1145,7 @@ micBtn.onclick = () => {
 };
 document.getElementById("voiceStopBtn").onclick = () => requestVoiceStop("stop");
 document.getElementById("voiceCancelBtn").onclick = () => requestVoiceStop("cancel");
+document.getElementById("ttsStopBtn").onclick = () => requestTtsStop();
 
 // Read-only diagnostics panel. The panel GET is facts-only; device enumeration
 // is a separate, click-only endpoint that never opens or reads audio here.

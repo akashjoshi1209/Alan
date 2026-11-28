@@ -8,6 +8,7 @@ import struct
 import subprocess
 import sys
 import threading
+import time
 from ctypes import wintypes
 from datetime import datetime
 from pathlib import Path
@@ -20,11 +21,12 @@ from PySide6.QtWebEngineWidgets import QWebEngineView
 from alan.assistant import Alan
 from alan.audio_coordinator import AudioCoordinator
 from alan.audio_engine import AudioEngine, SessionMode
-from alan.config import HOME, load_settings
+from alan.config import HOME, LOG_DIR, load_settings
 from alan.core.events import Events
-from alan.speech_output import SpeechOutput
+from alan.voice import tts_ready
 from .approvals import ApprovalBridge
 from .neon_server import start_server, _alan_lock
+from .neon_speech import NeonSpeechOutput
 
 logger = logging.getLogger("alan.desktop")
 
@@ -57,6 +59,9 @@ class AlanNeonWindow(QMainWindow):
         self.port = 8767
         self._tts_proc = None
         self._tts_job = None
+        self._tts_log = None
+        self._tts_ready_ok = False
+        self._tts_ready_note = "TTS readiness not checked"
         self._voice_proc = None
         self._voice_job = None
         self._voice_log = None
@@ -214,15 +219,9 @@ class AlanNeonWindow(QMainWindow):
             # Do not continue with self.alan = None -- a degraded desktop
             # pretending to be ready is worse than a clear failure.
             return
-        # Initialize speech output and wire it to the neon server handler
-        logger.info("init_alan: initializing speech output")
-        self.speech_output = SpeechOutput(load_settings().voice)
-        import alan.desktop.neon_server as ns
-        ns.speech_output = self.speech_output
-        ns.NeonHandler.speech_output = self.speech_output
-        # Create the audio coordinator and shared audio engine, wiring them to
-        # the neon server and SpeechOutput so mic capture and TTS playback are
-        # coordinated and TTS PCM frames are captured for future AEC use.
+        # Create the audio coordinator and shared audio engine first.  Neon's
+        # speech adapter needs both at construction time so it can own the
+        # physical playback session instead of only the logical coordinator.
         logger.info("init_alan: initializing audio coordinator and engine")
         self.audio_coordinator = AudioCoordinator()
         self.audio_engine = AudioEngine(coordinator=self.audio_coordinator)
@@ -239,11 +238,22 @@ class AlanNeonWindow(QMainWindow):
                 exc,
             )
         logger.info("init_alan: audio phase complete")
+
+        # Initialize Neon speech output and wire it to the neon server handler.
+        # The adapter is a SpeechOutput subclass, so existing callers and tests
+        # that check the interface continue to work unchanged.
+        logger.info("init_alan: initializing Neon speech output")
+        self.speech_output = NeonSpeechOutput(
+            load_settings().voice,
+            coordinator=self.audio_coordinator,
+            engine=self.audio_engine,
+        )
+        import alan.desktop.neon_server as ns
+        ns.speech_output = self.speech_output
+        ns.NeonHandler.speech_output = self.speech_output
         ns.audio_coordinator = self.audio_coordinator
         ns.NeonHandler.audio_coordinator = self.audio_coordinator
         ns.audio_engine = self.audio_engine
-        self.speech_output._coordinator = self.audio_coordinator
-        self.speech_output._engine = self.audio_engine
         # Expose the window so the listen endpoint can lazily start the
         # whisper sidecar on first mic use (keeps the machine cool when idle).
         ns.voice_sidecar = self
@@ -292,11 +302,32 @@ class AlanNeonWindow(QMainWindow):
                 )
 
             creation_flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+
+            # A real log file makes startup failures visible. The old DEVNULL
+            # hid model-load errors while speech silently stayed offline.
+            log_path = LOG_DIR / "tts-sidecar.log"
+            log_handle = None
+            try:
+                log_path.parent.mkdir(parents=True, exist_ok=True)
+                log_handle = open(log_path, "a", encoding="utf-8", buffering=1)
+                stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                log_handle.write(f"{stamp} sidecar start\n")
+                log_handle.flush()
+            except Exception:
+                if log_handle is not None:
+                    try:
+                        log_handle.close()
+                    except Exception:
+                        pass
+                log_handle = None
+            self._tts_log = log_handle
+            log_target = log_handle if log_handle is not None else subprocess.DEVNULL
+
             self._tts_proc = subprocess.Popen(
                 ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
                  "-File", str(script)],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                stdout=log_target,
+                stderr=log_target,
                 stdin=subprocess.DEVNULL,
                 creationflags=creation_flags,
             )
@@ -308,18 +339,61 @@ class AlanNeonWindow(QMainWindow):
                 self._tts_job = None
 
             logger.info(
-                "[TTS] sidecar started (pid=%s, job=%s)",
-                self._tts_proc.pid, bool(job),
+                "[TTS] sidecar started (pid=%s, job=%s, log=%s)",
+                self._tts_proc.pid, bool(job), log_path,
             )
+            # Do not block the window on model load. A bounded background
+            # probe makes readiness real and observable instead of assuming
+            # "process started" means "audio available".
+            threading.Thread(
+                target=self._poll_tts_ready,
+                name="neon-tts-ready",
+                daemon=True,
+            ).start()
         except Exception as exc:
             logger.exception("[TTS] failed to start sidecar: %s", exc)
             self._tts_proc = None
             self._tts_job = None
+            if self._tts_log is not None:
+                try:
+                    self._tts_log.close()
+                except Exception:
+                    pass
+                self._tts_log = None
+            self._tts_ready_ok = False
+            self._tts_ready_note = f"TTS sidecar failed to start: {exc}"
             if job is not None:
                 try:
                     ctypes.windll.kernel32.CloseHandle(job)
                 except Exception:
                     pass
+
+    def _poll_tts_ready(self):
+        """Bounded background readiness probe for the TTS sidecar.
+
+        Starting the process only proves that the launcher ran; the model may
+        still be loading or may have failed. This records what /ready actually
+        said so the UI can show a degraded voice state instead of silence.
+        """
+        deadline = time.monotonic() + 30.0
+        note = "TTS sidecar did not become ready within 30s"
+        ok = False
+        try:
+            settings = load_settings().voice
+            while time.monotonic() < deadline:
+                ok, note = tts_ready(settings)
+                if ok or self._startup_failed:
+                    break
+                time.sleep(1.0)
+        except Exception as exc:  # pragma: no cover - diagnostic only
+            note = f"TTS readiness probe failed: {exc}"
+            ok = False
+        self._tts_ready_ok = bool(ok)
+        self._tts_ready_note = str(note)
+        if ok:
+            logger.info("[TTS] ready probe: %s", note)
+        else:
+            logger.warning("[TTS] degraded: %s", note)
 
     def _start_audio_sidecar(self) -> bool:
         """Start the dedicated Audio I/O sidecar so Alan can own physical audio devices.
@@ -471,19 +545,25 @@ class AlanNeonWindow(QMainWindow):
             self._tts_job = None
 
         proc = self._tts_proc
-        if proc is None:
-            return
-
-        try:
-            if proc.poll() is None:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=3.0)
-                except Exception:
-                    proc.kill()
-        except Exception:
-            pass
-        self._tts_proc = None
+        if proc is not None:
+            try:
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=3.0)
+                    except Exception:
+                        proc.kill()
+            except Exception:
+                pass
+            self._tts_proc = None
+        if self._tts_log is not None:
+            try:
+                self._tts_log.close()
+            except Exception:
+                pass
+            self._tts_log = None
+        self._tts_ready_ok = False
+        self._tts_ready_note = "TTS sidecar stopped"
         logger.info("[TTS] sidecar stopped")
 
     def start_voice_sidecar(self) -> bool:
