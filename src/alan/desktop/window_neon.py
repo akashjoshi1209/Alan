@@ -30,6 +30,12 @@ from .neon_speech import NeonSpeechOutput
 
 logger = logging.getLogger("alan.desktop")
 
+#: A hands-free recorder must not attach to a sidecar that is about to be
+#: replaced. The launcher script prints ``whisper sidecar ready`` only after
+#: the new listener owns port 8181; wait for that line before opening the mic.
+SIDECAR_READY_TIMEOUT = 35.0
+SIDECAR_READY_POLL = 0.25
+
 
 def _desktop_services_external() -> bool:
     """True when the unified launcher owns the audio/TTS sidecars.
@@ -151,6 +157,16 @@ class AlanNeonWindow(QMainWindow):
                 self.alan.start_telegram()
             except Exception:
                 pass
+
+        # Hands-free starts on the first real show, not during construction:
+        # headless tests and startup-failure paths must not open a microphone.
+        self._hands_free_started = False
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if not self._hands_free_started:
+            self._hands_free_started = True
+            self._start_hands_free()
 
     def _log_startup_identity(self):
         """Record process identity for diagnostic reconstruction."""
@@ -629,6 +645,10 @@ class AlanNeonWindow(QMainWindow):
                         pass
                 log_handle = None
             self._voice_log = log_handle
+            self._voice_sidecar_log_path = log_path if log_handle is not None else None
+            self._voice_sidecar_log_offset = (
+                log_handle.tell() if log_handle is not None else 0
+            )
             log_target = log_handle if log_handle is not None else subprocess.DEVNULL
 
             self._voice_proc = subprocess.Popen(
@@ -655,6 +675,8 @@ class AlanNeonWindow(QMainWindow):
             logger.exception("[voice] failed to start sidecar: %s", exc)
             self._voice_proc = None
             self._voice_job = None
+            self._voice_sidecar_log_path = None
+            self._voice_sidecar_log_offset = 0
             if self._voice_log is not None:
                 try:
                     self._voice_log.close()
@@ -701,9 +723,114 @@ class AlanNeonWindow(QMainWindow):
         except Exception:
             pass
         self._voice_proc = None
+        self._voice_sidecar_log_path = None
+        self._voice_sidecar_log_offset = 0
         logger.info("[voice] sidecar stopped")
 
+    def _wait_for_voice_sidecar_ready(self) -> tuple[bool, str]:
+        """Wait for the sidecar instance launched by this desktop.
+
+        ``voice_ready`` alone is not enough at startup: an older sidecar can
+        answer while ``whisper-serve.ps1`` is still replacing it. A recorder
+        attached to that old listener dies with WinError 10054 when the port
+        owner changes, so hands-free must wait for the new script's ready
+        marker before it opens the microphone.
+        """
+        path = getattr(self, "_voice_sidecar_log_path", None)
+        offset = int(getattr(self, "_voice_sidecar_log_offset", 0) or 0)
+        if not path:
+            # No log handle means the launch already degraded to DEVNULL.
+            # Fall back to the HTTP readiness check instead of blocking forever.
+            return True, "whisper sidecar log unavailable; using /ready only"
+
+        proc = getattr(self, "_voice_proc", None)
+        deadline = time.monotonic() + SIDECAR_READY_TIMEOUT
+        while time.monotonic() < deadline:
+            try:
+                with open(path, "rb") as handle:
+                    handle.seek(offset)
+                    tail = handle.read().decode("utf-8", "replace")
+            except OSError:
+                tail = ""
+            if "whisper sidecar ready" in tail:
+                return True, "whisper sidecar ready"
+            if proc is not None:
+                try:
+                    if proc.poll() is not None:
+                        return False, "whisper sidecar launcher exited before port 8181 was ready"
+                except Exception:
+                    pass
+            time.sleep(SIDECAR_READY_POLL)
+        return False, "timed out waiting for whisper sidecar ready"
+
+    def _start_hands_free(self):
+        """Create the manager and start listening once the sidecar is ready."""
+        try:
+            import alan.desktop.neon_server as ns
+            settings = load_settings().voice
+            if not settings.hands_free_enabled:
+                logger.info("[hands-free] disabled in [voice] settings")
+                return False
+            if not self.start_voice_sidecar():
+                logger.warning("[hands-free] whisper sidecar could not start")
+                return False
+            if ns.hands_free is None:
+                ns.hands_free = ns.create_hands_free_manager(self.alan)
+            threading.Thread(
+                target=self._start_hands_free_when_ready,
+                args=(settings, ns.hands_free),
+                name="neon-hands-free-start",
+                daemon=True,
+            ).start()
+            return True
+        except Exception:
+            logger.exception("[hands-free] startup failed")
+            return False
+
+    def _start_hands_free_when_ready(self, settings, manager):
+        """Bounded readiness wait: a loading model must not look like failure."""
+        from ..voice import ready as voice_ready
+
+        sidecar_ok, sidecar_note = self._wait_for_voice_sidecar_ready()
+        if not sidecar_ok:
+            logger.warning("[hands-free] not started: %s", sidecar_note)
+            return
+
+        deadline = time.monotonic() + 30.0
+        ok, note = False, "whisper sidecar readiness not checked"
+        while time.monotonic() < deadline:
+            try:
+                ok, note = voice_ready(settings)
+            except Exception as exc:  # pragma: no cover - diagnostic only
+                note = f"{type(exc).__name__}: {exc}"
+            if ok:
+                break
+            time.sleep(1.0)
+        if not ok:
+            logger.warning("[hands-free] not started: %s", note)
+            return
+        try:
+            started, note = manager.start()
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.exception("[hands-free] start failed")
+            return
+        if started:
+            logger.info("[hands-free] %s", note)
+        else:
+            logger.warning("[hands-free] %s", note)
+
+    def _stop_hands_free(self):
+        """Stop continuous listening and release the microphone."""
+        try:
+            import alan.desktop.neon_server as ns
+            if ns.hands_free is not None:
+                ns.hands_free.stop()
+        except Exception:
+            logger.exception("[hands-free] stop failed")
+
+
     def closeEvent(self, event):
+        self._stop_hands_free()
         if not _desktop_services_external():
             self._stop_tts_sidecar()
         self._stop_voice_sidecar()

@@ -208,6 +208,10 @@
       <div class="composer-wrap">
         <div id="voiceIndicator" class="voice-indicator" role="status" aria-live="polite"></div>
         <div id="ttsStatus" class="tts-status" role="status" aria-live="polite"></div>
+        <div id="handsFreeBar" style="display:flex;align-items:center;gap:8px">
+          <button type="button" class="voice-stop" id="handsFreeBtn" title="Toggle always-listening mode">Hands-free: off</button>
+          <span id="handsFreeStatus" class="tts-status" role="status" aria-live="polite">Checking…</span>
+        </div>
         <details id="voiceDetails" class="voice-details" style="display:none">
           <summary>Show details</summary>
           <pre id="voiceDetailText"></pre>
@@ -811,6 +815,56 @@ let micIdleTitle = "Checking voice…";
 let voiceIndicatorTimer = null;
 let voicePollTimer = null;
 let voiceRun = 0;
+let handsFreeRunning = false;
+
+// ---- Hands-free: "Alan, wake up" -------------------------------------------
+const handsFreeBtn = document.getElementById("handsFreeBtn");
+const handsFreeStatus = document.getElementById("handsFreeStatus");
+
+function applyHandsFreeStatus(d) {
+  handsFreeRunning = d.running === true;
+  handsFreeBtn.textContent = handsFreeRunning
+    ? "Hands-free: on"
+    : d.enabled ? "Hands-free: ready" : "Hands-free: off";
+  handsFreeBtn.classList.toggle("listening", handsFreeRunning);
+  handsFreeStatus.textContent = d.note || "";
+}
+
+async function checkHandsFreeStatus() {
+  try {
+    const r = await fetch("/api/hands-free/status");
+    if (!r.ok) return;
+    applyHandsFreeStatus(await r.json());
+  } catch (e) {
+    handsFreeStatus.textContent = "Hands-free status unavailable";
+  }
+}
+
+async function toggleHandsFree() {
+  const path = handsFreeRunning
+    ? "/api/hands-free/stop"
+    : "/api/hands-free/start";
+  handsFreeBtn.disabled = true;
+  try {
+    const r = await fetch(path, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+    });
+    const d = await r.json();
+    if (!r.ok || d.ok === false) {
+      handsFreeStatus.textContent = d.error || d.note || "Hands-free request failed";
+      return;
+    }
+    await checkHandsFreeStatus();
+  } catch (e) {
+    handsFreeStatus.textContent = e.message || "Hands-free request failed";
+  } finally {
+    handsFreeBtn.disabled = false;
+  }
+}
+
+handsFreeBtn.addEventListener("click", toggleHandsFree);
 
 function setVoiceIndicator(text, state, holdMs) {
   if (voiceIndicatorTimer) { clearTimeout(voiceIndicatorTimer); voiceIndicatorTimer = null; }
@@ -1048,6 +1102,14 @@ async function checkVoiceStatus() {
       micBtn.title = micIdleTitle;
     } else {
       setVoiceUnavailable("Voice not ready" + voiceReason(d));
+    }
+    if (handsFreeRunning) {
+      // The continuous recorder owns the microphone; the manual button must
+      // not race it or return the misleading "already in use" conflict.
+      micBtn.disabled = true;
+      micEnabled = false;
+      micIdleTitle = "Hands-free is listening";
+      micBtn.title = micIdleTitle;
     }
     if (micListening && speaking) {
       // Alan started replying: stop listening.
@@ -1390,6 +1452,8 @@ if (voiceDevicesBtn && voiceDevicesBody) {
 // Poll voice status so the mic button reflects whether Alan is speaking.
 setInterval(checkVoiceStatus, 1000);
 checkVoiceStatus();
+setInterval(checkHandsFreeStatus, 2000);
+checkHandsFreeStatus();
 
 let attachedImages = [];
 let imageAnalysis = null;

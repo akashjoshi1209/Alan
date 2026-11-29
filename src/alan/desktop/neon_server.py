@@ -114,6 +114,9 @@ voice_state = {"capturing": False}
 #: clicked before the capture subprocess exists.
 _voice_control = {"path": "", "mode": "", "active": False}
 _voice_control_lock = threading.Lock()
+#: Always-listening manager. Constructed by AlanNeonWindow after the shared
+#: speech/audio objects exist; the HTTP layer only owns its lifecycle.
+hands_free = None
 #: Last recorder mic-level report, exposed on /api/voice/diagnostics so the
 #: panel can show the final level after an attempt. Updated only from the
 #: listen response; this never opens audio or starts a sidecar.
@@ -1239,6 +1242,61 @@ def _chat_response(
         }
 
 
+def _hands_free_speak(text: str) -> None:
+    """Speak a hands-free acknowledgement/reply through Neon's shared output."""
+    output = NeonHandler.speech_output or _active_speech_output()
+    if output is not None and text:
+        try:
+            output.speak(text)
+        except Exception:
+            logger.exception("hands-free speech failed")
+
+
+def _hands_free_respond(text: str) -> None:
+    """Run a hands-free command through the same path as typed /api/chat."""
+    text = (text or "").strip()
+    if not text:
+        return
+    if _is_suspect_transcript(text):
+        _log_suspect_transcript(len(text))
+        _hands_free_speak(SUSPECT_TRANSCRIPT_MESSAGE)
+        return
+    with _alan_lock:
+        alan = NeonHandler.alan
+        allowed_tools = frozenset() if tools_disallowed(text) else None
+        result = _chat_response(text, alan, allowed_tools=allowed_tools)
+    reply = result.get("reply", "")
+    if reply:
+        _hands_free_speak(str(reply))
+
+
+def create_hands_free_manager(alan=None):
+    """Build the desktop's single continuous-listening manager."""
+    from ..voice import (
+        new_control_path,
+        recorder_command,
+        write_stop_request,
+    )
+    from .hands_free import HandsFreeManager
+
+    settings = load_settings().voice
+    return HandsFreeManager(
+        settings=settings,
+        command_builder=lambda settings, **kwargs: recorder_command(settings, **kwargs),
+        process_factory=subprocess.Popen,
+        control_path_factory=new_control_path,
+        write_control=write_stop_request,
+        speak=_hands_free_speak,
+        respond=_hands_free_respond,
+        stop_speaking=lambda: (
+            (_active_speech_output().stop())
+            if _active_speech_output() is not None else None
+        ),
+        speaking=_speech_is_playing,
+        mic_lock=_mic_lock,
+    )
+
+
 def _public_custom_provider(provider: dict) -> dict:
     public = {key: value for key, value in provider.items() if key != "api_key"}
     public["has_key"] = bool(provider.get("api_key"))
@@ -1474,6 +1532,18 @@ class NeonHandler(BaseHTTPRequestHandler):
             self.wfile.write(out)
             return
 
+        if path == "/api/hands-free/status":
+            if hands_free is None:
+                _send_json(self, {
+                    "enabled": False,
+                    "awake": False,
+                    "running": False,
+                    "note": "hands-free is not initialized",
+                })
+            else:
+                _send_json(self, hands_free.status())
+            return
+
         if path == "/api/voice/status":
             _send_json(self, _voice_status_payload())
             return
@@ -1571,6 +1641,25 @@ class NeonHandler(BaseHTTPRequestHandler):
             data = json.loads(body.decode("utf-8")) if body else {}
         except Exception:
             data = {}
+
+        if parsed.path in ("/api/hands-free/start", "/api/hands-free/stop"):
+            if hands_free is None:
+                _send_json(self, {
+                    "ok": False,
+                    "error": "hands-free is not initialized",
+                }, 503)
+                return
+            if parsed.path.endswith("/start"):
+                ok, note = hands_free.start()
+            else:
+                ok, note = hands_free.stop()
+            payload = {"ok": bool(ok), "note": note}
+            try:
+                payload["status"] = hands_free.status()
+            except Exception:
+                pass
+            _send_json(self, payload)
+            return
 
         if parsed.path.startswith("/api/approvals/"):
             decision = {"ok": False, "message": "no approval bridge"}
@@ -2031,6 +2120,15 @@ class NeonHandler(BaseHTTPRequestHandler):
             return
 
         elif parsed.path == "/api/voice/listen":
+            if hands_free is not None and hands_free.owns_mic():
+                _send_json(self, {
+                    "ok": False,
+                    "conflict": True,
+                    "error": (
+                        "hands-free owns the microphone; stop hands-free first"
+                    ),
+                }, 409)
+                return
             # Visible to /api/voice/stop from the first "Starting voice…"
             # frame, not only once the microphone has actually opened.
             _voice_listen_begin()

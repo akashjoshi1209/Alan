@@ -186,13 +186,15 @@ def recorder_command(
     max_seconds: float | None = None,
     no_speech_seconds: float | None = None,
     control_path: str = "",
+    continuous: bool = False,
 ) -> list[str]:
     """argv for the push-to-talk client, built from settings.
 
     Assembled here rather than in PowerShell so the settings file is the single
     place a voice request is shaped, and so tests can assert the exact command
     without a microphone. The optional overrides are Neon-only: the CLI and the
-    audio engine keep the settings-file timings.
+    audio engine keep the settings-file timings. ``continuous`` opens the
+    long-lived hands-free session instead of recording one utterance.
     """
     seconds = settings.max_seconds if max_seconds is None else max_seconds
     command = [
@@ -209,6 +211,8 @@ def recorder_command(
         # which is what the doctor and the tests both read.
         "--device", str(settings.device),
     ]
+    if continuous:
+        command.append("--continuous")
     if no_speech_seconds is not None:
         command += ["--no-speech-seconds", str(no_speech_seconds)]
     if control_path:

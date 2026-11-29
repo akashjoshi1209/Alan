@@ -626,6 +626,10 @@ class VoiceSettings:
 
     #: Master switch: ``alan voice`` refuses to record without it.
     enabled: bool = False
+    #: Hands-free mode keeps one recorder session open, watches for "Alan,
+    #: wake up", and routes later utterances straight through the chat path.
+    #: Off by default so a fresh checkout never opens a microphone by itself.
+    hands_free_enabled: bool = False
     #: Where the sidecar answers. Loopback only -- it drives a microphone.
     base_url: str = "http://127.0.0.1:8181"
     #: A model from GET /ready. tiny.en ships inside the package; drop larger
@@ -1201,6 +1205,10 @@ def _apply_tables(settings: Settings, raw: dict) -> Settings:
     if voice:
         v = settings.voice
         v.enabled = _as_bool(voice.get("enabled", v.enabled), "voice.enabled")
+        v.hands_free_enabled = _as_bool(
+            voice.get("hands_free_enabled", v.hands_free_enabled),
+            "voice.hands_free_enabled",
+        )
         v.base_url = str(voice.get("base_url", v.base_url))
         v.model = str(voice.get("model", v.model))
         v.language = str(voice.get("language", v.language))

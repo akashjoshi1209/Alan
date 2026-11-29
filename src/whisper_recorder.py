@@ -74,6 +74,7 @@ def parse_args(argv: Optional[Iterable[str]] = None) -> argparse.Namespace:
     parser.add_argument("--threshold", type=int, default=500, help="peak amplitude that counts as speech")
     parser.add_argument("--device", type=int, default=-1, help="PyAudio input device index (-1 = default)")
     parser.add_argument("--control-file", default="", help="optional JSON file holding {\"mode\": \"stop\"|\"cancel\"}")
+    parser.add_argument("--continuous", action="store_true", help="keep one websocket and microphone session open, flushing each speech burst (hands-free mode)")
     return parser.parse_args(list(argv) if argv is not None else None)
 
 
@@ -265,6 +266,29 @@ class SilenceDetector:
         return time.monotonic() - self.started
 
 
+class UtteranceCollector:
+    """Collect the final result of one continuous-session segment.
+
+    Partials are deliberately ignored because they are replacement text for a
+    segment, not appended words. Only the server's final result commits an
+    utterance to the hands-free pipeline.
+    """
+
+    def __init__(self) -> None:
+        self.text = ""
+        self.complete = False
+
+    def add(self, message: dict) -> None:
+        if message.get("is_partial"):
+            return
+        self.text = str((message.get("data") or {}).get("text", "")).strip()
+        self.complete = True
+
+    def reset(self) -> None:
+        self.text = ""
+        self.complete = False
+
+
 def final_texts(messages: Iterable[dict]) -> str:
     """Assemble the transcript from final results only.
 
@@ -441,6 +465,207 @@ def _reader(ws, results: "queue.Queue", stop: threading.Event) -> None:
     stop.set()
 
 
+def _continuous_loop(
+    args,
+    ws,
+    stream,
+    results: "queue.Queue[dict]",
+    websocket,
+    stats: dict,
+) -> int:
+    """Run many utterances over one websocket; return the process exit code.
+
+    ``flush`` makes the server finalise the current segment and blocks its
+    receive loop until the final result is out. Microphone frames read during
+    that window are buffered locally and sent once the final arrives, so no
+    speech is dropped and no binary frame races the protocol control frame.
+    """
+    collector = UtteranceCollector()
+    frame_ms = 1000.0 * CHUNK_SIZE / SAMPLE_RATE
+    requested_mode = ""
+    buffered: list[bytes] = []
+    speech_seen = False
+    silent_ms = 0.0
+    flush_pending = False
+    flush_deadline = 0.0
+    stop_flush_deadline = 0.0
+    connection_lost = ""
+
+    ws.send(json.dumps(start_message(args.model, args.language, args.prompt)))
+
+    def drain_results() -> None:
+        while True:
+            try:
+                collector.add(results.get_nowait())
+            except queue.Empty:
+                return
+
+    def emit_transcript() -> None:
+        text = collector.text.strip()
+        if text:
+            print(json.dumps({
+                "type": "transcript",
+                "text": text,
+                "peak": stats["peak"],
+                "time": round(time.monotonic(), 3),
+            }), flush=True)
+
+    try:
+        while True:
+            requested_mode = control_mode(
+                requested_mode, stop_request(args.control_file)
+            )
+
+            if flush_pending:
+                drain_results()
+                if collector.complete:
+                    emit_transcript()
+                    collector.reset()
+                    flush_pending = False
+                    stop_flush_deadline = 0.0
+                    speech_seen = False
+                    silent_ms = 0.0
+                    for frame in buffered:
+                        ws.send(frame, opcode=websocket.ABNF.OPCODE_BINARY)
+                    buffered.clear()
+                elif requested_mode == "cancel":
+                    break
+                elif requested_mode == "stop":
+                    # Let a final that is already in flight land, but do not
+                    # wait for the full model drain. The manager is holding
+                    # the mic lock until this process exits.
+                    if stop_flush_deadline == 0.0:
+                        stop_flush_deadline = time.monotonic() + 0.2
+                    elif time.monotonic() >= stop_flush_deadline:
+                        break
+                    time.sleep(0.02)
+                    continue
+                elif time.monotonic() >= flush_deadline:
+                    # The server never committed the segment. Do not invent a
+                    # transcript; carry on with the next utterance.
+                    flush_pending = False
+                    stop_flush_deadline = 0.0
+                    collector.reset()
+                    speech_seen = False
+                    silent_ms = 0.0
+                    for frame in buffered:
+                        ws.send(frame, opcode=websocket.ABNF.OPCODE_BINARY)
+                    buffered.clear()
+                else:
+                    time.sleep(0.02)
+                    continue
+
+            if requested_mode == "cancel":
+                break
+            if requested_mode == "stop" and not speech_seen:
+                break
+
+            data = stream.read(CHUNK_SIZE, exception_on_overflow=False)
+            frame_peak, frame_rms, frame_dc = frame_levels(data)
+            stats["frames"] += 1
+            stats["peak"] = max(stats["peak"], frame_peak)
+            stats["rms_sum"] += frame_rms
+            stats["dc_sum"] += frame_dc
+            speech = is_speech(frame_peak, frame_rms, frame_dc, args.threshold)
+            if speech:
+                stats["speech_frames"] += 1
+            if frame_peak >= CLIPPED_FRAME_PEAK:
+                stats["clipped"] += 1
+
+            if flush_pending:
+                buffered.append(data)
+                continue
+
+            if speech:
+                speech_seen = True
+                silent_ms = 0.0
+            elif speech_seen:
+                silent_ms += frame_ms
+
+            requested_mode = control_mode(
+                requested_mode, stop_request(args.control_file)
+            )
+            if requested_mode == "cancel":
+                break
+            ws.send(data, opcode=websocket.ABNF.OPCODE_BINARY)
+
+            if speech_seen and (
+                silent_ms >= args.silence_ms or requested_mode == "stop"
+            ):
+                ws.send(json.dumps({"type": "flush"}))
+                flush_pending = True
+                flush_deadline = time.monotonic() + final_drain_timeout(args.model)
+
+        if requested_mode != "cancel":
+            ws.send(json.dumps({"type": "stop"}))
+    except (OSError, websocket.WebSocketException) as exc:
+        connection_lost = f"{type(exc).__name__}: {exc}"
+        print(f"\nsidecar connection dropped: {connection_lost}", file=sys.stderr)
+
+    if requested_mode == "cancel":
+        print("cancelled; nothing was sent", file=sys.stderr)
+        return EXIT_CANCELLED
+    if connection_lost:
+        return EXIT_SIDECAR
+    return EXIT_OK
+
+
+def _continuous_session(args, audio, stream, device_index, websocket) -> int:
+    """Own the full lifecycle of a long-lived hands-free recorder session."""
+    api_key = api_key_from_env()
+    header = [f"X-Api-Key: {api_key}"] if api_key else []
+    details = stream_details(audio, stream, device_index)
+    suffix = f" {details}" if details else ""
+    print(f"listening on device {device_index} ...{suffix}", file=sys.stderr)
+
+    stats = {
+        "frames": 0,
+        "peak": 0,
+        "speech_frames": 0,
+        "rms_sum": 0.0,
+        "dc_sum": 0.0,
+        "clipped": 0,
+    }
+
+    def emit_level() -> None:
+        frames = stats["frames"]
+        mean_rms = int(round(stats["rms_sum"] / frames)) if frames else 0
+        mean_dc = int(round(stats["dc_sum"] / frames)) if frames else 0
+        print(
+            format_level_line(
+                stats["peak"], args.threshold, stats["speech_frames"],
+                frames, device_index, mean_rms, mean_dc, stats["clipped"],
+            ),
+            file=sys.stderr,
+        )
+
+    try:
+        ws = websocket.create_connection(args.url, timeout=10, header=header)
+    except Exception as exc:
+        stream.close()
+        audio.terminate()
+        print(f"cannot open {args.url}: {exc}", file=sys.stderr)
+        emit_level()
+        return EXIT_SIDECAR
+
+    results: "queue.Queue[dict]" = queue.Queue()
+    stop = threading.Event()
+    reader = threading.Thread(target=_reader, args=(ws, results, stop), daemon=True)
+    reader.start()
+    try:
+        return _continuous_loop(args, ws, stream, results, websocket, stats)
+    finally:
+        stop.set()
+        try:
+            ws.close()
+        except Exception:
+            pass
+        reader.join(timeout=1.0)
+        stream.close()
+        audio.terminate()
+        emit_level()
+
+
 def main(argv: Optional[Iterable[str]] = None) -> int:
     args = parse_args(argv)
 
@@ -502,6 +727,9 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
         print(f"no microphone: {exc}", file=sys.stderr)
         emit_level()
         return EXIT_MIC
+
+    if args.continuous:
+        return _continuous_session(args, audio, stream, device_index, websocket)
 
     level_device = device_index
 

@@ -349,6 +349,10 @@ enabled = true
 [voice]
 # Voice input via whisper-flow sidecar on port 8181. Enabled so Alan can hear you.
 enabled = true
+# Always-listening mode. Alan opens one recorder session at desktop startup,
+# wakes on "Alan, wake up", then treats later utterances as commands until
+# "Alan, go to sleep" or "Alan, stop listening". The mic UI can also switch it.
+hands_free_enabled = true
 # Whisper model shipped in vendor\whisper-flow\whisperflow\models.
 # small.pt is slower to finalise than tiny.en.pt but materially more accurate;
 # the recorder's model-aware final drain already waits long enough for it.
