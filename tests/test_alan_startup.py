@@ -51,6 +51,14 @@ def test_installer_creates_a_manual_start_menu_shortcut() -> None:
     assert "GetFolderPath('Programs')" in installer
 
 
+def test_installer_does_not_install_two_logon_launchers() -> None:
+    installer = (SCRIPTS / "install-alan-autostart.ps1").read_text(encoding="utf-8")
+
+    # The Startup VBS is a fallback only when task registration lacks elevation.
+    assert "Remove-Item -LiteralPath $logonVbs" in installer
+    assert installer.index("catch {") < installer.index("Set-Content -LiteralPath $logonVbs")
+
+
 def test_watchdog_script_is_gone() -> None:
     assert not (SCRIPTS / "alan-always-on.ps1").exists()
 

@@ -38,6 +38,21 @@ $settings = New-ScheduledTaskSettingsSet `
     -StartWhenAvailable `
     -MultipleInstances IgnoreNew
 
+$startup = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Startup'
+New-Item -ItemType Directory -Path $startup -Force | Out-Null
+
+$legacyVbs = Join-Path $startup 'Alan Always On.vbs'
+if (Test-Path -LiteralPath $legacyVbs) {
+    Remove-Item -LiteralPath $legacyVbs -Force
+}
+
+# Remove the no-elevation fallback first so a successful task registration can
+# never leave two logon launchers behind.
+$logonVbs = Join-Path $startup 'Alan Desktop (logon).vbs'
+if (Test-Path -LiteralPath $logonVbs) {
+    Remove-Item -LiteralPath $logonVbs -Force
+}
+
 try {
     Register-ScheduledTask `
         -TaskName 'Alan Desktop (Logon)' `
@@ -49,24 +64,14 @@ try {
     Write-Host 'Registered scheduled task: Alan Desktop (Logon)'
 } catch {
     Write-Host ('Task registration unavailable; installing logon shortcut instead: ' + $_.Exception.Message)
-}
-
-$startup = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Startup'
-New-Item -ItemType Directory -Path $startup -Force | Out-Null
-
-$legacyVbs = Join-Path $startup 'Alan Always On.vbs'
-if (Test-Path -LiteralPath $legacyVbs) {
-    Remove-Item -LiteralPath $legacyVbs -Force
-}
-
-$vbs = Join-Path $startup 'Alan Desktop (logon).vbs'
-$launcherArg = $Launcher.Replace('"', '""')
-$payload = @'
+    $launcherArg = $Launcher.Replace('"', '""')
+    $payload = @'
 Set ws = CreateObject("WScript.Shell")
 ws.Run "POWERSHELL_PATH -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File ""LAUNCHER_PATH""", 0, False
 '@.Replace('POWERSHELL_PATH', $powershellPath.Replace('"', '""')).Replace('LAUNCHER_PATH', $launcherArg)
-Set-Content -LiteralPath $vbs -Value $payload -Encoding ASCII
-Write-Host ('Installed logon shortcut: ' + $vbs)
+    Set-Content -LiteralPath $logonVbs -Value $payload -Encoding ASCII
+    Write-Host ('Installed logon shortcut: ' + $logonVbs)
+}
 
 $programs = [Environment]::GetFolderPath('Programs')
 $shortcut = Join-Path $programs 'Alan Desktop.lnk'
