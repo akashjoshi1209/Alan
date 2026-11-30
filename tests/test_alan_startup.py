@@ -1,8 +1,8 @@
 """Regression tests for Alan's one-shot logon startup and manual launch.
 
-Alan must start once when the user signs in. Closing him must leave him closed
-until the next sign-in; a manual Start Menu shortcut remains available for
-starting him again on demand.
+Alan must start once when the user signs in. Closing him leaves him closed
+until the next sign-in, a manual Start Menu shortcut, or a fresh spoken
+"Alan, wake up" to the independent wake listener.
 """
 from __future__ import annotations
 
@@ -23,6 +23,14 @@ def test_installer_starts_the_real_launcher_once_at_logon() -> None:
     assert "Alan Desktop (Logon)" in installer
     assert "alan-always-on.ps1" not in installer
     assert "ALAN_ALWAYS_ON" not in installer
+
+
+def test_installer_starts_the_wake_listener_at_logon() -> None:
+    installer = (SCRIPTS / "install-alan-autostart.ps1").read_text(encoding="utf-8")
+
+    assert "run_wake_listener.py" in installer
+    assert "pythonw.exe" in installer
+    assert "Alan Wake Listener (logon).vbs" in installer
 
 
 def test_installer_has_no_watchdog_restart_loop() -> None:
