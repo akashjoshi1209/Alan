@@ -41,6 +41,9 @@ def main() -> int:
     if not settings.enabled:
         logger.info("[wake] voice input is disabled; listener exiting")
         return 0
+    if not settings.hands_free_enabled:
+        logger.info("[wake] hands-free wake is disabled; listener exiting")
+        return 0
     if not acquire_single_instance_lock():
         logger.info("[wake] another listener already holds the singleton lock")
         return 0

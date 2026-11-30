@@ -1,8 +1,9 @@
 """Standalone wake phrase listener for starting Alan while he is closed.
 
-This process runs at logon, independently of the desktop app. It owns the
-microphone only while Alan Desktop is not running; as soon as Alan is up, the
-recorder is released so the in-app hands-free mode can own the device instead.
+This process runs at logon, independently of the desktop app. When hands-free
+wake is enabled, it owns the microphone only while Alan Desktop is not running;
+as soon as Alan is up, the recorder is released so the in-app hands-free mode
+can own the device instead.
 A fresh ``Alan, wake up`` is the only event that launches the desktop app. There
 is no watchdog and no automatic relaunch after the user closes Alan.
 """
@@ -156,6 +157,11 @@ class WakeListenerConfig:
     launch_timeout_seconds: float = 90.0
     launch_cooldown_seconds: float = 15.0
     stop_wait_seconds: float = 5.0
+    #: Mirror the in-app manager: a recorder that survives a real session earns
+    #: a clean failure budget, while immediate repeated exits must give up.
+    stable_run_seconds: float = 10.0
+    restart_delay: float = 1.0
+    max_restarts: int = 3
 
 
 class WakeListener:
@@ -198,6 +204,8 @@ class WakeListener:
         self._spawned_at: float | None = None
         self._pump_threads: list[threading.Thread] = []
         self._restart_attempts = 0
+        self._restart_after: float | None = None
+        self._orphaned_recorders: list[object] = []
         self._stop_event = threading.Event()
         self._state_lock = threading.RLock()
 
@@ -246,6 +254,18 @@ class WakeListener:
             if not getattr(self.settings, "enabled", True):
                 self._record(action="voice-disabled", error="voice input is disabled")
                 return False
+            if not getattr(self.settings, "hands_free_enabled", False):
+                self._record(
+                    action="hands-free-disabled",
+                    error="hands-free wake is not enabled",
+                )
+                return False
+            if self._orphans_active():
+                self._record(
+                    action="recorder-orphaned",
+                    error="a previous wake recorder still owns the microphone",
+                )
+                return False
 
             ok, note = ensure_voice_sidecar(
                 self.settings,
@@ -283,6 +303,7 @@ class WakeListener:
             self._recorder = process
             self._control_path = control_path
             self._spawned_at = self._monotonic()
+            self._restart_after = None
             self._pump_threads = [
                 threading.Thread(
                     target=self._pump_stdout, args=(process,), daemon=True,
@@ -310,17 +331,7 @@ class WakeListener:
                     logger.warning("[wake] recorder stop request was not written")
             except Exception as exc:
                 logger.warning("[wake] recorder stop request failed: %s", exc)
-            try:
-                process.wait(timeout=self.config.stop_wait_seconds)
-            except subprocess.TimeoutExpired:
-                logger.warning("[wake] recorder did not exit; terminating it")
-                try:
-                    process.terminate()
-                    process.wait(timeout=1.0)
-                except Exception as exc:
-                    logger.warning("[wake] recorder terminate failed: %s", exc)
-            except Exception as exc:
-                logger.warning("[wake] recorder wait failed: %s", exc)
+            self._wait_for_recorder_exit(process)
             for thread in self._pump_threads:
                 thread.join(timeout=0.5)
             self._recorder = None
@@ -328,17 +339,75 @@ class WakeListener:
             self._spawned_at = None
             self._pump_threads = []
 
+    def _wait_for_recorder_exit(self, process) -> None:
+        """Escalate stop -> terminate -> kill so the device is really released."""
+        try:
+            if process.poll() is not None:
+                return
+        except Exception:
+            return
+        try:
+            process.wait(timeout=self.config.stop_wait_seconds)
+            return
+        except subprocess.TimeoutExpired:
+            logger.warning("[wake] recorder did not exit; terminating it")
+        except Exception as exc:
+            logger.warning("[wake] recorder wait failed: %s", exc)
+            return
+        try:
+            process.terminate()
+        except Exception as exc:
+            logger.warning("[wake] recorder terminate failed: %s", exc)
+        try:
+            process.wait(timeout=1.0)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+        except Exception as exc:
+            logger.warning("[wake] recorder wait after terminate failed: %s", exc)
+            return
+        try:
+            process.kill()
+        except Exception as exc:
+            logger.warning("[wake] recorder kill failed: %s", exc)
+        try:
+            process.wait(timeout=1.0)
+        except Exception as exc:
+            with self._state_lock:
+                if process not in self._orphaned_recorders:
+                    self._orphaned_recorders.append(process)
+            self._record(action="recorder-orphaned", error=exc)
+            logger.error("[wake] recorder still holds the microphone after kill")
+
+    def _orphans_active(self) -> bool:
+        """True while a killed recorder has not actually left the device."""
+        remaining: list[object] = []
+        for process in self._orphaned_recorders:
+            try:
+                if process.poll() is not None:
+                    continue
+            except Exception:
+                pass
+            try:
+                process.kill()
+            except Exception:
+                pass
+            remaining.append(process)
+        self._orphaned_recorders = remaining
+        return bool(remaining)
+
     def _recover_exited(self, process) -> None:
         """Replace a recorder that exited on its own, with a bounded budget."""
         spawned_at = self._spawned_at
         if spawned_at is not None and (
-            self._monotonic() - spawned_at >= self.config.poll_interval
+            self._monotonic() - spawned_at >= self.config.stable_run_seconds
         ):
             # A recorder that survived a real listening session earns a clean
             # failure budget; immediate exits must accumulate.
             self._restart_attempts = 0
         self._stop_recorder()
-        if self._restart_attempts >= 3:
+        if self._restart_attempts >= self.config.max_restarts:
+            self._restart_after = None
             self._record(
                 action="recorder-gave-up",
                 error="recorder exited repeatedly while Alan was closed",
@@ -347,8 +416,12 @@ class WakeListener:
             self._stop_event.set()
             return
         self._restart_attempts += 1
+        delay = self.config.restart_delay * (2 ** (self._restart_attempts - 1))
+        self._restart_after = (
+            self._monotonic() + delay if delay > 0.0 else None
+        )
         self._record(action="recorder-recovered")
-        logger.warning("[wake] recorder exited; restarting")
+        logger.warning("[wake] recorder exited; restarting in %.1fs", delay)
 
     def _pump_stdout(self, process) -> None:
         stream = getattr(process, "stdout", None)
@@ -397,6 +470,10 @@ class WakeListener:
     def tick(self) -> None:
         """Perform one observation/decision cycle."""
         if self._alan_running():
+            # Anything queued here predates the handoff to Alan's own recorder.
+            # Keeping it would let a late final relaunch him after a manual
+            # close, so drop it when the microphone is released.
+            self._drain_transcripts()
             if self._recorder is not None:
                 self._stop_recorder()
             if self.launching:
@@ -406,6 +483,9 @@ class WakeListener:
             return
 
         if self.launching:
+            # Duplicates arriving while the launcher is in flight belong to
+            # the same utterance, not to a new spoken request.
+            self._drain_transcripts()
             started = self._launch_started
             if started is not None and (
                 self._monotonic() - started > self.config.launch_timeout_seconds
@@ -416,6 +496,13 @@ class WakeListener:
             else:
                 self._record(decision="cooldown")
             return
+
+        if self._restart_after is not None:
+            if self._monotonic() < self._restart_after:
+                self._drain_transcripts()
+                self._record(decision="recorder-backoff")
+                return
+            self._restart_after = None
 
         if self._recorder is None:
             if not self._start_recorder():
@@ -454,6 +541,8 @@ class WakeListener:
             self.launching = True
             self._launch_started = self._monotonic()
             self._last_launch = self._launch_started
+            # Do not let a second final from this utterance survive the cooldown.
+            self._drain_transcripts()
             break
 
     def _startup_grace_active(self, deadline: float) -> bool:
