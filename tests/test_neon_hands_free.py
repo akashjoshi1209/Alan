@@ -237,6 +237,63 @@ class HandsFreeManagerTest(unittest.TestCase):
         self.assertEqual(replied, [])
         self.assertTrue(manager.status()["enabled"])
 
+    def test_status_reports_last_wake_decision_for_live_diagnosis(self):
+        manager, *_rest, _spoken, _replied, _stopped, _controls = self._manager()
+        manager.start()
+        self.addCleanup(manager.stop)
+
+        manager.handle_line(json.dumps({"type": "transcript", "text": "Alan wake up"}))
+
+        status = manager.status()
+        self.assertEqual(status["last_transcript"], "Alan wake up")
+        self.assertEqual(status["last_decision"], "wake")
+        self.assertEqual(status["last_action"], "acknowledgement")
+        self.assertEqual(status["last_error"], "")
+
+    def test_handle_line_logs_transcript_decision_and_action(self):
+        manager, *_rest, _spoken, _replied, _stopped, _controls = self._manager()
+        manager.start()
+        self.addCleanup(manager.stop)
+
+        with self.assertLogs("alan.desktop.hands_free", level="INFO") as logs:
+            manager.handle_line(json.dumps({"type": "transcript", "text": "Alan wake up"}))
+
+        joined = "\n".join(logs.output)
+        self.assertIn("transcript: Alan wake up", joined)
+        self.assertIn("decision=wake", joined)
+        self.assertIn("action=acknowledgement", joined)
+
+    def test_speak_failure_is_surfaced_in_status(self):
+        manager, *_rest, _spoken, _replied, _stopped, _controls = self._manager()
+        manager.start()
+        self.addCleanup(manager.stop)
+        manager._speak = lambda _text: (_ for _ in ()).throw(RuntimeError("no audio"))
+
+        manager.handle_line(json.dumps({"type": "transcript", "text": "Alan wake up"}))
+
+        status = manager.status()
+        self.assertEqual(status["last_action"], "acknowledgement-failed")
+        self.assertIn("no audio", status["last_error"])
+
+    def test_transcript_arriving_during_stop_does_not_leave_mode_enabled(self):
+        manager, *_rest, _spoken, _replied, _stopped, _controls = self._manager()
+        manager.start()
+
+        def late_transcript(_process):
+            manager.handle_line(
+                json.dumps({"type": "transcript", "text": "Alan wake up"})
+            )
+
+        manager._wait_for_recorder_exit = late_transcript
+        ok, note = manager.stop()
+
+        self.assertTrue(ok)
+        self.assertEqual(note, "hands-free stopped")
+        status = manager.status()
+        self.assertFalse(status["enabled"])
+        self.assertFalse(status["awake"])
+        self.assertFalse(status["running"])
+
     def test_active_commands_and_barge_in_gate(self):
         manager, *_rest, spoken, replied, stopped, _controls = self._manager()
         manager.start()

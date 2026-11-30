@@ -26,6 +26,20 @@ logger = logging.getLogger("alan.desktop.hands_free")
 #: Spoken when "Alan, wake up" arrives without a same-breath command.
 ACKNOWLEDGEMENT = "Yes, I'm listening."
 
+#: Never put a credential-shaped token into a log line or status response.
+_SECRET_RE = re.compile(
+    r"\b(?:nvapi-[A-Za-z0-9_-]+|gsk_[A-Za-z0-9_-]+|sk-[A-Za-z0-9_-]+"
+    r"|[A-Za-z0-9_-]{24,})\b",
+    re.IGNORECASE,
+)
+
+
+def _diagnostic_text(value: object) -> str:
+    """Make a short, credential-safe preview of a transcript or error."""
+    text = str(value or "").replace("\n", " ").replace("\r", " ")
+    return _SECRET_RE.sub("***", text)[:200]
+
+
 _WAKE_RE = re.compile(
     r"\balan\b[\s,]*\bwake\b[\s,]*\bup\b[\s,:!.\-]*", re.IGNORECASE
 )
@@ -155,6 +169,10 @@ class HandsFreeManager:
         self._restart_attempts = 0
         self._spawned_at: float | None = None
         self._status_note = "hands-free is off"
+        self._last_transcript = ""
+        self._last_decision = ""
+        self._last_action = ""
+        self._last_error = ""
 
     def owns_mic(self) -> bool:
         with self._state_lock:
@@ -191,7 +209,27 @@ class HandsFreeManager:
                 "awake": self._state.awake,
                 "running": running,
                 "note": note,
+                "last_transcript": self._last_transcript,
+                "last_decision": self._last_decision,
+                "last_action": self._last_action,
+                "last_error": self._last_error,
             }
+
+    def _record(
+        self,
+        *,
+        decision: str = "",
+        action: str = "",
+        error: object | None = None,
+    ) -> None:
+        """Update the credential-safe diagnostics exposed by hands-free status."""
+        with self._state_lock:
+            if decision:
+                self._last_decision = decision
+            if action:
+                self._last_action = action
+            if error is not None:
+                self._last_error = _diagnostic_text(error)
 
     def _release_mic_locked(self) -> None:
         if not self._mic_owned:
@@ -426,6 +464,10 @@ class HandsFreeManager:
             self._release_mic_locked()
             self._control_path = ""
             self._spawned_at = None
+            # A final transcript can land while stop() is waiting for the
+            # recorder to release the mic. Re-assert the disabled state here so
+            # that late wake/command decisions cannot re-enable hands-free.
+            self._state.set_enabled(False)
             self._stopping = False
             self._status_note = "hands-free stopped"
             logger.info("[hands-free] stopped")
@@ -438,41 +480,64 @@ class HandsFreeManager:
         text = (payload.get("text") or "").strip()
         if not text:
             return
+
+        safe_text = _diagnostic_text(text)
+        with self._state_lock:
+            self._last_transcript = safe_text
+            self._last_decision = ""
+            self._last_action = ""
+            self._last_error = ""
+        logger.info("[hands-free] transcript: %s", safe_text)
+
         try:
             speaking = bool(self._speaking())
             decision = self._state.decide(text, speaking=speaking)
-        except Exception:
+        except Exception as exc:
+            self._record(action="state-machine-failed", error=exc)
             logger.exception("hands-free state machine failed")
             return
+        self._record(decision=decision.kind)
 
+        action = "ignored"
         if decision.kind == "off":
+            action = "off"
             self.stop()
-            return
-        if decision.kind == "ignore":
-            return
-        if decision.stop_speech:
-            try:
-                self._stop_speaking()
-            except Exception:
-                logger.exception("hands-free barge-in failed")
-
-        if decision.kind == "wake":
-            if decision.text:
-                self._dispatch(decision.text)
-            else:
+        elif decision.kind != "ignore":
+            if decision.stop_speech:
                 try:
-                    self._speak(ACKNOWLEDGEMENT)
-                except Exception:
-                    logger.exception("hands-free acknowledgement failed")
-            return
-        if decision.kind == "command":
-            self._dispatch(decision.text)
+                    self._stop_speaking()
+                except Exception as exc:
+                    self._record(error=exc)
+                    logger.exception("hands-free barge-in failed")
 
-    def _dispatch(self, text: str) -> None:
+            if decision.kind == "wake":
+                if decision.text:
+                    action = self._dispatch(decision.text)
+                else:
+                    action = "acknowledgement"
+                    try:
+                        self._speak(ACKNOWLEDGEMENT)
+                    except Exception as exc:
+                        action = "acknowledgement-failed"
+                        self._record(error=exc)
+                        logger.exception("hands-free acknowledgement failed")
+            elif decision.kind == "command":
+                action = self._dispatch(decision.text)
+
+        self._record(action=action)
+        logger.info(
+            "[hands-free] decision=%s speaking=%s action=%s",
+            decision.kind, speaking, action,
+        )
+
+    def _dispatch(self, text: str) -> str:
         try:
             self._respond(text)
-        except Exception:
+            return "dispatched"
+        except Exception as exc:
+            self._record(error=exc)
             logger.exception("hands-free response failed")
+            return "response-failed"
 
     def _pump_stdout(self, process) -> None:
         stream = getattr(process, "stdout", None)
