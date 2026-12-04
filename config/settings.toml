@@ -3,9 +3,10 @@
 # provider: "auto" registers every backend that has a key or is running, in
 # this order:
 #   openai -> anthropic -> groq -> openrouter -> ollama -> ollama-vision
-# Set it to a specific name to force one backend. ``ollama-vision`` is the
-# dedicated local VLM endpoint for on-demand camera frames; ordinary chat never
-# selects it.
+#   -> ollama-door-vision
+# Set it to a specific name to force one backend. The two vision endpoints are
+# dedicated local VLMs: on-demand camera frames use ``ollama-vision`` and Door
+# Watch uses ``ollama-door-vision``. Ordinary chat never selects either one.
 #
 # That order only breaks ties. Which model actually answers is decided by
 # priority:
@@ -127,26 +128,54 @@ categories = ["general", "fast"]
 #               4096 left ~0.1 GB free, which evicted the model mid-answer and
 #               cost far more than the context was ever worth. Raise it if you
 #               feed Alan long files and have RAM to spare; 0 = Ollama default.
-#   keep_alive  How long Ollama holds the model in RAM. A chat turn pauses while
-#               the user reads and types, and Ollama's 5-minute default means
-#               the next turn sometimes pays a ~12 s model reload.
+#   keep_alive  How long Ollama holds the model in RAM. This machine has 4 GB
+#               and can hold only one of the 4B and door 2B models. Unload the
+#               4B chat/vision weights immediately after a request so ordinary
+#               chat cannot evict the always-on door model for 30 minutes.
 num_ctx = 2048
-keep_alive = "30m"
+keep_alive = "0"
 
 # Dedicated local VLM for on-demand camera vision. Ordinary chat stays on the
 # [ollama] model above; only requests routed with category=VISION (and the
 # vision.prefer_provider preference below) use this endpoint. The capability is
 # declared explicitly -- a model id containing "vl" is never enough.
+#
+# Benchmarked on this machine with the Samsung door forced-choice prompt:
+# qwen3-vl:4b is a thinking build that ignored think=false and spent 22-84 s on
+# hidden reasoning before returning an empty answer. qwen3.5:4b answered the
+# same frame correctly with no hidden reasoning in ~0.24 s, so it is the VLM
+# used here and warmed by Door Watch. Do not switch back without new numbers.
 [ollama-vision]
-model = "qwen3-vl:4b"
+model = "qwen3.5:4b"
 base_url = "http://127.0.0.1:11434"
 priority = 0
 categories = ["vision"]
-model_capabilities = { "qwen3-vl:4b" = ["vision"] }
+model_capabilities = { "qwen3.5:4b" = ["vision"] }
 # Keep the window small on CPU: vision prompts are short and bounded, while a
 # larger KV cache evicts the model and costs far more than it saves.
 num_ctx = 2048
-keep_alive = "30m"
+# On-demand vision is rare; release the 4B weights as soon as the request ends.
+# Door Watch owns the single resident-model slot with the smaller 2B model and
+# reloads it automatically if this provider temporarily evicts it.
+keep_alive = "0"
+# Override the global 1024-token chat budget. Door Watch asks for one word; a
+# small cap bounds a malformed reply without changing ordinary chat.
+max_tokens = 32
+
+# Dedicated low-latency VLM for Samsung Door Watch only. Benchmarked on this
+# machine with the same three-frame forced-choice composite: qwen3.5:4b took
+# ~6.2 s per decision live, while qwen3.5:2b-q4_K_M answered warm in ~1.3-1.9 s.
+# On-demand camera vision stays on [ollama-vision] above; ordinary chat is
+# unchanged. The smaller model must still be resident for idle gaps.
+[ollama-door-vision]
+model = "qwen3.5:2b-q4_K_M"
+base_url = "http://127.0.0.1:11434"
+priority = 0
+categories = ["vision"]
+model_capabilities = { "qwen3.5:2b-q4_K_M" = ["vision"] }
+num_ctx = 2048
+keep_alive = "24h"
+max_tokens = 32
 
 [memory]
 # Which backend to use, and what to fall back to when it is unreachable.
@@ -304,9 +333,14 @@ observe = true
 act = false
 
 [camera]
-# Camera device for Alan's visual perception (phonecam via Iriun Webcam).
+# Camera source for Alan's visual perception.
+# OPPO is read through a USB ADB tunnel first, then Wi-Fi if USB is unavailable.
+# Samsung remains on Wi-Fi. Multiple phone groups are stitched side by side.
+# Pipe-separated URLs inside one group are ordered fallbacks for that phone.
+# Clear this to fall back to camera_index / local webcam.
 enabled = true
-# Camera index to open. Empty = auto-detect Iriun Webcam.
+urls = "http://127.0.0.1:18080/snapshot|http://192.168.1.32:8080/snapshot, http://192.168.1.30:8080/snapshot"
+# Camera index to open when urls is empty. Empty = auto-detect Iriun Webcam.
 camera_index = ""
 # Requested capture resolution and FPS.
 width = 1280
@@ -331,6 +365,75 @@ keep_frames = false
 # a cold start. Keep the upper bound generous so an on-demand observation
 # finishes instead of being reported as a tool timeout.
 timeout_seconds = 180.0
+
+# Samsung-only door watcher. A cheap local frame difference inside the door
+# region creates temporary motion candidates; only the same candidate crossing
+# the virtual doorway line may ask the local VLM for verification. A confident
+# matching ENTER or EXIT creates a greeting. The OPPO camera and people moving
+# elsewhere in the room are never read by this watcher.
+[door_watch]
+enabled = true
+snapshot_url = "http://192.168.1.30:8080/snapshot"
+# Normalised (left, top, width, height) region, adjustable in the Vision panel.
+# Cover the full door plane: a narrow centre rectangle missed people crossing
+# near the edge of the doorway.
+roi = [0.10, 0.05, 0.80, 0.85]
+poll_interval_seconds = 0.5
+motion_threshold = 32
+motion_ratio = 0.02
+debounce_seconds = 0.4
+cooldown_seconds = 8.0
+# A same-direction greeting waits for cooldown_seconds, but an immediate
+# opposite crossing only waits for this shorter debounce.
+direction_cooldown_seconds = 2.0
+# Keep a short rolling history so a brief movement followed by a stop still
+# reaches the VLM, and retry only empty/malformed VLM replies.
+buffer_seconds = 5.0
+vlm_retries = 1
+# A slow VLM answer must not become a greeting after the person has gone. With
+# the dedicated 2B endpoint this is a tight freshness bound, not the old 10 s
+# safety net used while the 4B model was the only option.
+max_decision_age_seconds = 5.0
+# Door Watch alone prefers the faster local VLM; on-demand camera analysis
+# remains on [ollama-vision].
+prefer_provider = "ollama-door-vision"
+# Load the same VLM [ollama-door-vision] actually uses at watcher startup, so
+# the first real crossing does not pay the model-load delay.
+warmup_url = "http://127.0.0.1:11434/api/generate"
+warmup_model = "qwen3.5:2b-q4_K_M"
+# If a 4B chat/vision request evicts the door model, reload it during an idle
+# gap. Set to 0 to disable residency rechecks.
+warmup_recheck_seconds = 30.0
+entry_message = "Hello. Welcome back. It is good to see you."
+exit_message = "Goodbye. Take care, and see you soon."
+
+# Phase 2 crossing tracker. The watcher no longer asks the VLM just because
+# pixels changed: frame-difference regions receive temporary track IDs and must
+# move from one side of this virtual line to the other before a VLM check is
+# allowed. This line is calibrated from the reversed Samsung crossing replay:
+# inside centroids reached x~0.725 near y~0.80, outside centroids started at
+# x~0.68, and x=0.70 +/- 0.04 over y=0.20-0.90 produced one EXIT and one ENTER
+# without lowering the two-sample stability rule. It is still a virtual line,
+# not a verified room-side mapping; the VLM verifies every candidate.
+# "inside_side" is the room side; the opposite side is "outside".
+crossing_line_orientation = "vertical"
+crossing_line_position = 0.70
+crossing_line_start = 0.20
+crossing_line_end = 0.90
+crossing_line_tolerance = 0.04
+crossing_inside_side = "left"
+# Temporary-track association bounds. These are deliberately generous because
+# the Samsung endpoint is polled at ~0.5 s and a crossing can jump between
+# consecutive snapshots.
+candidate_max_distance = 0.45
+candidate_max_misses = 6
+candidate_history = 12
+candidate_min_side_samples = 2
+candidate_min_travel = 0.06
+candidate_rearm_seconds = 3.0
+candidate_min_area = 0.004
+candidate_max_area = 0.35
+candidate_max_count = 4
 
 [multica]
 # Multica agent management: delegate tasks to multica-managed agents.
@@ -379,6 +482,12 @@ threshold = 500
 # are rejected, and the recorder falls back to the default input with a warning
 # instead of silently recording silence.
 device = -1
+# Seconds of ambient audio to sample before enabling VAD. On this hardware the
+# room noise floor sits around RMS 680 while the configured threshold of 500
+# implies an RMS trigger of only 50, so background noise is classified as speech
+# continuously. Calibration measures the noise floor and sets adaptive
+# thresholds above it (start = 2x floor, end = 1.5x floor for hysteresis).
+calibrate_seconds = 3.0
 
 # Speech output: the other direction of the same channel.
 tts_enabled = true
@@ -621,3 +730,32 @@ tick_seconds = 30.0
 lock_path = ""
 store_path = ""
 retention_days = 14.0
+
+# -- OpenManus MCP integration (ALAN-X Phase 1) ------------------------------
+# OpenManus runs as an external specialist agent through a subprocess bridge.
+# Alan spawns OpenManus's venv python per delegated task and exchanges the task
+# and result over stdin/stdout. This is not an MCP integration.
+#
+# Disabled by default: nothing starts until you set enabled = true.
+# The NVIDIA API key is read from OpenManus's own config/config.toml, never
+# from Mercury.
+#
+# SECURITY: OpenManus tools (PythonExecute, StrReplaceEditor) have host
+# filesystem access equal to Alan's. The `workspace` setting scopes relative
+# paths but does not block absolute paths. Set workspace to a dedicated
+# directory and only enable OpenManus if you trust its tool use.
+[openmanus]
+enabled = false
+# Home directory of the OpenManus installation. Default is one level up from
+# Alan's home, i.e. C:\Users\joshi\OpenManus.
+home = "C:\\Users\\joshi\\OpenManus"
+# Working directory scoped for OpenManus filesystem operations. Empty means
+# OpenManus's own workspace directory. Relative paths used by OpenManus tools
+# are resolved here; absolute paths remain fully accessible.
+workspace = ""
+# Risk ceiling for OpenManus tool calls (safe | low_risk | medium_risk | high_risk).
+ceiling = "low_risk"
+# Seconds to wait for the OpenManus bridge to start.
+connect_timeout = 30.0
+# Seconds to wait for a single delegated task to complete.
+request_timeout = 60.0

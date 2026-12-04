@@ -438,6 +438,25 @@ class VisionEngineFailureTest(unittest.TestCase):
             self.analyze(self.make_engine(_VisionRouter(delay=0.05), timeout=0.001))
         self.assertEqual(caught.exception.category, VisionFailureCategory.TIMEOUT)
 
+    def test_door_watch_mode_uses_a_bounded_vlm_timeout(self):
+        engine = self.make_engine(_VisionRouter(), timeout=180.0)
+        captured: dict[str, float] = {}
+
+        def fake_invoke(operation, timeout: float):
+            captured["timeout"] = timeout
+            raise VisionFailure(
+                VisionFailureCategory.TIMEOUT, "vision request failed: timeout"
+            )
+
+        engine._invoke_with_timeout = fake_invoke  # type: ignore[method-assign]
+        frame = Frame(jpeg=JPEG, size=(32, 24), captured_at="2026-01-01T00:00:00Z")
+
+        with self.assertRaises(VisionFailure) as caught:
+            engine._analyze_frame(frame, "one word", mode="door_watch")
+
+        self.assertEqual(caught.exception.category, VisionFailureCategory.TIMEOUT)
+        self.assertLessEqual(captured["timeout"], 30.0)
+
     def test_malformed_response_has_fixed_category(self):
         for reply in ("", 123, "data:image/png;base64," + "A" * 300):
             with self.subTest(reply=type(reply).__name__):

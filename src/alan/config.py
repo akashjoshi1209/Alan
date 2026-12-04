@@ -85,6 +85,10 @@ class ProviderSettings:
     #: A chat turn pauses while the user reads and types; reloading the model
     #: costs ~12 s, which is charged entirely to the next answer.
     keep_alive: str = ""
+    #: Per-provider output ceiling. 0 means "use the global [alan] max_tokens".
+    #: The dedicated vision provider overrides it so a forced-choice reply
+    #: cannot spend 1024 tokens on hidden reasoning before answering.
+    max_tokens: int = 0
     #: Ceiling on the TCP + TLS handshake to a cloud endpoint, in seconds.
     #:
     #: Kept separate from the read timeout because the two fail for unrelated
@@ -200,6 +204,7 @@ PROVIDER_NAMES: tuple[str, ...] = (
     "openrouter",
     "ollama",
     "ollama-vision",
+    "ollama-door-vision",
 )
 
 
@@ -262,20 +267,45 @@ _PROVIDER_DEFAULTS: dict[str, dict] = {
         "priority": 0,
         "categories": ("general", "fast"),
         "num_ctx": 2048,
-        "keep_alive": "30m",
+        # This machine has 4 GB RAM and Ollama can hold only one of the 4B and
+        # door 2B models. Unload immediately so an ordinary chat turn cannot
+        # displace the always-on door model for 30 minutes.
+        "keep_alive": "0",
     },
     # Dedicated on-demand camera vision. Kept separate from chat so a VLM is
     # never loaded for ordinary text turns, and a text model is never tricked
     # into claiming image input. The capability is explicit: model names are
     # never inspected for "vision".
     "ollama-vision": {
-        "model": "qwen3-vl:4b",
+        # Benchmarked on this machine with the same forced-choice door prompt:
+        # qwen3-vl:4b is a thinking variant that ignored think=false and spent
+        # 22-84 s generating hidden reasoning before returning an empty answer.
+        # qwen3.5:4b answered correctly with no hidden reasoning in ~0.24 s.
+        "model": "qwen3.5:4b",
         "base_url": "http://127.0.0.1:11434",
         "priority": 0,
         "categories": ("vision",),
-        "model_capabilities": {"qwen3-vl:4b": ("vision",)},
+        "model_capabilities": {"qwen3.5:4b": ("vision",)},
         "num_ctx": 2048,
-        "keep_alive": "30m",
+        # On-demand vision is rare; keep_alive=0 releases the 4B weights as soon
+        # as the request finishes so the always-on 2B door model is not evicted
+        # for hours. Door Watch re-warms its own model when it sees it missing.
+        "keep_alive": "0",
+        "max_tokens": 32,
+    },
+    # Dedicated low-latency VLM for Door Watch only. On this machine the 4B
+    # endpoint took ~6.2 s per forced-choice answer while qwen3.5:2b-q4_K_M
+    # answered the same three-frame composite in ~1.3-1.9 s warm. Ordinary
+    # camera vision still uses [ollama-vision]; only Door Watch prefers this one.
+    "ollama-door-vision": {
+        "model": "qwen3.5:2b-q4_K_M",
+        "base_url": "http://127.0.0.1:11434",
+        "priority": 0,
+        "categories": ("vision",),
+        "model_capabilities": {"qwen3.5:2b-q4_K_M": ("vision",)},
+        "num_ctx": 2048,
+        "keep_alive": "24h",
+        "max_tokens": 32,
     },
 }
 
@@ -295,6 +325,7 @@ def _provider_defaults(name: str) -> ProviderSettings:
         ),
         num_ctx=int(preset.get("num_ctx", 0) or 0),
         keep_alive=str(preset.get("keep_alive", "") or ""),
+        max_tokens=int(preset.get("max_tokens", 0) or 0),
         connect_timeout=float(preset.get("connect_timeout", 30.0)),
     )
 
@@ -559,21 +590,95 @@ class VisionSettings:
 
 @dataclass
 class CameraSettings:
-    """Camera device for Alan's visual perception (phonecam via Iriun Webcam).
+    """Camera source for Alan's visual perception.
 
-    Alan's camera manager opens the Iriun Webcam (Android phone camera over
-    USB) or auto-detects the first camera with real content. Frames are
-    captured on demand for vision analysis and can be shown in a live preview
-    window without starting OBS.
+    By default Alan reads OPPO through a USB ADB tunnel and falls back to its
+    Wi-Fi endpoint. Samsung remains on Wi-Fi. A pipe inside a comma-separated
+    URL entry marks ordered fallbacks. Clear ``urls`` to fall back to a local
+    camera, such as Iriun Webcam.
     """
 
     enabled: bool = True
-    #: Camera index to open. Empty = auto-detect Iriun Webcam.
+    #: Camera index to open when ``urls`` is empty. Empty = auto-detect Iriun.
     camera_index: str = ""
+    #: Comma-separated PhoneCam URL groups. Pipe-separated entries are fallbacks.
+    urls: str = (
+        "http://127.0.0.1:18080/snapshot|"
+        "http://192.168.1.32:8080/snapshot, "
+        "http://192.168.1.30:8080/snapshot"
+    )
     #: Requested capture resolution and FPS.
     width: int = 1280
     height: int = 720
     fps: float = 15.0
+
+
+@dataclass
+class DoorWatchSettings:
+    """Samsung-only door entry/exit greeting watcher.
+
+    The watcher reads one PhoneCam snapshot endpoint, watches a rectangular
+    door region, and tracks temporary motion candidates across a virtual line.
+    Only then does the dedicated local VLM verify the crossing before Alan
+    speaks a formal greeting.
+    """
+
+    enabled: bool = True
+    #: Only the Samsung M31s camera is allowed to drive this feature.
+    snapshot_url: str = "http://192.168.1.30:8080/snapshot"
+    #: Normalised (left, top, width, height) door region.
+    roi: tuple[float, float, float, float] = (0.10, 0.05, 0.80, 0.85)
+    poll_interval_seconds: float = 0.5
+    motion_threshold: int = 32
+    motion_ratio: float = 0.02
+    debounce_seconds: float = 0.4
+    cooldown_seconds: float = 8.0
+    #: Same-direction greetings are suppressed for ``cooldown_seconds``; an
+    #: opposite crossing may be considered after this shorter interval.
+    direction_cooldown_seconds: float = 2.0
+    #: Seconds of snapshots retained so brief motion is not lost.
+    buffer_seconds: float = 5.0
+    #: Retry empty/malformed VLM replies, never a clear NONE/UNCERTAIN answer.
+    vlm_retries: int = 1
+    #: Discard a VLM decision computed from frames older than this so a slow
+    #: answer can never turn into a stale greeting.
+    max_decision_age_seconds: float = 5.0
+    #: Dedicated fast VLM used for forced-choice door decisions only.
+    prefer_provider: str = "ollama-door-vision"
+    warmup_url: str = "http://127.0.0.1:11434/api/generate"
+    # Must match the door provider so warm-up loads the model that actually
+    # answers Door Watch decisions.
+    warmup_model: str = "qwen3.5:2b-q4_K_M"
+    #: Recheck Ollama's resident-model list this often and reload the door model
+    #: if an on-demand 4B call evicted it. 0 disables the recheck.
+    warmup_recheck_seconds: float = 30.0
+    entry_message: str = "Hello. Welcome back. It is good to see you."
+    exit_message: str = "Goodbye. Take care, and see you soon."
+    #: Empty uses DoorWatch's bounded forced-choice prompt.
+    prompt: str = ""
+
+    # ---- Phase 2: motion-candidate crossing tracker -----------------------
+    # These values describe a *virtual* doorway line in normalised frame
+    # coordinates. They are calibration knobs, not a claim that the watcher can
+    # recognise a person: a VLM still verifies every candidate crossing.
+    crossing_line_orientation: str = "vertical"
+    # Calibrated from the reversed Samsung crossing replay: the observed
+    # outside/inside centroids separate at x=0.70 +/- 0.04 and cross between
+    # y=0.20 and y=0.90. The old x=0.78, y=0.35-0.72 line produced no crossing.
+    crossing_line_position: float = 0.70
+    crossing_line_start: float = 0.20
+    crossing_line_end: float = 0.90
+    crossing_line_tolerance: float = 0.04
+    crossing_inside_side: str = "left"
+    candidate_max_distance: float = 0.45
+    candidate_max_misses: int = 6
+    candidate_history: int = 12
+    candidate_min_side_samples: int = 2
+    candidate_min_travel: float = 0.06
+    candidate_rearm_seconds: float = 3.0
+    candidate_min_area: float = 0.004
+    candidate_max_area: float = 0.35
+    candidate_max_count: int = 4
 
 
 @dataclass
@@ -660,6 +765,19 @@ class VoiceSettings:
     #: a device that reports signal; Windows Sound settings > Recording shows
     #: which input is live, and its index goes here.
     device: int = -1
+    #: Stable microphone selection: the input device name last chosen by the
+    #: operator. Device names survive index changes across reboots; the index
+    #: above is re-resolved against the name on every start. Empty means "use
+    #: the configured/default device".
+    input_device: str = ""
+    #: Seconds of ambient audio to sample before enabling VAD, so the recorder
+    #: measures the noise floor and sets adaptive thresholds above it. Without
+    #: calibration, a fixed threshold cannot work across microphones: on this
+    #: hardware the room noise floor is around RMS 680 while a configured
+    #: threshold of 500 implies an RMS trigger of only 50, so background noise
+    #: is classified as speech continuously. Set to 0 to disable calibration
+    #: (legacy behaviour). A value of 3 seconds is a good starting point.
+    calibrate_seconds: float = 3.0
     #: Seconds to wait for GET /ready before reporting the sidecar down.
     timeout: float = 3.0
 
@@ -789,6 +907,31 @@ class KnowledgeSettings:
 
 
 @dataclass
+class OpenManusSettings:
+    """Configuration for the OpenManus MCP integration.
+
+    OpenManus is an additive specialist agent: it handles complex multi-step
+    tasks, web research, browser automation and sandboxed Python execution that
+    Alan delegates to it. It is disabled by default and never touches Alan's
+    credentials, .env, personal Chrome profile or unrestricted host filesystem.
+    """
+
+    enabled: bool = False
+    #: Home directory of the OpenManus installation.
+    home: str = ""
+    #: Working directory OpenManus filesystem operations may touch. Empty means
+    #: OpenManus's own workspace directory.
+    workspace: str = ""
+    #: Risk ceiling for OpenManus tool calls (safe | low_risk | medium_risk |
+    #: high_risk).
+    ceiling: str = "low_risk"
+    #: Seconds to wait for the OpenManus bridge to start.
+    connect_timeout: float = 30.0
+    #: Seconds to wait for a single delegated task to complete.
+    request_timeout: float = 60.0
+
+
+@dataclass
 class DaemonSettings:
     """Always-on awareness (Phase 2, roadmap section 4).
 
@@ -869,6 +1012,9 @@ class Settings:
     ollama_vision: ProviderSettings = field(
         default_factory=lambda: _provider_defaults("ollama-vision")
     )
+    ollama_door_vision: ProviderSettings = field(
+        default_factory=lambda: _provider_defaults("ollama-door-vision")
+    )
     memory: MemorySettings = field(default_factory=MemorySettings)
     permissions: PermissionSettings = field(default_factory=PermissionSettings)
     scheduler: SchedulerSettings = field(default_factory=SchedulerSettings)
@@ -881,10 +1027,12 @@ class Settings:
     cua: CUASettings = field(default_factory=CUASettings)
     phone: PhoneSettings = field(default_factory=PhoneSettings)
     camera: CameraSettings = field(default_factory=CameraSettings)
+    door_watch: DoorWatchSettings = field(default_factory=DoorWatchSettings)
     multica: MulticaSettings = field(default_factory=MulticaSettings)
     vision: VisionSettings = field(default_factory=VisionSettings)
     ecc: EccSettings = field(default_factory=EccSettings)
     knowledge: KnowledgeSettings = field(default_factory=KnowledgeSettings)
+    openmanus: OpenManusSettings = field(default_factory=OpenManusSettings)
     daemon: DaemonSettings = field(default_factory=DaemonSettings)
 
 
@@ -911,6 +1059,7 @@ def _provider_from_table(name: str, table: dict) -> ProviderSettings:
         ),
         num_ctx=int(table.get("num_ctx", 0) or 0),
         keep_alive=str(table.get("keep_alive", "") or ""),
+        max_tokens=int(table.get("max_tokens", default.max_tokens) or 0),
         connect_timeout=float(table.get("connect_timeout", default.connect_timeout)),
     )
 
@@ -929,7 +1078,7 @@ def provider_declarations(settings: Settings | None = None) -> dict[str, dict]:
         # With no Settings object there is no configuration to declare it from,
         # so diagnostics and tests that deliberately start from "no declared
         # capabilities" keep that baseline instead of inheriting a VLM.
-        if settings is None and name == "ollama-vision":
+        if settings is None and name in ("ollama-vision", "ollama-door-vision"):
             continue
         table = (
             getattr(settings, _provider_attr(name), None)
@@ -1253,6 +1402,16 @@ def _apply_tables(settings: Settings, raw: dict) -> Settings:
         )
         k.max_file_mb = max(0.05, float(kb.get("max_file_mb", k.max_file_mb)))
 
+    om = raw.get("openmanus", {})
+    if om:
+        o = settings.openmanus
+        o.enabled = _as_bool(om.get("enabled", o.enabled), "openmanus.enabled")
+        o.home = str(om.get("home", o.home))
+        o.workspace = str(om.get("workspace", o.workspace))
+        o.ceiling = str(om.get("ceiling", o.ceiling))
+        o.connect_timeout = max(1.0, float(om.get("connect_timeout", o.connect_timeout)))
+        o.request_timeout = max(1.0, float(om.get("request_timeout", o.request_timeout)))
+
     dn = raw.get("daemon", {})
     if dn:
         d = settings.daemon
@@ -1271,6 +1430,7 @@ def _apply_tables(settings: Settings, raw: dict) -> Settings:
         c = settings.camera
         c.enabled = _as_bool(cam.get("enabled", c.enabled), "camera.enabled")
         c.camera_index = str(cam.get("camera_index", c.camera_index))
+        c.urls = str(cam.get("urls", c.urls))
         c.width = int(cam.get("width", c.width))
         c.height = int(cam.get("height", c.height))
         c.fps = float(cam.get("fps", c.fps))
@@ -1289,6 +1449,115 @@ def _apply_tables(settings: Settings, raw: dict) -> Settings:
         )
         v.keep_frames = _as_bool(vis.get("keep_frames", v.keep_frames), "vision.keep_frames")
         v.timeout = float(vis.get("timeout_seconds", v.timeout))
+
+    door = raw.get("door_watch", {})
+    if door:
+        d = settings.door_watch
+        d.enabled = _as_bool(door.get("enabled", d.enabled), "door_watch.enabled")
+        d.snapshot_url = str(door.get("snapshot_url", d.snapshot_url))
+        raw_roi = door.get("roi", d.roi)
+        if isinstance(raw_roi, (list, tuple)) and len(raw_roi) == 4:
+            left = max(0.0, min(1.0, float(raw_roi[0])))
+            top = max(0.0, min(1.0, float(raw_roi[1])))
+            width = max(0.01, min(1.0 - left, float(raw_roi[2])))
+            height = max(0.01, min(1.0 - top, float(raw_roi[3])))
+            d.roi = (left, top, width, height)
+        d.poll_interval_seconds = max(
+            0.1, float(door.get("poll_interval_seconds", d.poll_interval_seconds))
+        )
+        d.motion_threshold = int(door.get("motion_threshold", d.motion_threshold))
+        d.motion_ratio = max(
+            0.001, min(1.0, float(door.get("motion_ratio", d.motion_ratio)))
+        )
+        d.debounce_seconds = max(
+            0.0, float(door.get("debounce_seconds", d.debounce_seconds))
+        )
+        d.cooldown_seconds = max(
+            0.0, float(door.get("cooldown_seconds", d.cooldown_seconds))
+        )
+        d.direction_cooldown_seconds = max(
+            0.0,
+            float(
+                door.get("direction_cooldown_seconds", d.direction_cooldown_seconds)
+            ),
+        )
+        d.buffer_seconds = max(
+            0.5, float(door.get("buffer_seconds", d.buffer_seconds))
+        )
+        d.vlm_retries = max(
+            0, int(door.get("vlm_retries", d.vlm_retries))
+        )
+        d.max_decision_age_seconds = max(
+            0.5, float(door.get("max_decision_age_seconds", d.max_decision_age_seconds))
+        )
+        d.prefer_provider = str(door.get("prefer_provider", d.prefer_provider))
+        d.warmup_url = str(door.get("warmup_url", d.warmup_url))
+        d.warmup_model = str(door.get("warmup_model", d.warmup_model))
+        d.warmup_recheck_seconds = max(
+            0.0, float(door.get("warmup_recheck_seconds", d.warmup_recheck_seconds))
+        )
+        d.entry_message = str(door.get("entry_message", d.entry_message))
+        d.exit_message = str(door.get("exit_message", d.exit_message))
+        d.prompt = str(door.get("prompt", d.prompt))
+
+        orientation = str(
+            door.get("crossing_line_orientation", d.crossing_line_orientation)
+        ).strip().lower()
+        d.crossing_line_orientation = (
+            orientation if orientation in ("vertical", "horizontal") else "vertical"
+        )
+        d.crossing_line_position = max(
+            0.01, min(0.99, float(door.get("crossing_line_position", d.crossing_line_position)))
+        )
+        d.crossing_line_start = max(
+            0.0, min(0.99, float(door.get("crossing_line_start", d.crossing_line_start)))
+        )
+        d.crossing_line_end = max(
+            d.crossing_line_start + 0.01,
+            min(1.0, float(door.get("crossing_line_end", d.crossing_line_end))),
+        )
+        d.crossing_line_tolerance = max(
+            0.0,
+            min(
+                0.45,
+                float(door.get("crossing_line_tolerance", d.crossing_line_tolerance)),
+            ),
+        )
+        inside = str(door.get("crossing_inside_side", d.crossing_inside_side)).strip().lower()
+        valid_sides = (
+            ("left", "right")
+            if d.crossing_line_orientation == "vertical"
+            else ("top", "bottom")
+        )
+        d.crossing_inside_side = inside if inside in valid_sides else valid_sides[0]
+        d.candidate_max_distance = max(
+            0.02, float(door.get("candidate_max_distance", d.candidate_max_distance))
+        )
+        d.candidate_max_misses = max(
+            0, int(door.get("candidate_max_misses", d.candidate_max_misses))
+        )
+        d.candidate_history = max(
+            2, int(door.get("candidate_history", d.candidate_history))
+        )
+        d.candidate_min_side_samples = max(
+            1, int(door.get("candidate_min_side_samples", d.candidate_min_side_samples))
+        )
+        d.candidate_min_travel = max(
+            0.01, float(door.get("candidate_min_travel", d.candidate_min_travel))
+        )
+        d.candidate_rearm_seconds = max(
+            0.0, float(door.get("candidate_rearm_seconds", d.candidate_rearm_seconds))
+        )
+        d.candidate_min_area = max(
+            0.0001, float(door.get("candidate_min_area", d.candidate_min_area))
+        )
+        d.candidate_max_area = max(
+            d.candidate_min_area,
+            float(door.get("candidate_max_area", d.candidate_max_area)),
+        )
+        d.candidate_max_count = max(
+            1, int(door.get("candidate_max_count", d.candidate_max_count))
+        )
 
     return settings
 

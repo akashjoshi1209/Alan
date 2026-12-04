@@ -99,7 +99,7 @@ def test_provider_registry_custom_providers_loaded():
     reg = ProviderRegistry()
     names = reg.names()
     # custom_providers.json has 9 entries
-    custom_names = [n for n in names if n not in ("openai", "anthropic", "groq", "openrouter", "ollama", "ollama-vision")]
+    custom_names = [n for n in names if n not in ("openai", "anthropic", "groq", "openrouter", "ollama", "ollama-vision", "ollama-door-vision")]
     assert len(custom_names) == 9, f"Expected 9 custom providers, got {len(custom_names)}: {custom_names}"
 
 

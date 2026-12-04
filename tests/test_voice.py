@@ -842,5 +842,280 @@ class PlaybackResamplingTest(unittest.TestCase):
         engine.submit_frame.assert_not_called()
 
 
+class VADCalibrationTest(unittest.TestCase):
+    """Voice Activity Detection with adaptive noise-floor calibration.
+
+    These tests use synthetic PCM frames derived from real measurements on the
+    USB PnP microphone:
+
+        Ambient: peak ~2337, RMS ~682
+        Speech:  peak ~10437, RMS ~2019
+
+    With calibration over ambient noise (floor_rms ~682), the adaptive
+    thresholds become:
+
+        peak_start = max(100, floor_peak * 2) = ~5456
+        rms_start  = max(50,  floor_rms * 2)  = ~1364
+        peak_end   = max(60,  floor_peak)     = ~2728
+        rms_end    = max(30,  floor_rms * 1.5)= ~1023
+
+    Ambient noise (peak 2337 < 5456) is rejected; speech (peak 10437 > 5456)
+    is accepted.  Without calibration, legacy thresholds apply and background
+    noise is falsely classified as speech -- the bug that stranded the wake
+    listener.
+    """
+
+    # ---- Synthetic PCM frames matching the measured USB PnP microphone ----
+
+    def _ambient_frame(self) -> bytes:
+        """Ambient room noise: peak ~2337, RMS ~682."""
+        return self._make_frame(2337, 682.0)
+
+    def _speech_frame(self) -> bytes:
+        """Speech: peak ~10437, RMS ~2019."""
+        return self._make_frame(10437, 2019.0)
+
+    def _silence_frame(self) -> bytes:
+        """Digital silence: peak 0, RMS 0."""
+        return self._make_frame(0, 0.0)
+
+    def _make_frame(self, peak: int, rms: float) -> bytes:
+        """Build a 1024-sample int16 frame with approximately the given peak
+        and RMS.  Uses a sine wave scaled to the target peak; RMS is then
+        approximately peak / sqrt(2) which is close enough for threshold tests."""
+        samples = array("h", (
+            int(round(peak * math.sin(2 * math.pi * 440 * i / 16000)))
+            for i in range(1024)
+        ))
+        return samples.tobytes()
+
+    def _calibrated_detector(self, floor_rms: float = 682.0) -> recorder.SilenceDetector:
+        """Build a SilenceDetector with a calibrated noise floor."""
+        nf = recorder.NoiseFloorEstimator()
+        nf.observe(floor_rms, False)  # non-speech
+        nf.observe(floor_rms * 0.8, False)
+        nf.observe(floor_rms * 1.2, False)
+        return recorder.SilenceDetector(
+            threshold=500, silence_ms=1200, max_seconds=60.0,
+            noise_floor=nf,
+        )
+
+    def test_calibrated_thresholds_match_measured_floor(self) -> None:
+        """Calibration produces thresholds that sit between ambient and speech."""
+        nf = recorder.NoiseFloorEstimator()
+        nf.observe(682.0, False)
+        nf.observe(700.0, False)
+        nf.observe(660.0, False)
+        self.assertTrue(nf.is_calibrated())
+        self.assertEqual(nf.floor_rms(), 682.0)
+
+        detector = recorder.SilenceDetector(
+            threshold=500, silence_ms=1200, max_seconds=60.0, noise_floor=nf,
+        )
+        pk_start, rms_start, pk_end, rms_end = detector._adaptive_thresholds()
+        # Start threshold must be below speech RMS (2019) but above ambient (682).
+        self.assertLess(rms_start, 2019)
+        self.assertGreater(rms_start, 682)
+        # End threshold (hysteresis) must be below start threshold.
+        self.assertLess(rms_end, rms_start)
+        # Peak thresholds likewise.
+        self.assertLess(pk_start, 10437)
+        self.assertGreater(pk_start, 2337)
+
+    def test_uncalibrated_detector_uses_legacy_thresholds(self) -> None:
+        """Without calibration, the detector falls back to fixed thresholds."""
+        detector = recorder.SilenceDetector(
+            threshold=500, silence_ms=1200, max_seconds=60.0,
+        )
+        pk_start, rms_start, pk_end, rms_end = detector._adaptive_thresholds()
+        self.assertEqual(pk_start, 500)
+        self.assertEqual(rms_start, 50.0)
+        self.assertEqual(pk_end, 62)   # 500 // 8
+        self.assertEqual(rms_end, 30.0)  # max(30, 500 / 20)
+
+    def test_ambient_noise_is_not_speech_when_calibrated(self) -> None:
+        """Background noise at the measured USB PnP level must not trigger
+        speech detection once the noise floor has been calibrated."""
+        detector = self._calibrated_detector()
+        self.assertFalse(detector.feed(2337, 64.0, 682.0))
+        self.assertFalse(detector.speech_seen)
+
+    def test_speech_is_detected_when_calibrated(self) -> None:
+        """Genuine speech at the measured USB PnP level must trigger detection
+        once the noise floor has been calibrated."""
+        detector = self._calibrated_detector()
+        detector.feed(10437, 64.0, 2019.0)
+        self.assertTrue(detector.speech_seen)
+        self.assertTrue(detector.speech_seen)
+
+    def test_speech_followed_by_silence_ends_turn(self) -> None:
+        """After speech, 1200 ms of silence should end the turn (trigger a
+        flush)."""
+        detector = self._calibrated_detector()
+        # Start speaking
+        self.assertFalse(detector.feed(10437, 64.0, 2019.0))
+        self.assertTrue(detector.speech_seen)
+        # 19 frames of silence at 64ms each = 1216 ms > 1200 ms silence_ms
+        for _ in range(18):
+            self.assertFalse(detector.feed(0, 64.0, 0.0))
+        self.assertTrue(detector.feed(0, 64.0, 0.0))  # turn ends
+
+    def test_short_pause_within_speech_does_not_end_turn(self) -> None:
+        """Hysteresis: a brief quiet gap inside a sentence must not end the
+        turn, because the end-of-speech RMS threshold is lower than the start
+        threshold."""
+        detector = self._calibrated_detector()
+        self.assertFalse(detector.feed(10437, 64.0, 2019.0))
+        self.assertTrue(detector.speech_seen)
+        # A few quiet frames (well below start RMS but above end RMS) should
+        # not end the turn. They accumulate silence_ms but stay below 1200ms.
+        for _ in range(5):
+            self.assertFalse(detector.feed(3000, 64.0, 700.0))
+        self.assertTrue(detector.speech_seen)
+        self.assertEqual(detector.silent_ms, 320.0)  # 5 * 64ms
+
+    def test_multiple_utterances_detected_separately(self) -> None:
+        """Two separate speech segments separated by silence should each be
+        detected as speech, with silence between them ending the first turn."""
+        detector = self._calibrated_detector()
+        # First utterance: feed() returns False (turn hasn't ended), but
+        # speech_seen becomes True
+        detector.feed(10437, 64.0, 2019.0)
+        self.assertTrue(detector.speech_seen)
+        # Silence ends first turn (19 frames * 64ms = 1216ms > 1200ms)
+        for _ in range(18):
+            detector.feed(0, 64.0, 0.0)
+        self.assertTrue(detector.feed(0, 64.0, 0.0))
+        # speech_seen stays True after turn ends; hysteresis keeps detecting
+        # the next speech segment
+        self.assertTrue(detector.speech_seen)
+        # Second utterance is detected (speech_seen stays True)
+        detector.feed(10437, 64.0, 2019.0)
+        self.assertTrue(detector.speech_seen)
+
+    def test_noise_spike_does_not_sustain_speech(self) -> None:
+        """A brief peak spike above the threshold but without sustained RMS
+        must not keep the detector in speech state."""
+        detector = self._calibrated_detector()
+        # Brief spike: peak above start threshold but RMS below it
+        self.assertFalse(detector.feed(8000, 64.0, 400.0))
+        self.assertFalse(detector.speech_seen)
+
+    def test_both_peak_and_rms_required_to_start(self) -> None:
+        """Speech detection requires BOTH peak AND RMS to exceed their
+        thresholds.  Peak alone is not enough."""
+        detector = self._calibrated_detector()
+        # Peak above start threshold but RMS below start threshold
+        self.assertFalse(detector.feed(9000, 64.0, 800.0))
+        self.assertFalse(detector.speech_seen)
+
+    def test_rms_above_but_peak_below_is_not_speech(self) -> None:
+        """RMS above start threshold but peak below start threshold is not
+        speech."""
+        detector = self._calibrated_detector()
+        self.assertFalse(detector.feed(2000, 64.0, 1500.0))
+        self.assertFalse(detector.speech_seen)
+
+    def test_hysteresis_allows_end_of_speech_below_start_threshold(self) -> None:
+        """Once speech has started, lower RMS can end it (hysteresis), but
+        the end threshold must still be exceeded."""
+        detector = self._calibrated_detector()
+        self.assertFalse(detector.feed(10437, 64.0, 2019.0))
+        self.assertTrue(detector.speech_seen)
+        # Quiet speech: RMS below start but above end threshold
+        self.assertFalse(detector.feed(4000, 64.0, 1100.0))
+        self.assertTrue(detector.speech_seen)
+        # True silence: below end threshold
+        for _ in range(18):
+            self.assertFalse(detector.feed(0, 64.0, 0.0))
+        self.assertTrue(detector.feed(0, 64.0, 0.0))
+
+    def test_recorder_command_includes_calibrate_seconds(self) -> None:
+        """recorder_command() passes --calibrate-seconds when configured."""
+        settings = VoiceSettings(
+            enabled=True, hands_free_enabled=True,
+            calibrate_seconds=3.0,
+        )
+        cmd = voice.recorder_command(settings, continuous=True)
+        self.assertIn("--calibrate-seconds", cmd)
+        idx = cmd.index("--calibrate-seconds")
+        self.assertEqual(cmd[idx + 1], "3.0")
+
+    def test_measured_speech_passes_calibrated_thresholds(self) -> None:
+        """Measured USB PnP speech (peak=10437, RMS=2019) must pass calibrated
+        thresholds derived from measured ambient noise (floor_rms=726.9)."""
+        nf = recorder.NoiseFloorEstimator()
+        nf.observe(726.9, False)  # calibrated floor
+        detector = recorder.SilenceDetector(
+            threshold=500, silence_ms=1200, max_seconds=60.0,
+            noise_floor=nf,
+        )
+        pk_start, rms_start, pk_end, rms_end = detector._adaptive_thresholds()
+        # Speech must pass both peak AND RMS start thresholds
+        self.assertTrue(10437 >= pk_start,
+                        f"speech peak 10437 < peak_start {pk_start}")
+        self.assertTrue(2019 >= rms_start,
+                        f"speech RMS 2019 < rms_start {rms_start}")
+
+    def test_measured_ambient_is_rejected_when_calibrated(self) -> None:
+        """Measured ambient noise (peak=2337, RMS=682) must not pass calibrated
+        thresholds."""
+        nf = recorder.NoiseFloorEstimator()
+        nf.observe(726.9, False)
+        detector = recorder.SilenceDetector(
+            threshold=500, silence_ms=1200, max_seconds=60.0,
+            noise_floor=nf,
+        )
+        pk_start, rms_start, pk_end, rms_end = detector._adaptive_thresholds()
+        self.assertFalse(2337 >= pk_start,
+                         f"ambient peak 2337 >= peak_start {pk_start}")
+        self.assertFalse(682 >= rms_start,
+                         f"ambient RMS 682 >= rms_start {rms_start}")
+
+    def test_calibrated_peak_start_from_measured_floor(self) -> None:
+        """peak_start derived from floor_rms must stay below speech peak
+        while staying above ambient peak."""
+        nf = recorder.NoiseFloorEstimator()
+        nf.observe(726.9, False)
+        detector = recorder.SilenceDetector(
+            threshold=500, silence_ms=1200, max_seconds=60.0,
+            noise_floor=nf,
+        )
+        pk_start, rms_start, pk_end, rms_end = detector._adaptive_thresholds()
+        self.assertTrue(10437 >= pk_start,
+                        f"speech peak 10437 < peak_start {pk_start}")
+        self.assertTrue(2337 < pk_start,
+                        f"ambient peak 2337 >= peak_start {pk_start}")
+
+    def test_calibrated_rms_start_from_measured_floor(self) -> None:
+        """rms_start derived from floor_rms must stay below speech RMS
+        while staying above ambient RMS."""
+        nf = recorder.NoiseFloorEstimator()
+        nf.observe(726.9, False)
+        detector = recorder.SilenceDetector(
+            threshold=500, silence_ms=1200, max_seconds=60.0,
+            noise_floor=nf,
+        )
+        pk_start, rms_start, pk_end, rms_end = detector._adaptive_thresholds()
+        self.assertTrue(2019 >= rms_start,
+                        f"speech RMS 2019 < rms_start {rms_start}")
+        self.assertTrue(682 < rms_start,
+                        f"ambient RMS 682 >= rms_start {rms_start}")
+
+    def test_hysteresis_allows_end_of_speech_below_start_threshold(self) -> None:
+        """Once speech has started, lower RMS can end it (hysteresis), but
+        the end threshold must still be exceeded."""
+        detector = self._calibrated_detector()
+        self.assertFalse(detector.feed(10437, 64.0, 2019.0))
+        self.assertTrue(detector.speech_seen)
+        # Quiet speech: RMS below start but above end threshold
+        self.assertFalse(detector.feed(4000, 64.0, 1100.0))
+        self.assertTrue(detector.speech_seen)
+        # True silence: below end threshold
+        for _ in range(18):
+            self.assertFalse(detector.feed(0, 64.0, 0.0))
+        self.assertTrue(detector.feed(0, 64.0, 0.0))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -93,6 +93,7 @@ _ACTION_TO_TOOL = {
     "vibecoder_delegate": "vibecoder.delegate",
     "vibecoder_inspect": "vibecoder.inspect",
     "vibecoder_report": "vibecoder.report",
+    "openmanus_delegate": "openmanus.run_task",
     "schedule_add": "schedule.add",
     "schedule_list": "schedule.list",
     "schedule_remove": "schedule.remove",
@@ -219,6 +220,19 @@ _CODING_CHANGE = re.compile(
     r"rewrite|migrate|replace|patch|upgrade|introduce|clean up|tidy|"
     r"write|create|change|edit|correct|port)\b",
     re.I,
+)
+#: Explicit OpenManus delegation. Requires an explicit naming ("use OpenManus")
+#: so ordinary research and coding still use Alan's own tools. Complex
+#: multi-step external tasks (research with comparison, browser navigation,
+#: sandboxed Python) can also be routed here when OpenManus is enabled.
+_OPENMANUS = re.compile(
+    r"\b(openmanus|delegate to openmanus|use openmanus|openmanus agent|"
+    r"openmanus run|run via openmanus)\b",
+    re.I,
+)
+_OPENMANUS_NEGATION = re.compile(
+    r"\b(?:do\s+not|don't|never|not|no)\b.{0,80}?\bopenmanus\b"
+    r"|\bopenmanus\b.{0,80}?\b(?:do\s+not|don't|never|not|no)\b", re.I
 )
 #: Names Vibecoder directly. Checked before :data:`_CODING` so an explicit "ask
 #: vibecoder to ..." is never reworded into something else.
@@ -1606,6 +1620,28 @@ class HeuristicPlanner(Planner):
                     else "request is about code but asks for no change; read-only "
                          "delegation"
                 ),
+            )
+
+        # OpenManus delegation: explicit naming or clearly complex external
+        # research (compare/versus/sources with multiple sources). Ordinary
+        # research keeps using Alan's own search_web path below.
+        if not _OPENMANUS_NEGATION.search(text) and (
+            _OPENMANUS.search(text)
+            or bool(re.search(r"\b(compare|versus|vs\.?|at least \d+ sources|"
+                              r"multiple sources|three sources|credible sources)\b", text, re.I))
+        ):
+            steps = [
+                Step("openmanus_delegate", "Delegate to OpenManus",
+                     {"task": text}, RiskLevel.LOW_RISK),
+            ]
+            return Plan(
+                goal=f"OpenManus delegation: {text[:80]}",
+                steps=steps,
+                category=ModelCategory.REASONING,
+                intent="openmanus_delegate",
+                complexity=3,
+                rationale="request names OpenManus or asks for multi-source comparison",
+                direct_result=True,
             )
 
         if _RESEARCH.search(text):

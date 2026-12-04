@@ -47,6 +47,12 @@ def _desktop_services_external() -> bool:
     return os.environ.get("ALAN_DESKTOP_SERVICES_EXTERNAL", "").strip() == "1"
 
 
+def _always_on_mode() -> bool:
+    """True when launched by the watchdog; closing the window only hides it."""
+    value = os.environ.get("ALAN_ALWAYS_ON", "").strip().lower()
+    return value in {"1", "true", "yes"}
+
+
 class AlanNeonWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -74,6 +80,13 @@ class AlanNeonWindow(QMainWindow):
         self._audio_proc = None
         self._audio_job = None
         self._startup_failed = False
+        self._always_on = _always_on_mode()
+        self._quit_from_tray = False
+        #: Structured shutdown diagnostics.
+        self._shutdown_reason: str | None = None
+        self._shutdown_initiated_at: float | None = None
+        self._shutdown_initiator: str | None = None
+        self._shutdown_cleanup_done = False
 
         self.view = QWebEngineView()
         self.setCentralWidget(self.view)
@@ -116,8 +129,9 @@ class AlanNeonWindow(QMainWindow):
         menu = QMenu()
         show_act = menu.addAction("Show")
         show_act.triggered.connect(self.show)
-        quit_act = menu.addAction("Quit")
-        quit_act.triggered.connect(self.close)
+        quit_label = "Quit Alan" if self._always_on else "Quit"
+        quit_act = menu.addAction(quit_label)
+        quit_act.triggered.connect(self.quit_from_tray)
         self.tray.setContextMenu(menu)
         self.tray.show()
 
@@ -161,12 +175,76 @@ class AlanNeonWindow(QMainWindow):
         # Hands-free starts on the first real show, not during construction:
         # headless tests and startup-failure paths must not open a microphone.
         self._hands_free_started = False
+        #: Foreground activation attempted once per window lifetime.
+        self._foreground_activated = False
 
     def showEvent(self, event):
         super().showEvent(event)
+        # Restore from minimized and bring to the front.  This matters
+        # especially when Alan is launched by the wake listener: the user
+        # may be in another application and needs the window to appear.
+        if not self._foreground_activated:
+            self._foreground_activated = True
+            try:
+                self.showNormal()
+                self.raise_()
+                self.activateWindow()
+                # Safe Win32 foreground activation.  Windows may deny
+                # focus-stealing if the calling process is not in the
+                # foreground; that is expected and handled below.
+                hwnd = int(self.winId())
+                if hwnd:
+                    result = ctypes.windll.user32.SetForegroundWindow(hwnd)
+                    if result:
+                        logger.info(
+                            "[wake] foreground activation succeeded pid=%s hwnd=%s",
+                            os.getpid(), hwnd,
+                        )
+                    else:
+                        # Fallback: flash the taskbar button so the user
+                        # notices Alan is ready even without focus theft.
+                        self._flash_taskbar(hwnd)
+                        logger.warning(
+                            "[wake] foreground activation denied; taskbar "
+                            "flash used pid=%s hwnd=%s", os.getpid(), hwnd,
+                        )
+            except Exception as exc:  # pragma: no cover - defensive
+                logger.exception("[wake] foreground activation failed: %s", exc)
         if not self._hands_free_started:
             self._hands_free_started = True
             self._start_hands_free()
+
+    def _flash_taskbar(self, hwnd: int) -> None:
+        """Flash the taskbar button as a non-intrusive attention indicator.
+
+        Used when SetForegroundWindow is denied by Windows focus-stealing
+        restrictions.  Flashes 3 times with a short pause between flashes.
+        """
+        try:
+            FLASHW_TRAY = 0x00000002
+            FLASHW_TIMER = 0x00000004
+            FLASHW_TRAY_AND_TIMER = FLASHW_TRAY | FLASHW_TIMER
+            FLASHW_STOP = 0x00000000
+
+            class FLASHWINFO(ctypes.Structure):
+                _fields_ = [
+                    ("cbSize", ctypes.c_uint),
+                    ("hwnd", ctypes.c_void_p),
+                    ("dwFlags", ctypes.c_uint),
+                    ("uCount", ctypes.c_uint),
+                    ("dwTimeout", ctypes.c_uint),
+                ]
+
+            fwi = FLASHWINFO(
+                cbSize=ctypes.sizeof(FLASHWINFO),
+                hwnd=hwnd,
+                dwFlags=FLASHW_TRAY_AND_TIMER,
+                uCount=3,
+                dwTimeout=0,
+            )
+            ctypes.windll.user32.FlashWindowEx(ctypes.byref(fwi))
+        except Exception:  # pragma: no cover - best effort
+            logger.exception("[wake] taskbar flash failed")
 
     def _log_startup_identity(self):
         """Record process identity for diagnostic reconstruction."""
@@ -277,6 +355,20 @@ class AlanNeonWindow(QMainWindow):
         # whisper sidecar on first mic use (keeps the machine cool when idle).
         ns.voice_sidecar = self
         ns.NeonHandler.voice_sidecar = self
+
+        # Door greetings are autonomous: the watcher owns its own snapshot
+        # source (Samsung only) and speaks through Neon's shared audio session.
+        # A missing or disabled watcher must never block desktop startup.
+        try:
+            door_watch = getattr(self.alan.runtime, "door_watch", None)
+            if door_watch is not None:
+                door_watch.set_speaker(self.speech_output.speak)
+                door_watch.start()
+                logger.info("Samsung door watch started")
+            else:
+                logger.info("Door watch unavailable; continuing without it")
+        except Exception as exc:  # noqa: BLE001 - optional subsystem
+            logger.exception("Door watch start failed: %s", exc)
 
     def _start_tts_sidecar(self):
         """Start the TTS sidecar so Alan can speak his replies aloud.
@@ -828,8 +920,45 @@ class AlanNeonWindow(QMainWindow):
         except Exception:
             logger.exception("[hands-free] stop failed")
 
+    def quit_from_tray(self):
+        """Exit deliberately from the tray, even in always-on mode."""
+        self._record_shutdown(reason="USER_TRAY_EXIT", initiator="tray_quit_action")
+        self._quit_from_tray = True
+        self.close()
+
+    def _record_shutdown(self, reason: str, initiator: str) -> None:
+        """Record one structured shutdown event.  Idempotent."""
+        if self._shutdown_cleanup_done:
+            return
+        self._shutdown_cleanup_done = True
+        import platform
+        try:
+            parent = os.getppid()
+        except Exception:
+            parent = None
+        self._shutdown_reason = reason
+        self._shutdown_initiator = initiator
+        self._shutdown_initiated_at = time.monotonic()
+        logger.info(
+            "SHUTDOWN reason=%s initiator=%s pid=%s ppid=%s exe=%s python=%s "
+            "state_entry=%.3fs",
+            reason, initiator, os.getpid(), parent, sys.executable,
+            platform.python_version(),
+            self._shutdown_initiated_at,
+        )
 
     def closeEvent(self, event):
+        if self._always_on and not self._quit_from_tray:
+            # The window close button is not a shutdown request in always-on
+            # mode. Keep the HTTP server and door watcher alive in the tray.
+            self.hide()
+            event.ignore()
+            return
+        if not self._shutdown_cleanup_done:
+            self._record_shutdown(
+                reason="USER_WINDOW_CLOSE",
+                initiator="closeEvent",
+            )
         self._stop_hands_free()
         if not _desktop_services_external():
             self._stop_tts_sidecar()
@@ -848,6 +977,12 @@ class AlanNeonWindow(QMainWindow):
                 try:
                     self.alan.stop_scheduler()
                     self.alan.stop_telegram()
+                except Exception:
+                    pass
+                try:
+                    door_watch = getattr(self.alan.runtime, "door_watch", None)
+                    if door_watch is not None:
+                        door_watch.stop()
                 except Exception:
                     pass
         if self.httpd:

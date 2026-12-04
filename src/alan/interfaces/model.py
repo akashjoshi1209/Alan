@@ -195,7 +195,10 @@ def as_model_provider(provider: Any) -> ModelProvider:
     except (TypeError, ValueError):
         priority_value = 100
 
-    local = bool(getattr(inner, "name", "") in {"ollama", "ollama-vision"})
+    local = bool(
+        getattr(inner, "name", "")
+        in {"ollama", "ollama-vision", "ollama-door-vision"}
+    )
 
     class _Adapted(ModelProvider):
         _priority: int = 100

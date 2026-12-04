@@ -211,6 +211,10 @@ def recorder_command(
         # which is what the doctor and the tests both read.
         "--device", str(settings.device),
     ]
+    # The persisted device name is resolved to an index inside the recorder;
+    # spelling it out here keeps the command a complete record of the request.
+    if getattr(settings, "input_device", ""):
+        command += ["--device-name", settings.input_device]
     if continuous:
         command.append("--continuous")
     if no_speech_seconds is not None:
@@ -226,7 +230,52 @@ def recorder_command(
         command += ["--prompt", settings.prompt]
     # The API key is deliberately NOT in argv: every process on this machine
     # can read a command line. listen_via_recorder passes it via WF_API_KEY.
+    # Calibration seconds: the recorder samples ambient audio before enabling
+    # VAD, so it sets thresholds above the measured noise floor.
+    if getattr(settings, "calibrate_seconds", 0.0) > 0:
+        command += ["--calibrate-seconds", str(settings.calibrate_seconds)]
     return command
+
+
+def list_input_devices(
+    *,
+    popen: Callable[..., "subprocess.Popen[str]"] = subprocess.Popen,
+) -> tuple[bool, list[dict], str]:
+    """Enumerate input devices through the sidecar interpreter.
+
+    The main .venv deliberately does not import PyAudio, so device discovery
+    runs under ``env\\whisper\\python`` using the recorder's own device
+    enumeration. Returns ``(ok, devices, error)`` where ``devices`` is a list
+    of ``{"index": int, "name": str}``.
+    """
+    command = [str(RECORDER_PY), str(RECORDER), "--list-input-devices"]
+    try:
+        process = popen(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+    except OSError as exc:  # pragma: no cover - environment problem
+        return False, [], f"could not enumerate input devices: {redact(str(exc))}"
+    try:
+        stdout, stderr = process.communicate(timeout=15.0)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.communicate()
+        return False, [], "input device enumeration timed out"
+    except OSError as exc:  # pragma: no cover - environment problem
+        return False, [], f"input device enumeration failed: {redact(str(exc))}"
+    if process.returncode != 0 or not stdout.strip():
+        return False, [], stderr.strip() or "input device enumeration failed"
+    try:
+        payload = json.loads(stdout)
+    except ValueError as exc:  # pragma: no cover - parser mismatch
+        return False, [], f"unexpected device list output: {redact(str(exc))}"
+    devices = payload.get("devices") if isinstance(payload, dict) else None
+    if not isinstance(devices, list):
+        return False, [], "unexpected device list output"
+    return True, devices, ""
 
 
 def listen(

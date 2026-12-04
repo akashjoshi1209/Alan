@@ -19,7 +19,8 @@ import subprocess
 import threading
 import time
 from dataclasses import dataclass
-from typing import Callable
+from enum import Enum
+from typing import Callable, Optional
 
 logger = logging.getLogger("alan.desktop.hands_free")
 
@@ -48,6 +49,26 @@ _OFF_RE = re.compile(
 )
 
 
+class VoiceSessionState(Enum):
+    """Conversational session lifecycle for Voice Mode.
+
+    Only the manager owns transitions; the state machine's ``decide()`` is a
+    pure input rule that recommends an action for one transcript.
+    """
+
+    DISABLED = "disabled"      # Voice Mode off; no capture.
+    STARTING = "starting"      # Sidecar/recorder being brought up.
+    IDLE = "idle"              # Session active, waiting for speech.
+    LISTENING = "listening"    # Recorder open, capturing audio.
+    USER_SPEAKING = "user_speaking"  # VAD: speech in progress.
+    PROCESSING = "processing"  # Final transcript sent to the orchestrator.
+    ALAN_SPEAKING = "alan_speaking"  # TTS playback in progress.
+    INTERRUPTING = "interrupting"    # Barge-in: stopping playback, clearing stale state.
+    RECOVERING = "recovering"  # Recorder/sidecar down; attempting recovery.
+    ERROR = "error"            # Recovery failed; needs user action.
+    STOPPING = "stopping"      # Session being torn down.
+
+
 @dataclass(frozen=True)
 class Decision:
     """What the state machine wants the manager to do with one utterance."""
@@ -58,16 +79,67 @@ class Decision:
 
 
 class HandsFreeStateMachine:
-    """Pure wake/off/active-utterance rules, safe to test without audio."""
+    """Conversational turn rules, safe to test without audio.
+
+    Inside an active Voice Mode session the wake phrase is NOT required
+    between turns: any finalised transcript is treated as a command. The wake
+    phrase only activates Voice Mode from DISABLED. The off phrase ends the
+    session. While Alan is speaking, only wake/off may interrupt (no AEC yet).
+    """
 
     def __init__(self) -> None:
-        self.enabled = False
-        self.awake = False
+        self.session_state = VoiceSessionState.DISABLED
+        self._awake_for_command = False  # legacy compatibility: wake-gated turn
 
-    def set_enabled(self, value: bool) -> None:
-        self.enabled = bool(value)
-        if not self.enabled:
-            self.awake = False
+    def activate(self) -> None:
+        self.session_state = VoiceSessionState.IDLE
+
+    def deactivate(self) -> None:
+        self.session_state = VoiceSessionState.DISABLED
+        self._awake_for_command = False
+
+    def set_listening(self) -> None:
+        if self.session_state in (
+            VoiceSessionState.DISABLED,
+            VoiceSessionState.STOPPING,
+        ):
+            return
+        self.session_state = VoiceSessionState.LISTENING
+
+    def set_idle(self) -> None:
+        if self.session_state == VoiceSessionState.DISABLED:
+            return
+        self.session_state = VoiceSessionState.IDLE
+
+    def set_processing(self) -> None:
+        self.session_state = VoiceSessionState.PROCESSING
+
+    def set_alan_speaking(self) -> None:
+        self.session_state = VoiceSessionState.ALAN_SPEAKING
+
+    def set_interrupting(self) -> None:
+        self.session_state = VoiceSessionState.INTERRUPTING
+
+    def set_recovering(self) -> None:
+        self.session_state = VoiceSessionState.RECOVERING
+
+    def set_error(self) -> None:
+        self.session_state = VoiceSessionState.ERROR
+
+    def set_idle_after_speaking(self) -> None:
+        """Return to LISTENING after Alan finishes speaking.
+
+        Called from the playback-finished callback so the session does not
+        remain stuck in ALAN_SPEAKING once TTS has drained.
+        """
+        if self.session_state in (
+            VoiceSessionState.ALAN_SPEAKING,
+            VoiceSessionState.PROCESSING,
+        ):
+            self.session_state = VoiceSessionState.LISTENING
+
+    def is_active(self) -> bool:
+        return self.session_state != VoiceSessionState.DISABLED
 
     def decide(self, text: str, *, speaking: bool = False) -> Decision:
         text = (text or "").strip()
@@ -75,41 +147,49 @@ class HandsFreeStateMachine:
             return Decision("ignore")
 
         if _OFF_RE.search(text):
-            self.set_enabled(False)
+            self.deactivate()
             return Decision("off", stop_speech=True)
 
         wake = _WAKE_RE.search(text)
         if wake:
-            self.enabled = True
-            self.awake = True
+            # Wake phrase activates Voice Mode from DISABLED; inside a session
+            # it also acts as a same-breath command / barge-in.
+            if not self.is_active():
+                self.activate()
             remainder = text[wake.end():].strip()
-            # A same-breath command is passed through verbatim; an explicit
-            # "stop" is also a valid barge-in while Alan is talking.
             stop_speech = bool(speaking) or bool(
                 re.search(r"\bstop\b", remainder, re.IGNORECASE)
             )
             return Decision("wake", remainder, stop_speech)
 
-        # Without acoustic echo cancellation, Alan's own playback will be
-        # transcribed. Only the wake and off phrases may interrupt it.
+        # While Alan is speaking there is no AEC, so ordinary playback audio
+        # would be transcribed as the user. Only wake/off interrupt.
         if speaking:
             return Decision("ignore")
 
-        # ``enabled`` only says the recorder is allowed to run. Commands need
-        # the explicit wake phrase first; after that ``awake`` stays true until
-        # an off phrase or stop.
-        if self.awake:
+        # Active conversational session: any finalised transcript is a command.
+        # No wake phrase is required between turns.
+        if self.is_active():
             return Decision("command", text)
+
+        # DISABLED and not a wake/off phrase: ignore.
         return Decision("ignore")
 
 
 def parse_transcript_line(line: str) -> dict | None:
-    """Return a recorder ``transcript`` payload, or None for diagnostics."""
+    """Return a recorder ``transcript`` or ``partial`` payload, or None.
+
+    ``type == "transcript"`` is a finalised utterance -- safe to dispatch.
+    ``type == "partial"`` is live recognition feedback -- never dispatched,
+    used only for UI feedback.
+    """
     try:
         payload = json.loads(line)
     except (TypeError, ValueError):
         return None
-    if not isinstance(payload, dict) or payload.get("type") != "transcript":
+    if not isinstance(payload, dict):
+        return None
+    if payload.get("type") not in ("transcript", "partial"):
         return None
     text = payload.get("text")
     if not isinstance(text, str):
@@ -139,6 +219,11 @@ class HandsFreeManager:
         max_restarts: int = 3,
         stable_run_seconds: float = 10.0,
         stop_wait_seconds: float = 5.0,
+        flap_window_seconds: float = 5.0,
+        max_flaps: int = 5,
+        dedup_window_seconds: float = 2.0,
+        echo_tail_seconds: float = 0.5,
+        on_playback_finished: Optional[Callable[..., None]] = None,
     ) -> None:
         self.settings = settings
         self._command_builder = command_builder
@@ -162,6 +247,14 @@ class HandsFreeManager:
         self.max_restarts = max(0, int(max_restarts))
         self.stable_run_seconds = max(0.0, float(stable_run_seconds))
         self.stop_wait_seconds = max(0.0, float(stop_wait_seconds))
+        # Circuit breaker: a recorder that exits within the flap window right
+        # after spawn (for example, no usable microphone) must not spin forever.
+        self.flap_window_seconds = max(0.0, float(flap_window_seconds))
+        self.max_flaps = max(0, int(max_flaps))
+        self._consecutive_flaps = 0
+        self._recovery_paused = False
+        self._last_exit_code: int | None = None
+        self._last_exit_reason = ""
         self._stopping = False
         self._health_stop = threading.Event()
         self._health_generation = 0
@@ -170,9 +263,32 @@ class HandsFreeManager:
         self._spawned_at: float | None = None
         self._status_note = "hands-free is off"
         self._last_transcript = ""
+        self._last_partial = ""
+        self._last_dispatched_transcript = ""
+        self._last_dispatched_at: float = 0.0
+        self.dedup_window_seconds = max(0.0, float(dedup_window_seconds))
         self._last_decision = ""
         self._last_action = ""
         self._last_error = ""
+        # Called (best-effort) when TTS playback drains, so the session
+        # returns to LISTENING instead of staying stuck in ALAN_SPEAKING.
+        self._on_playback_finished = on_playback_finished
+        #: Half-duplex echo protection. During TTS playback, microphone
+        #: transcripts are discarded so Alan's own voice is never treated
+        #: as user input.  An echo tail after playback prevents stale
+        #: delayed transcripts from entering the pipeline.
+        self._capture_paused = False
+        self._echo_tail_until: float | None = None
+        self.echo_tail_seconds = max(0.0, float(echo_tail_seconds))
+        #: Exactly-once guard for playback completion callbacks.  A stale
+        #: callback from an older TTS generation must not pause/resume the mic
+        #: or move the conversation state after a newer turn has begun.
+        self._last_playback_request_id = ""
+        self._expected_playback_request_id = ""
+        #: Microphone mute state.  Separate from voice_session_active:
+        #: muting pauses mic input but keeps the session, conversation
+        #: history, and TTS output alive.
+        self._microphone_muted = False
 
     def owns_mic(self) -> bool:
         with self._state_lock:
@@ -191,6 +307,202 @@ class HandsFreeManager:
                 self._control_path = ""
             return self._mic_owned
 
+    @staticmethod
+    def _monotonic() -> float:
+        """Clock seam used by the echo-tail guard."""
+        return time.monotonic()
+
+    def capture_paused(self) -> bool:
+        """True while microphone transcripts are being discarded during TTS."""
+        with self._state_lock:
+            if self._capture_paused:
+                return True
+            if (
+                self._echo_tail_until is not None
+                and self._monotonic() < self._echo_tail_until
+            ):
+                return True
+            return False
+
+    def _stop_capture_locked(self, *, note: str) -> tuple[object | None, str]:
+        """Detach the live recorder from the manager under the state lock.
+
+        The health monitor is generation-stamped before the recorder is
+        stopped, otherwise it would immediately respawn the microphone in the
+        middle of TTS playback.
+        """
+        self._capture_paused = True
+        self._echo_tail_until = None
+        self._status_note = note
+        self._health_generation += 1
+        self._health_stop.set()
+        process = self._process
+        control_path = self._control_path
+        self._process = None
+        self._control_path = ""
+        self._threads = []
+        return process, control_path
+
+    def _finish_capture_stop(
+        self, process: object | None, control_path: str, *, note: str
+    ) -> None:
+        """Ask the recorder to stop, wait for it, then free the mic lock."""
+        if process is not None and control_path:
+            try:
+                self._write_control(control_path, "stop")
+            except Exception:
+                logger.exception("[hands-free] capture stop request failed")
+        if process is not None:
+            self._wait_for_recorder_exit(process)
+        with self._state_lock:
+            self._release_mic_locked()
+        logger.info("[hands-free] %s", note)
+
+    def pause_capture(self) -> None:
+        """Stop microphone capture before TTS playback begins.
+
+        Stops the real recorder subprocess so no microphone frames reach
+        Whisper while Alan is speaking.  The mic lock is released and
+        re-acquired when capture resumes.  The voice session stays active.
+        """
+        with self._state_lock:
+            process, control_path = self._stop_capture_locked(
+                note="microphone paused during playback"
+            )
+        self._finish_capture_stop(
+            process, control_path, note="capture paused: recorder stopped"
+        )
+
+    def resume_capture(self) -> None:
+        """Resume microphone capture after TTS playback and the echo tail."""
+        with self._state_lock:
+            if self._microphone_muted:
+                return
+            self._capture_paused = False
+            self._echo_tail_until = self._monotonic() + self.echo_tail_seconds
+            self._status_note = "echo tail; microphone resumes shortly"
+        ok, note = self._spawn(reset_failures=True)
+        if ok:
+            self._ensure_health_thread()
+        else:
+            with self._state_lock:
+                self._status_note = note
+            logger.warning("[hands-free] capture resume failed: %s", note)
+
+    def release_capture(self) -> None:
+        """Clear playback gating and always restart capture on failure.
+
+        Called when synthesis/playback refuses or fails.  A failure must never
+        leave the microphone paused forever.
+        """
+        with self._state_lock:
+            was_paused = self._capture_paused
+            self._echo_tail_until = None
+            self._capture_paused = False
+            if self._microphone_muted:
+                return
+            if self._state.is_active():
+                self._status_note = "hands-free listening"
+        ok, note = self._spawn(reset_failures=True) if was_paused else (True, "")
+        if ok:
+            self._ensure_health_thread()
+        elif not ok:
+            with self._state_lock:
+                self._status_note = note
+            logger.warning("[hands-free] capture release failed: %s", note)
+
+    def mute_microphone(self) -> bool:
+        """Mute microphone input without ending the voice session."""
+        with self._state_lock:
+            if not self._state.is_active():
+                return False
+            self._microphone_muted = True
+            process, control_path = self._stop_capture_locked(note="microphone muted")
+        self._finish_capture_stop(process, control_path, note="microphone muted")
+        return True
+
+    def unmute_microphone(self) -> bool:
+        """Unmute microphone input and resume listening in the same session."""
+        with self._state_lock:
+            if not self._microphone_muted:
+                return False
+            self._microphone_muted = False
+            self._capture_paused = False
+            self._echo_tail_until = None
+            self._status_note = "hands-free listening"
+        ok, note = self._spawn(reset_failures=True)
+        if not ok:
+            with self._state_lock:
+                self._status_note = note
+            logger.warning("[hands-free] unmute restart failed: %s", note)
+            return False
+        self._ensure_health_thread()
+        logger.info("[hands-free] microphone unmuted")
+        return True
+
+    def is_microphone_muted(self) -> bool:
+        """True when the microphone is muted but the voice session is active."""
+        with self._state_lock:
+            return self._microphone_muted
+
+    def set_idle_after_speaking(self) -> None:
+        """Return to LISTENING when the current playback generation drains."""
+        with self._state_lock:
+            self._state.set_idle_after_speaking()
+
+    def begin_playback_request(self, request_id: object) -> None:
+        """Remember the one TTS request whose completion may release the mic."""
+        with self._state_lock:
+            self._expected_playback_request_id = str(request_id or "")
+
+    def on_playback_started(self, request_id: object = None) -> None:
+        """Claim ``ALAN_SPEAKING`` only for the current playback request."""
+        request = str(request_id or "")
+        with self._state_lock:
+            if self._stopping or not self._state.is_active():
+                return
+            expected = self._expected_playback_request_id
+            if expected and request and request != expected:
+                return
+            if request and not expected:
+                self._expected_playback_request_id = request
+            self._state.set_alan_speaking()
+
+    def on_playback_finished(
+        self, request_id: object = None, ok: bool = True, note: str = ""
+    ) -> None:
+        """Exactly-once, stale-safe completion hook from the TTS adapter."""
+        request = str(request_id or "")
+        with self._state_lock:
+            if self._stopping or not self._state.is_active():
+                return
+            expected = self._expected_playback_request_id
+            if expected and request and request != expected:
+                return
+            if request:
+                if request == self._last_playback_request_id:
+                    return
+                self._last_playback_request_id = request
+            if expected and request == expected:
+                self._expected_playback_request_id = ""
+            if note and not ok:
+                self._record(error=note)
+            should_resume = self._capture_paused and not self._microphone_muted
+        if should_resume:
+            self.resume_capture()
+        self.set_idle_after_speaking()
+
+    def list_input_devices(self) -> tuple[bool, list[dict], str]:
+        """Enumerate available microphones through the sidecar interpreter.
+
+        Delegates to ``alan.voice.list_input_devices`` which runs the recorder
+        interpreter (the only environment with PyAudio). Returns
+        ``(ok, devices, error)``.
+        """
+        from ..voice import list_input_devices as _voice_list_input_devices
+
+        return _voice_list_input_devices()
+
     def status(self) -> dict:
         with self._state_lock:
             process = self._process
@@ -200,19 +512,32 @@ class HandsFreeManager:
             note = self._status_note
             if not running and note.startswith("hands-free listening"):
                 note = (
-                    "hands-free enabled; recorder not running"
-                    if self._state.enabled
-                    else "hands-free is off"
+                    "voice mode enabled; recorder not running"
+                    if self._state.is_active()
+                    else "voice mode is off"
                 )
+            session_state = self._state.session_state.value
+            if self._recovery_paused:
+                session_state = "error"
+            elif not self._state.is_active():
+                session_state = "disabled"
             return {
-                "enabled": self._state.enabled,
-                "awake": self._state.awake,
+                "enabled": self._state.is_active(),
+                "session_state": session_state,
                 "running": running,
+                "recovery_paused": self._recovery_paused,
                 "note": note,
+                "device": getattr(self.settings, "device", -1),
+                "device_name": getattr(self.settings, "input_device", ""),
+                "last_exit_code": self._last_exit_code,
+                "last_exit_reason": self._last_exit_reason,
                 "last_transcript": self._last_transcript,
+                "last_partial": self._last_partial,
                 "last_decision": self._last_decision,
                 "last_action": self._last_action,
                 "last_error": self._last_error,
+                "capture_paused": self.capture_paused(),
+                "microphone_muted": self.is_microphone_muted(),
             }
 
     def _record(
@@ -276,6 +601,7 @@ class HandsFreeManager:
                     stderr=subprocess.PIPE,
                     text=True,
                     env=child_env,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
             except Exception as exc:
                 self._release_mic_locked()
@@ -285,8 +611,8 @@ class HandsFreeManager:
             self._process = process
             self._control_path = control_path
             self._mic_owned = True
-            self._state.set_enabled(True)
-            self._state.awake = False
+            self._state.activate()
+            self._state.set_listening()
             self._spawned_at = time.monotonic()
             self._status_note = "hands-free listening"
             self._threads = [
@@ -331,7 +657,7 @@ class HandsFreeManager:
         while not self._health_stop.wait(self.health_interval):
             with self._state_lock:
                 if (generation != self._health_generation
-                        or not self._state.enabled or not self._mic_owned):
+                        or not self._state.is_active() or not self._mic_owned):
                     return
                 process = self._process
             if process is None:
@@ -351,17 +677,48 @@ class HandsFreeManager:
     def _recover_exited(self, process, generation: int) -> None:
         with self._state_lock:
             if (generation != self._health_generation
-                    or self._process is not process or not self._state.enabled):
+                    or self._process is not process or not self._state.is_active()):
                 return
-            was_awake = self._state.awake
+            was_active = self._state.is_active()
+            try:
+                exit_code = process.poll()
+            except Exception:
+                exit_code = None
+            self._last_exit_code = exit_code
+            if exit_code is not None:
+                self._last_exit_reason = f"recorder exited with code {exit_code}"
+            else:
+                self._last_exit_reason = "recorder exited"
             # A recorder that survived a real session has earned a clean
             # failure budget. Immediate exits (for example, no microphone)
             # must accumulate so a broken device cannot spin forever.
             spawned_at = self._spawned_at
+            is_flap = False
+            if spawned_at is not None and (
+                time.monotonic() - spawned_at < self.flap_window_seconds
+            ):
+                is_flap = True
+                self._consecutive_flaps += 1
+            elif spawned_at is not None:
+                self._consecutive_flaps = 0
             if spawned_at is not None and (
                 time.monotonic() - spawned_at >= self.stable_run_seconds
             ):
                 self._restart_attempts = 0
+            # Circuit breaker: stop restarting when the recorder keeps flapping.
+            if self.max_flaps and self._consecutive_flaps >= self.max_flaps:
+                self._recovery_paused = True
+                self._state.deactivate()
+                self._release_mic_locked()
+                self._process = None
+                self._control_path = ""
+                self._spawned_at = None
+                self._status_note = "hands-free stopped after repeated recorder failures"
+                logger.error(
+                    "[hands-free] recovery paused after %s consecutive flaps",
+                    self._consecutive_flaps,
+                )
+                return
             self._release_mic_locked()
             self._process = None
             self._control_path = ""
@@ -372,7 +729,7 @@ class HandsFreeManager:
         if attempt > self.max_restarts:
             logger.error("[hands-free] recorder failed %s times; giving up", attempt - 1)
             with self._state_lock:
-                self._state.set_enabled(False)
+                self._state.deactivate()
                 self._spawned_at = None
                 self._status_note = "hands-free stopped after repeated recorder failures"
             return
@@ -384,8 +741,13 @@ class HandsFreeManager:
             if generation != self._health_generation:
                 return
             if ok:
-                self._state.awake = was_awake
+                if was_active:
+                    self._state.activate()
+                else:
+                    self._state.deactivate()
                 self._restart_attempts = attempt
+                self._consecutive_flaps = 0
+                self._recovery_paused = False
                 self._status_note = "hands-free listening (recovered)"
                 logger.warning("[hands-free] recorder recovered")
             else:
@@ -442,7 +804,7 @@ class HandsFreeManager:
             self._stopping = True
             self._health_generation += 1
             self._health_stop.set()
-            self._state.set_enabled(False)
+            self._state.deactivate()
             try:
                 self._stop_speaking()
             except Exception:
@@ -467,9 +829,15 @@ class HandsFreeManager:
             # A final transcript can land while stop() is waiting for the
             # recorder to release the mic. Re-assert the disabled state here so
             # that late wake/command decisions cannot re-enable hands-free.
-            self._state.set_enabled(False)
+            self._state.deactivate()
             self._stopping = False
             self._status_note = "hands-free stopped"
+            # Clear dedup state so a new session is not suppressed by a
+            # transcript dispatched in the previous session.
+            self._last_dispatched_transcript = ""
+            self._last_dispatched_at = 0.0
+            # Clear mute state so a new session starts unmuted.
+            self._microphone_muted = False
             logger.info("[hands-free] stopped")
             return True, self._status_note
 
@@ -482,6 +850,29 @@ class HandsFreeManager:
             return
 
         safe_text = _diagnostic_text(text)
+        msg_type = payload.get("type")
+
+        # If microphone capture is paused during TTS playback or in the
+        # echo tail, discard all transcripts so Alan's own voice is never
+        # treated as user input.  Partials are also discarded -- they would
+        # otherwise update the UI with words spoken by Alan himself.
+        if self.capture_paused():
+            logger.info(
+                "[hands-free] transcript discarded during playback: %s",
+                safe_text,
+            )
+            return
+
+        # Partials are live recognition feedback only -- never dispatched.
+        # They update the UI-facing partial preview so the operator can see
+        # words landing as they speak.
+        if msg_type == "partial":
+            with self._state_lock:
+                self._last_partial = safe_text
+            logger.info("[hands-free] partial: %s", safe_text)
+            return
+
+        # ``type == "transcript"`` is a finalised utterance: dispatch it.
         with self._state_lock:
             self._last_transcript = safe_text
             self._last_decision = ""
@@ -512,17 +903,72 @@ class HandsFreeManager:
 
             if decision.kind == "wake":
                 if decision.text:
-                    action = self._dispatch(decision.text)
+                    now = time.monotonic()
+                    with self._state_lock:
+                        is_dup = (
+                            decision.text == self._last_dispatched_transcript
+                            and now - self._last_dispatched_at
+                            <= self.dedup_window_seconds
+                        )
+                        if not is_dup:
+                            self._last_dispatched_transcript = decision.text
+                            self._last_dispatched_at = now
+                    if is_dup:
+                        action = "duplicate-suppressed"
+                    else:
+                        self._state.set_processing()
+                        try:
+                            action = self._dispatch(decision.text)
+                        except Exception as exc:
+                            action = "response-failed"
+                            self._record(error=exc)
+                            logger.exception("hands-free response failed")
+                            self._state.set_idle_after_speaking()
+                        else:
+                            # Do not claim ALAN_SPEAKING here.  The adapter
+                            # signals it when PCM is actually submitted to the
+                            # sidecar; completion returns us to LISTENING.
+                            pass
                 else:
                     action = "acknowledgement"
                     try:
-                        self._speak(ACKNOWLEDGEMENT)
+                        accepted = self._speak(ACKNOWLEDGEMENT)
+                        if accepted is False:
+                            action = "acknowledgement-refused"
+                            self._state.set_idle_after_speaking()
+                        # A real ack claims ALAN_SPEAKING only when its
+                        # playback-started callback fires.
                     except Exception as exc:
                         action = "acknowledgement-failed"
                         self._record(error=exc)
                         logger.exception("hands-free acknowledgement failed")
+                        self._state.set_idle_after_speaking()
             elif decision.kind == "command":
-                action = self._dispatch(decision.text)
+                now = time.monotonic()
+                with self._state_lock:
+                    is_dup = (
+                        decision.text == self._last_dispatched_transcript
+                        and now - self._last_dispatched_at
+                        <= self.dedup_window_seconds
+                    )
+                    if not is_dup:
+                        self._last_dispatched_transcript = decision.text
+                        self._last_dispatched_at = now
+                if is_dup:
+                    action = "duplicate-suppressed"
+                else:
+                    self._state.set_processing()
+                    try:
+                        action = self._dispatch(decision.text)
+                    except Exception as exc:
+                        action = "response-failed"
+                        self._record(error=exc)
+                        logger.exception("hands-free response failed")
+                        self._state.set_idle_after_speaking()
+                    else:
+                        if action in ("speech-refused", "response-failed"):
+                            self._state.set_idle_after_speaking()
+                        # Otherwise wait for the real playback-started signal.
 
         self._record(action=action)
         logger.info(
@@ -532,7 +978,12 @@ class HandsFreeManager:
 
     def _dispatch(self, text: str) -> str:
         try:
-            self._respond(text)
+            accepted = self._respond(text)
+            # An explicit False means the LLM/TTS path refused the turn. The
+            # chat reply may still exist, but Alan must not claim to be
+            # speaking and the mic must not remain paused.
+            if accepted is False:
+                return "speech-refused"
             return "dispatched"
         except Exception as exc:
             self._record(error=exc)

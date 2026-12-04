@@ -26,6 +26,9 @@ vendor/
 # Runtime knowledge graph and session state
 .ua/
 
+# Large model blobs (LFS or download-at-runtime; never committed to git)
+models/blobs/
+
 # Test and tool caches
 .pytest_cache/
 

@@ -209,6 +209,17 @@ class NeonSpeechLifecycleTest(unittest.TestCase):
     def _isinstance_speech_output(self):
         self.assertIsInstance(self.output, SpeechOutput)
 
+    def test_health_reports_queue_wait_and_speech_start_latency(self):
+        output = self._make_output()
+        self.assertTrue(output.speak("timed greeting"))
+        self.assertTrue(_wait_for(self.engine.finished.is_set))
+
+        health = output.health_check()
+        self.assertIn("last_queue_wait_ms", health)
+        self.assertIn("last_speech_start_ms", health)
+        self.assertGreaterEqual(health["last_queue_wait_ms"], 0.0)
+        self.assertGreaterEqual(health["last_speech_start_ms"], 0.0)
+
     def test_speak_opens_reservation_submits_pcm_and_releases_it(self):
         output = self._make_output()
         self._isinstance_speech_output()
@@ -377,6 +388,8 @@ class NeonTtsEndpointTest(unittest.TestCase):
             "note": "ready",
             "last_error": "",
             "engine": "http://127.0.0.1:8182",
+            "last_queue_wait_ms": 12.5,
+            "last_speech_start_ms": 345.0,
         }
         self.speech.is_playing.return_value = False
         patchers = [
@@ -400,6 +413,8 @@ class NeonTtsEndpointTest(unittest.TestCase):
         self.assertTrue(payload["sidecar_connected"])
         self.assertTrue(payload["playback_active"])
         self.assertFalse(payload["speaking"])
+        self.assertEqual(payload["last_queue_wait_ms"], 12.5)
+        self.assertEqual(payload["last_speech_start_ms"], 345.0)
 
     def test_post_tts_stop_calls_the_adapter(self):
         handler = _FakeHandler("/api/tts/stop", b"{}")

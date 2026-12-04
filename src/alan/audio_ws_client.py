@@ -364,6 +364,11 @@ class WebSocketClient:
                 break
             if opcode == OPCODE_CLOSE:
                 break
+            if opcode not in (OPCODE_TEXT, OPCODE_BINARY):
+                # PING was already answered in _read_frame; PONG and any other
+                # control frame carries no application payload. Dispatching it
+                # would feed a 20s server keepalive into the JSON decoder.
+                continue
             if self._on_message:
                 try:
                     self._on_message(payload, opcode == OPCODE_BINARY)

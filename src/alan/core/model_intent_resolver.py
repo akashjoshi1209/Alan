@@ -254,7 +254,7 @@ class ModelIntentResolver:
         if self._models:
             # Search for exact model ID match across all providers
             matches = []
-            for model_profile in self._models.all():
+            for model_profile in self._models.all().values():
                 if model_profile.model_id == text:
                     matches.append(model_profile)
                 elif model_profile.display_name == text:

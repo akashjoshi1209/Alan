@@ -5,9 +5,11 @@ import json
 import logging
 import os
 import re
+import inspect
 import subprocess
 import threading
 import time
+import uuid
 from datetime import datetime
 
 try:
@@ -25,6 +27,11 @@ except Exception:
     MemoryItem = None
     MemoryLevel = None
 
+try:
+    from alan.vision.engine import DEFAULT_ANALYSIS_PROMPT
+except Exception:
+    DEFAULT_ANALYSIS_PROMPT = "What do you see? Reply in one short sentence."
+
 # agent-vision-toolkit
 try:
     import sys as _sys
@@ -37,6 +44,7 @@ except Exception as _e:
     describe_image = None
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+import urllib.request
 from urllib.parse import urlparse
 from .credentials import (
     configure_provider_from_message,
@@ -872,11 +880,20 @@ def _tts_status_payload() -> dict:
         "enabled": False,
         "playable": False,
         "speaking": False,
+        "busy": False,
         "queued": False,
         "audible": False,
+        "tts_request_active": False,
+        "tts_generating": False,
+        "audio_queued": False,
+        "audio_playback_active": False,
+        "audio_playback_completed": False,
+        "request_id": "",
         "note": "speech output unavailable",
         "last_error": "",
         "engine": "",
+        "last_queue_wait_ms": 0.0,
+        "last_speech_start_ms": 0.0,
         "sidecar_connected": False,
         "playback_active": False,
     }
@@ -892,14 +909,27 @@ def _tts_status_payload() -> dict:
         "ok": bool(health.get("ok")),
         "enabled": bool(health.get("enabled")),
         "playable": bool(health.get("playable")),
-        "speaking": bool(
-            health.get("in_progress") or health.get("queue_size", 0)
-        ),
+        "speaking": bool(health.get("audible") or health.get("speaking")),
+        "busy": bool(health.get("in_progress") or health.get("queue_size", 0)),
         "queued": bool(health.get("queue_size", 0)),
         "audible": bool(health.get("audible")),
+        "tts_request_active": bool(health.get("tts_request_active")),
+        "tts_generating": bool(health.get("tts_generating")),
+        "audio_queued": bool(health.get("audio_queued")),
+        "audio_playback_active": bool(health.get("audio_playback_active")),
+        "audio_playback_completed": bool(
+            health.get("audio_playback_completed")
+        ),
+        "request_id": str(health.get("request_id") or ""),
         "note": redact(str(health.get("note") or "")),
         "last_error": redact(str(health.get("last_error") or "")),
         "engine": str(health.get("engine") or ""),
+        "last_queue_wait_ms": round(
+            max(0.0, float(health.get("last_queue_wait_ms") or 0.0)), 3
+        ),
+        "last_speech_start_ms": round(
+            max(0.0, float(health.get("last_speech_start_ms") or 0.0)), 3
+        ),
     })
 
     if audio_engine is not None:
@@ -1175,7 +1205,10 @@ def _handle_voice_use_device(handler, data: dict) -> None:
 
 
 def _chat_response(
-    text: str, alan, allowed_tools: frozenset[str] | None = None
+    text: str,
+    alan,
+    allowed_tools: frozenset[str] | None = None,
+    turn_timeout: float | None = None,
 ) -> dict:
     # A turn that explicitly forbids tools must not be intercepted by the
     # deterministic provider shortcuts either. They bypass the planner's
@@ -1221,9 +1254,9 @@ def _chat_response(
         # and integrations accept only ``text``. Restricted turns must carry
         # the empty allow-list explicitly.
         if allowed_tools is None:
-            reply = alan.ask(text)
+            reply = alan.ask(text, turn_timeout=turn_timeout)
         else:
-            reply = alan.ask(text, allowed_tools=allowed_tools)
+            reply = alan.ask(text, allowed_tools=allowed_tools, turn_timeout=turn_timeout)
         meta = getattr(alan, "last_response_meta", {}) or {}
         return {
             "reply": reply,
@@ -1242,32 +1275,83 @@ def _chat_response(
         }
 
 
-def _hands_free_speak(text: str) -> None:
-    """Speak a hands-free acknowledgement/reply through Neon's shared output."""
+def _hands_free_speak(text: str) -> bool:
+    """Speak a hands-free turn and report whether playback was accepted.
+
+    The microphone is paused only once the TTS adapter exists and there is
+    something to say.  Any refusal, exception or empty result releases the
+    capture gate immediately so the mic can never be stranded.
+    """
     output = NeonHandler.speech_output or _active_speech_output()
-    if output is not None and text:
-        try:
-            output.speak(text)
-        except Exception:
-            logger.exception("hands-free speech failed")
+    if output is None or not text:
+        return False
+    # Pause before queueing, not after: synthesis as well as playback must be
+    # protected from being transcribed as a second user turn.  The request id
+    # is bound before speak() so even an immediate playback callback is
+    # attributable to exactly this transaction.
+    request_id = uuid.uuid4().hex
+    if hands_free is not None:
+        if hasattr(hands_free, "begin_playback_request"):
+            hands_free.begin_playback_request(request_id)
+        hands_free.pause_capture()
+    try:
+        # Headless/adapter implementations with the older speak(text)
+        # signature remain compatible; real NeonSpeechOutput accepts the
+        # request id and uses it for stale-safe callbacks.
+        params = inspect.signature(output.speak).parameters
+        if "request_id" in params:
+            accepted = output.speak(text, request_id=request_id)
+        else:
+            accepted = output.speak(text)
+    except Exception:
+        if hands_free is not None:
+            if hasattr(hands_free, "begin_playback_request"):
+                hands_free.begin_playback_request("")
+            hands_free.release_capture()
+        logger.exception("hands-free speech failed")
+        return False
+    if accepted is False:
+        if hands_free is not None:
+            if hasattr(hands_free, "begin_playback_request"):
+                hands_free.begin_playback_request("")
+            hands_free.release_capture()
+        return False
+    return True
 
 
-def _hands_free_respond(text: str) -> None:
-    """Run a hands-free command through the same path as typed /api/chat."""
+def _hands_free_respond(text: str) -> bool:
+    """Run a hands-free command and report whether speech was accepted.
+
+    LLM work does not pause the microphone.  Only a reply that actually
+    reaches the TTS adapter pauses capture, and the playback-finished callback
+    resumes it.
+    """
     text = (text or "").strip()
     if not text:
-        return
+        return False
     if _is_suspect_transcript(text):
         _log_suspect_transcript(len(text))
-        _hands_free_speak(SUSPECT_TRANSCRIPT_MESSAGE)
-        return
-    with _alan_lock:
-        alan = NeonHandler.alan
-        allowed_tools = frozenset() if tools_disallowed(text) else None
-        result = _chat_response(text, alan, allowed_tools=allowed_tools)
+        return _hands_free_speak(SUSPECT_TRANSCRIPT_MESSAGE)
+    try:
+        with _alan_lock:
+            alan = NeonHandler.alan
+            allowed_tools = frozenset() if tools_disallowed(text) else None
+    except Exception as exc:
+        # No pause happened on this path, so there is nothing to release.
+        logger.exception("hands-free respond failed: %s", exc)
+        return False
+    # Release _alan_lock around the slow LLM generation so typed chat and
+    # hands-free turns are not serialized behind a single model call.
+    # alan.ask() manages its own concurrency via self._lock.  A bounded
+    # turn_timeout keeps hands-free from blocking for minutes behind a typed
+    # chat generation; on timeout it returns a busy reply and releases the mic.
+    result = _chat_response(
+        text, alan, allowed_tools=allowed_tools, turn_timeout=10.0
+    )
     reply = result.get("reply", "")
-    if reply:
-        _hands_free_speak(str(reply))
+    if not reply:
+        return False
+    return _hands_free_speak(str(reply))
 
 
 def create_hands_free_manager(alan=None):
@@ -1280,7 +1364,7 @@ def create_hands_free_manager(alan=None):
     from .hands_free import HandsFreeManager
 
     settings = load_settings().voice
-    return HandsFreeManager(
+    manager = HandsFreeManager(
         settings=settings,
         command_builder=lambda settings, **kwargs: recorder_command(settings, **kwargs),
         process_factory=subprocess.Popen,
@@ -1295,6 +1379,17 @@ def create_hands_free_manager(alan=None):
         speaking=_speech_is_playing,
         mic_lock=_mic_lock,
     )
+    # When TTS playback drains, return the session to LISTENING so the user
+    # can speak again without a wake phrase.  Also resume microphone capture
+    # after the echo tail so Alan's own voice is no longer filtered out.
+    manager._on_playback_finished = manager.on_playback_finished
+    output = _active_speech_output()
+    if output is not None and hasattr(output, "set_playback_callbacks"):
+        output.set_playback_callbacks(
+            started=manager.on_playback_started,
+            finished=manager.on_playback_finished,
+        )
+    return manager
 
 
 def _public_custom_provider(provider: dict) -> dict:
@@ -1564,15 +1659,58 @@ class NeonHandler(BaseHTTPRequestHandler):
             _send_json(self, _voice_devices_payload())
             return
 
+        if path == "/api/door-watch/snapshot":
+            # One raw Samsung frame for the Vision panel's door-area overlay.
+            # The URL is read from the watcher config; clients cannot point this
+            # endpoint at an arbitrary host.
+            with _alan_lock:
+                alan = NeonHandler.alan
+            door_watch = getattr(getattr(alan, "runtime", None), "door_watch", None) if alan is not None else None
+            if door_watch is None:
+                _send_json(self, {"ok": False, "error": "Door watch is not available"})
+                return
+            try:
+                with urllib.request.urlopen(
+                    door_watch.config.snapshot_url, timeout=3.0
+                ) as response:
+                    payload = response.read(4 * 1024 * 1024)
+                self.send_response(200)
+                self.send_header("Content-Type", "image/jpeg")
+                self.send_header("Content-Length", str(len(payload)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(payload)
+            except Exception as e:
+                _send_json(self, {"ok": False, "error": redact(str(e))})
+            return
+
+        if path == "/api/door-watch/status":
+            with _alan_lock:
+                alan = NeonHandler.alan
+            status = {"ok": False, "error": "Alan not initialized"}
+            if alan is not None:
+                door_watch = getattr(getattr(alan, "runtime", None), "door_watch", None)
+                if door_watch is None:
+                    status = {"ok": False, "error": "Door watch is not available"}
+                else:
+                    try:
+                        status = door_watch.status()
+                        status["ok"] = True
+                    except Exception as e:
+                        status = {"ok": False, "error": redact(str(e))}
+            _send_json(self, status)
+            return
+
         if path == "/api/vision/status":
             with _alan_lock:
                 alan = NeonHandler.alan
             status = {"ok": False, "error": "Alan not initialized"}
-            if alan is not None and hasattr(alan.runtime, "vision") and alan.runtime.vision is not None:
+            runtime = getattr(alan, "runtime", None)
+            if runtime is not None and hasattr(runtime, "vision") and runtime.vision is not None:
                 try:
-                    status = alan.runtime.vision._camera_status()
+                    status = runtime.vision._camera_status()
                     status["ok"] = True
-                    status["preview_active"] = alan.runtime.vision._preview_active
+                    status["preview_active"] = runtime.vision._preview_active
                 except Exception as e:
                     status = {"ok": False, "error": redact(str(e))}
             out = json.dumps(status, default=str).encode("utf-8")
@@ -1587,9 +1725,10 @@ class NeonHandler(BaseHTTPRequestHandler):
             with _alan_lock:
                 alan = NeonHandler.alan
             result = {"ok": False, "error": "Alan not initialized"}
-            if alan is not None and hasattr(alan.runtime, "vision") and alan.runtime.vision is not None:
+            runtime = getattr(alan, "runtime", None)
+            if runtime is not None and hasattr(runtime, "vision") and runtime.vision is not None:
                 try:
-                    result = alan.runtime.vision._preview_frame()
+                    result = runtime.vision._preview_frame()
                     result["ok"] = result.get("ok", False)
                 except Exception as e:
                     result = {"ok": False, "error": redact(str(e))}
@@ -1661,6 +1800,25 @@ class NeonHandler(BaseHTTPRequestHandler):
             _send_json(self, payload)
             return
 
+        if parsed.path in ("/api/hands-free/mute", "/api/hands-free/unmute"):
+            if hands_free is None:
+                _send_json(self, {
+                    "ok": False,
+                    "error": "hands-free is not initialized",
+                }, 503)
+                return
+            if parsed.path.endswith("/mute"):
+                ok = hands_free.mute_microphone()
+            else:
+                ok = hands_free.unmute_microphone()
+            payload = {"ok": bool(ok)}
+            try:
+                payload["status"] = hands_free.status()
+            except Exception:
+                pass
+            _send_json(self, payload)
+            return
+
         if parsed.path.startswith("/api/approvals/"):
             decision = {"ok": False, "message": "no approval bridge"}
             if APPROVAL_BRIDGE is not None:
@@ -1697,7 +1855,11 @@ class NeonHandler(BaseHTTPRequestHandler):
                 # Without this the planner saw ``None`` and treated an explicit
                 # "do not use any tools" as permission to use every tool.
                 allowed_tools = frozenset() if tools_disallowed(text) else None
-                result = _chat_response(text, alan, allowed_tools=allowed_tools)
+            # Release _alan_lock around the slow LLM generation so typed chat
+            # and hands-free turns are not serialized behind a single model
+            # call. alan.ask() manages its own concurrency via self._lock.
+            result = _chat_response(text, alan, allowed_tools=allowed_tools)
+            with _alan_lock:
                 if result.pop("configured", False):
                     ok, err = _reinit_alan(self)
                     if not ok:
@@ -1958,11 +2120,12 @@ class NeonHandler(BaseHTTPRequestHandler):
             with _alan_lock:
                 alan = NeonHandler.alan
             status = {"ok": False, "error": "Alan not initialized"}
-            if alan is not None and hasattr(alan.runtime, "vision") and alan.runtime.vision is not None:
+            runtime = getattr(alan, "runtime", None)
+            if runtime is not None and hasattr(runtime, "vision") and runtime.vision is not None:
                 try:
-                    status = alan.runtime.vision._camera_status()
+                    status = runtime.vision._camera_status()
                     status["ok"] = True
-                    status["preview_active"] = alan.runtime.vision._preview_active
+                    status["preview_active"] = runtime.vision._preview_active
                 except Exception as e:
                     status = {"ok": False, "error": redact(str(e))}
             out = json.dumps(status, default=str).encode("utf-8")
@@ -1971,9 +2134,10 @@ class NeonHandler(BaseHTTPRequestHandler):
             with _alan_lock:
                 alan = NeonHandler.alan
             result = {"ok": False, "error": "Alan not initialized"}
-            if alan is not None and hasattr(alan.runtime, "vision") and alan.runtime.vision is not None:
+            runtime = getattr(alan, "runtime", None)
+            if runtime is not None and hasattr(runtime, "vision") and runtime.vision is not None:
                 try:
-                    result = alan.runtime.vision._start_camera()
+                    result = runtime.vision._start_camera()
                     result["ok"] = True
                 except Exception as e:
                     result = {"ok": False, "error": redact(str(e))}
@@ -1983,9 +2147,10 @@ class NeonHandler(BaseHTTPRequestHandler):
             with _alan_lock:
                 alan = NeonHandler.alan
             result = {"ok": False, "error": "Alan not initialized"}
-            if alan is not None and hasattr(alan.runtime, "vision") and alan.runtime.vision is not None:
+            runtime = getattr(alan, "runtime", None)
+            if runtime is not None and hasattr(runtime, "vision") and runtime.vision is not None:
                 try:
-                    result = alan.runtime.vision._stop_camera()
+                    result = runtime.vision._stop_camera()
                     result["ok"] = True
                 except Exception as e:
                     result = {"ok": False, "error": redact(str(e))}
@@ -1995,9 +2160,10 @@ class NeonHandler(BaseHTTPRequestHandler):
             with _alan_lock:
                 alan = NeonHandler.alan
             result = {"ok": False, "error": "Alan not initialized"}
-            if alan is not None and hasattr(alan.runtime, "vision") and alan.runtime.vision is not None:
+            runtime = getattr(alan, "runtime", None)
+            if runtime is not None and hasattr(runtime, "vision") and runtime.vision is not None:
                 try:
-                    result = alan.runtime.vision._preview_start()
+                    result = runtime.vision._preview_start()
                     result["ok"] = True
                 except Exception as e:
                     result = {"ok": False, "error": redact(str(e))}
@@ -2007,9 +2173,10 @@ class NeonHandler(BaseHTTPRequestHandler):
             with _alan_lock:
                 alan = NeonHandler.alan
             result = {"ok": False, "error": "Alan not initialized"}
-            if alan is not None and hasattr(alan.runtime, "vision") and alan.runtime.vision is not None:
+            runtime = getattr(alan, "runtime", None)
+            if runtime is not None and hasattr(runtime, "vision") and runtime.vision is not None:
                 try:
-                    result = alan.runtime.vision._preview_stop_tool()
+                    result = runtime.vision._preview_stop_tool()
                     result["ok"] = True
                 except Exception as e:
                     result = {"ok": False, "error": redact(str(e))}
@@ -2019,25 +2186,89 @@ class NeonHandler(BaseHTTPRequestHandler):
             with _alan_lock:
                 alan = NeonHandler.alan
             result = {"ok": False, "error": "Alan not initialized"}
-            if alan is not None and hasattr(alan.runtime, "vision") and alan.runtime.vision is not None:
+            runtime = getattr(alan, "runtime", None)
+            if runtime is not None and hasattr(runtime, "vision") and runtime.vision is not None:
                 try:
-                    result = alan.runtime.vision._preview_frame()
+                    result = runtime.vision._preview_frame()
                     result["ok"] = result.get("ok", False)
                 except Exception as e:
                     result = {"ok": False, "error": redact(str(e))}
             out = json.dumps(result, default=str).encode("utf-8")
 
         elif parsed.path == "/api/vision/analyze":
-            prompt = data.get("prompt") or "Describe exactly what you see in this image."
+            prompt = data.get("prompt") or DEFAULT_ANALYSIS_PROMPT
             with _alan_lock:
                 alan = NeonHandler.alan
             result = {"ok": False, "error": "Alan not initialized"}
-            if alan is not None and hasattr(alan.runtime, "vision") and alan.runtime.vision is not None:
+            runtime = getattr(alan, "runtime", None)
+            if runtime is not None and hasattr(runtime, "vision") and runtime.vision is not None:
                 try:
-                    result = alan.runtime.vision._analyze(prompt)
+                    result = runtime.vision._analyze(prompt)
                     result["ok"] = True
                 except Exception as e:
                     result = {"ok": False, "error": redact(str(e))}
+            out = json.dumps(result, default=str).encode("utf-8")
+
+        elif parsed.path in (
+            "/api/door-watch/start",
+            "/api/door-watch/stop",
+            "/api/door-watch/roi",
+            "/api/door-watch/process",
+        ):
+            action = parsed.path.rsplit("/", 1)[-1]
+            with _alan_lock:
+                alan = NeonHandler.alan
+            door_watch = getattr(getattr(alan, "runtime", None), "door_watch", None) if alan is not None else None
+
+            def _dw_payload(ok: bool, error: str = "") -> dict:
+                payload: dict = {}
+                if door_watch is not None:
+                    try:
+                        payload = door_watch.status()
+                    except Exception as e:
+                        error = error or f"{type(e).__name__}: {e}"
+                payload["ok"] = bool(ok) and not error
+                if error:
+                    payload["error"] = redact(error)
+                return payload
+
+            if door_watch is None:
+                result = {"ok": False, "error": "Door watch is not available"}
+            elif action == "start":
+                try:
+                    started = door_watch.start()
+                    result = _dw_payload(started, "" if started else "Door watch is disabled")
+                except Exception as e:
+                    result = _dw_payload(False, f"{type(e).__name__}: {e}")
+            elif action == "stop":
+                try:
+                    door_watch.stop()
+                    result = _dw_payload(True)
+                except Exception as e:
+                    result = _dw_payload(False, f"{type(e).__name__}: {e}")
+            elif action == "roi":
+                raw_roi = data.get("roi")
+                if not isinstance(raw_roi, (list, tuple)) or len(raw_roi) != 4:
+                    raw_roi = [
+                        data.get("x", 0.25),
+                        data.get("y", 0.10),
+                        data.get("width", 0.50),
+                        data.get("height", 0.60),
+                    ]
+                try:
+                    door_watch.set_roi(raw_roi)
+                    result = _dw_payload(True)
+                except Exception as e:
+                    result = _dw_payload(False, f"{type(e).__name__}: {e}")
+            elif action == "process":
+                try:
+                    greeted = door_watch.process_once()
+                    result = _dw_payload(True)
+                    result["greeted"] = bool(greeted)
+                except Exception as e:
+                    result = _dw_payload(False, f"{type(e).__name__}: {e}")
+            else:
+                result = {"ok": False, "error": f"Unknown door-watch action: {action}"}
             out = json.dumps(result, default=str).encode("utf-8")
 
         # ---- TTS: audible output control ----------------------------------

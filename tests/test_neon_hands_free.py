@@ -94,7 +94,7 @@ class HandsFreeStateMachineTest(unittest.TestCase):
 
         self.assertEqual(decision.kind, "wake")
         self.assertEqual(decision.text, "")
-        self.assertTrue(machine.enabled)
+        self.assertTrue(machine.is_active())
 
     def test_same_breath_command_is_preserved(self):
         machine = HandsFreeStateMachine()
@@ -115,16 +115,16 @@ class HandsFreeStateMachineTest(unittest.TestCase):
         for phrase in ("Alan, go to sleep", "Alan stop listening"):
             with self.subTest(phrase=phrase):
                 machine = HandsFreeStateMachine()
-                machine.set_enabled(True)
+                machine.activate()
                 decision = machine.decide(phrase.upper() + ".")
 
                 self.assertEqual(decision.kind, "off")
                 self.assertTrue(decision.stop_speech)
-                self.assertFalse(machine.enabled)
+                self.assertFalse(machine.is_active())
 
     def test_ordinary_speech_during_playback_is_ignored(self):
         machine = HandsFreeStateMachine()
-        machine.set_enabled(True)
+        machine.activate()
 
         ignored = machine.decide("this is only the radio", speaking=True)
         self.assertEqual(ignored.kind, "ignore")
@@ -155,7 +155,7 @@ class HandsFreeManagerTest(unittest.TestCase):
     def _manager(self, *, enabled=True, hands_free=True, speaking=False,
                  process_factory=None, auto_restart=False,
                  max_restarts=3, stable_run_seconds=60.0,
-                 stop_wait_seconds=0.5):
+                 stop_wait_seconds=0.5, dedup_window_seconds=2.0):
         settings = VoiceSettings(enabled=enabled, hands_free_enabled=hands_free)
         mic_lock = threading.Lock()
         process = _FakeProcess()
@@ -183,6 +183,7 @@ class HandsFreeManagerTest(unittest.TestCase):
             max_restarts=max_restarts,
             stable_run_seconds=stable_run_seconds,
             stop_wait_seconds=stop_wait_seconds,
+            dedup_window_seconds=dedup_window_seconds,
         )
         return manager, mic_lock, process, spoken, replied, stopped, controls
 
@@ -291,7 +292,6 @@ class HandsFreeManagerTest(unittest.TestCase):
         self.assertEqual(note, "hands-free stopped")
         status = manager.status()
         self.assertFalse(status["enabled"])
-        self.assertFalse(status["awake"])
         self.assertFalse(status["running"])
 
     def test_active_commands_and_barge_in_gate(self):
@@ -312,7 +312,7 @@ class HandsFreeManagerTest(unittest.TestCase):
         self.assertFalse(manager.status()["enabled"])
         self.assertFalse(manager.owns_mic())
 
-    def test_ambient_speech_before_wake_is_not_a_command(self):
+    def test_ambient_speech_after_start_is_a_command(self):
         manager, _mic_lock, _process, _spoken, replied, _stopped, _controls = (
             self._manager()
         )
@@ -323,7 +323,70 @@ class HandsFreeManagerTest(unittest.TestCase):
             "type": "transcript", "text": "play some music",
         }))
 
-        self.assertEqual(replied, [])
+        # Once Voice Mode is active, any finalised transcript is a command --
+        # no wake phrase is required between turns.
+        self.assertEqual(replied, ["play some music"])
+
+    def test_second_utterance_without_wake_phrase(self):
+        """A second ordinary utterance is dispatched without a new wake phrase."""
+        manager, *_rest, spoken, replied, _stopped, _controls = self._manager()
+        manager.start()
+        self.addCleanup(manager.stop)
+
+        manager.handle_line(json.dumps({"type": "transcript", "text": "turn on the light"}))
+        self.assertEqual(replied, ["turn on the light"])
+
+        manager.handle_line(json.dumps({"type": "transcript", "text": "what time is it"}))
+        self.assertEqual(replied, ["turn on the light", "what time is it"])
+
+    def test_identical_phrase_in_separate_turn_is_accepted(self):
+        """The same phrase spoken again after the dedup window is a new turn."""
+        manager, *_rest, _spoken, replied, _stopped, _controls = self._manager(
+            dedup_window_seconds=0.05,
+        )
+        manager.start()
+        self.addCleanup(manager.stop)
+
+        manager.handle_line(json.dumps({"type": "transcript", "text": "repeat me"}))
+        self.assertEqual(replied, ["repeat me"])
+
+        time.sleep(0.1)
+        manager.handle_line(json.dumps({"type": "transcript", "text": "repeat me"}))
+        self.assertEqual(replied, ["repeat me", "repeat me"])
+
+    def test_duplicate_transcript_within_window_is_suppressed(self):
+        """An identical transcript within the dedup window is not dispatched twice."""
+        manager, *_rest, _spoken, replied, _stopped, _controls = self._manager(
+            dedup_window_seconds=2.0,
+        )
+        manager.start()
+        self.addCleanup(manager.stop)
+
+        manager.handle_line(json.dumps({"type": "transcript", "text": "say this once"}))
+        self.assertEqual(replied, ["say this once"])
+
+        manager.handle_line(json.dumps({"type": "transcript", "text": "say this once"}))
+        self.assertEqual(replied, ["say this once"])
+
+    def test_stale_transcript_cannot_enter_new_session(self):
+        """After stop/start, a previously dispatched transcript is not treated
+        as a duplicate of a new identical utterance."""
+        manager, *_rest, _spoken, replied, _stopped, _controls = self._manager(
+            dedup_window_seconds=2.0,
+        )
+        manager.start()
+        self.addCleanup(manager.stop)
+
+        manager.handle_line(json.dumps({"type": "transcript", "text": "hello Alan"}))
+        self.assertEqual(replied, ["hello Alan"])
+
+        manager.stop()
+        # New session: same phrase should be dispatched again, not suppressed.
+        manager.start()
+        self.addCleanup(manager.stop)
+
+        manager.handle_line(json.dumps({"type": "transcript", "text": "hello Alan"}))
+        self.assertEqual(replied, ["hello Alan", "hello Alan"])
 
     def test_stop_cancels_playback_and_releases_the_microphone(self):
         manager, mic_lock, process, _spoken, _replied, stopped, controls = self._manager()
@@ -597,10 +660,15 @@ class HandsFreeWiringTest(unittest.TestCase):
         settings = (ROOT / "config" / "settings.toml").read_text(encoding="utf-8")
         self.assertIn("hands_free_enabled = true", settings)
 
-    def test_ui_has_a_hands_free_toggle_and_status(self):
+    def test_ui_has_a_voice_mode_toggle_and_status(self):
         html = (ROOT / "src" / "alan" / "desktop" / "resources" / "neon"
                 / "index.html").read_text(encoding="utf-8")
-        self.assertIn('id="handsFreeBtn"', html)
+        self.assertIn('id="voiceModeBtn"', html)
+        self.assertIn('id="voiceModeStatus"', html)
+        self.assertIn('id="voiceModePartial"', html)
+        self.assertIn('id="voiceMicDevice"', html)
+        self.assertIn('id="voiceMicTestBtn"', html)
+        self.assertIn('id="voiceMicMuteBtn"', html)
         self.assertIn("/api/hands-free/status", html)
         self.assertIn("/api/hands-free/start", html)
         self.assertIn("/api/hands-free/stop", html)

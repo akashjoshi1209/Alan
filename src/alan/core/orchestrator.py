@@ -96,6 +96,7 @@ _CAPABILITY_HANDLERS = {
     "vibecoder_delegate": "vibecoder.delegate",
     "vibecoder_inspect": "vibecoder.inspect",
     "vibecoder_report": "vibecoder.report",
+    "openmanus_delegate": "openmanus.run_task",
     "schedule_add": "schedule.add",
     "schedule_list": "schedule.list",
     "schedule_remove": "schedule.remove",
@@ -300,6 +301,7 @@ class Orchestrator(AgentRuntime):
         trace_id: str | None = None,
         remember: bool = True,
         allowed_tools: frozenset[str] | None = None,
+        history: list[dict] | None = None,
     ) -> AgentResult:
         trace = trace_id or new_trace()
         self.bus.emit(
@@ -507,7 +509,10 @@ class Orchestrator(AgentRuntime):
                 f"successfully stored. You may confirm this to the user."
             )
 
-        messages = [{"role": "user", "content": request}]
+        # Include prior conversation turns so the model can reference earlier
+        # messages in the same session (follow-up questions, pronouns, etc.).
+        messages = list(history or [])
+        messages.append({"role": "user", "content": request})
         _t6 = time.perf_counter()
 
         # Cost authorization: paid inference requires explicit per-request
@@ -1470,6 +1475,8 @@ class Orchestrator(AgentRuntime):
             arguments.setdefault("query", request)
             if handler in ("vibecoder.delegate", "vibecoder.inspect"):
                 arguments.setdefault("task", request)
+            if handler == "openmanus.run_task":
+                arguments.setdefault("task", request)
             arguments = _filter_arguments(spec, arguments)
             result = self.registry.invoke(
                 handler,
@@ -1618,6 +1625,8 @@ class Orchestrator(AgentRuntime):
         # actual request rather than an empty string. An empty task would produce
         # a clean-looking no-op report, which is the worst possible outcome.
         if handler in ("vibecoder.delegate", "vibecoder.inspect"):
+            arguments.setdefault("task", request)
+        if handler == "openmanus.run_task":
             arguments.setdefault("task", request)
 
         # Only pass what the tool actually declares. Without this a plan step

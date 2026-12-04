@@ -63,6 +63,7 @@ _BUILTIN_DISPLAY_NAMES = {
     "openrouter": "OpenRouter",
     "ollama": "Ollama (local)",
     "ollama-vision": "Ollama Vision (local)",
+    "ollama-door-vision": "Ollama Door Vision (local)",
 }
 
 #: Provider types.
@@ -73,6 +74,7 @@ _BUILTIN_PROVIDER_TYPES = {
     "openrouter": "openai_compatible",
     "ollama": "ollama",
     "ollama-vision": "ollama",
+    "ollama-door-vision": "ollama",
 }
 
 #: Default locality for built-in providers.
@@ -83,6 +85,7 @@ _BUILTIN_LOCALITY: dict[str, str] = {
     "openrouter": "remote",
     "ollama": "local",
     "ollama-vision": "local",
+    "ollama-door-vision": "local",
 }
 
 
@@ -113,7 +116,7 @@ class ProviderRegistry:
         # Built-in providers from the same normalized declarations the model
         # registry uses, so provider and model capability claims cannot drift.
         for name in PROVIDER_NAMES:
-            if settings is None and name == "ollama-vision":
+            if settings is None and name in ("ollama-vision", "ollama-door-vision"):
                 # No configuration was supplied, so there is no explicit VLM
                 # declaration to project. Keep the default registry capability
                 # baseline unknown rather than silently granting vision.

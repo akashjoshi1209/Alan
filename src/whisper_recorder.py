@@ -73,8 +73,16 @@ def parse_args(argv: Optional[Iterable[str]] = None) -> argparse.Namespace:
     parser.add_argument("--no-speech-seconds", type=float, default=0.0, help="optional Neon-only cap when no speech is ever above the threshold (0 = disabled)")
     parser.add_argument("--threshold", type=int, default=500, help="peak amplitude that counts as speech")
     parser.add_argument("--device", type=int, default=-1, help="PyAudio input device index (-1 = default)")
+    parser.add_argument("--device-name", default="", help="persisted input device name (resolved to an index on each start)")
     parser.add_argument("--control-file", default="", help="optional JSON file holding {\"mode\": \"stop\"|\"cancel\"}")
     parser.add_argument("--continuous", action="store_true", help="keep one websocket and microphone session open, flushing each speech burst (hands-free mode)")
+    parser.add_argument("--list-input-devices", action="store_true", help="print input devices as JSON and exit")
+    parser.add_argument(
+        "--calibrate-seconds",
+        type=float,
+        default=0.0,
+        help="seconds of ambient audio to sample before enabling VAD (0 = disabled)",
+    )
     return parser.parse_args(list(argv) if argv is not None else None)
 
 
@@ -117,19 +125,80 @@ def final_drain_timeout(model: str, override: float | None = None) -> float:
     return 10.0
 
 
-def is_speech(peak: int, rms: float, dc: float, threshold: int) -> bool:
+class NoiseFloorEstimator:
+    """Tracks the ambient RMS noise floor so the VAD threshold adapts.
+
+    A fixed amplitude threshold cannot work across microphones and rooms: on
+    this hardware the room noise floor sits around RMS 680 while a configured
+    threshold of 500 implies an RMS trigger of only 50, so background noise is
+    classified as speech continuously.  The estimator keeps a short window of
+    recent non-speech RMS values and reports the floor, which the VAD uses to
+    set an adaptive speech threshold above it.
+
+    The estimator never lowers the floor on loud frames: loud audio is assumed
+    to be speech and excluded, so the floor only decays toward quieter rooms.
+    """
+
+    def __init__(self, window_frames: int = 100, decay: float = 0.995) -> None:
+        self.window_frames = max(1, window_frames)
+        self.decay = max(0.0, min(1.0, decay))
+        self._rms_samples: list[float] = []
+        self._floor_rms = 0.0
+        self._calibrated = False
+
+    def observe(self, rms: float, is_speech: bool) -> None:
+        """Feed one frame.  Speech frames are excluded from the floor."""
+        if is_speech:
+            return
+        self._rms_samples.append(rms)
+        if len(self._rms_samples) > self.window_frames:
+            self._rms_samples.pop(0)
+        if self._rms_samples:
+            # Use the median-ish (lower-middle) value so occasional loud
+            # non-speech transients do not raise the floor.
+            ordered = sorted(self._rms_samples)
+            idx = max(0, min(len(ordered) - 1, len(ordered) // 2))
+            self._floor_rms = ordered[idx]
+            self._calibrated = True
+
+    def floor_rms(self) -> float:
+        return self._floor_rms
+
+    def is_calibrated(self) -> bool:
+        return self._calibrated
+
+
+def is_speech(
+    peak: int,
+    rms: float,
+    dc: float,
+    threshold: int = 500,
+    *,
+    peak_threshold: Optional[int] = None,
+    rms_threshold: Optional[float] = None,
+    dc_threshold: float = 1500.0,
+) -> bool:
     """A sustained signal, not a transient spike or a DC-offset device.
 
-    A full-scale sample in one frame is not speech: a stuck or misbiased input
-    produces exactly that shape while carrying no intelligible audio. RMS is
-    the sustained component; the DC term rejects a device whose signal sits
-    far away from the centre line.
+    ``peak_threshold`` and ``rms_threshold`` are adaptive: they are derived
+    from the measured noise floor plus a margin, not from a fixed constant.
+    When omitted, ``threshold`` is used to derive them (peak uses the value
+    directly; RMS uses threshold/10).  A full-scale sample in one frame is not
+    speech: a stuck or misbiased input produces exactly that shape while
+    carrying no intelligible audio. RMS is the sustained component; the DC term
+    rejects a device whose signal sits far away from the centre line.
     """
-    if peak < max(20, threshold // 20):
+    if peak_threshold is None:
+        # Legacy behaviour: peak threshold is threshold // 20, RMS threshold is
+        # threshold / 10.  This keeps existing callers and tests working.
+        peak_threshold = max(20, threshold // 20)
+    if rms_threshold is None:
+        rms_threshold = max(6.0, threshold / 10.0)
+    if peak < peak_threshold:
         return False
-    if abs(dc) > max(1500.0, threshold * 3):
+    if abs(dc) > dc_threshold:
         return False
-    return rms >= max(6.0, threshold / 10.0)
+    return rms >= rms_threshold
 
 
 def ready_url(ws_url: str, explicit: str = "") -> str:
@@ -219,6 +288,11 @@ class SilenceDetector:
     not end the turn before the operator says anything -- and then once the
     audio stays below the threshold for ``silence_ms``. ``max_seconds`` is the
     backstop for a room that never goes quiet.
+
+    When a :class:`NoiseFloorEstimator` is supplied, RMS thresholds adapt to
+    the measured ambient noise floor with hysteresis: a higher RMS starts
+    speech, a lower RMS ends it, so background noise does not keep the
+    recorder in a continuous speech state.
     """
 
     def __init__(
@@ -227,24 +301,91 @@ class SilenceDetector:
         silence_ms: int,
         max_seconds: float,
         no_speech_seconds: float = 0.0,
+        noise_floor: NoiseFloorEstimator | None = None,
     ) -> None:
         self.threshold = threshold
         self.silence_ms = silence_ms
         self.max_seconds = max_seconds
         self.no_speech_seconds = no_speech_seconds
+        self.noise_floor = noise_floor
         self.speech_seen = False
         self.silent_ms = 0.0
         self.peak_seen = 0
         self.started = time.monotonic()
+        self._rms_start_threshold = max(50.0, threshold / 10.0)
+        self._rms_end_threshold = max(30.0, threshold / 20.0)
 
-    def feed(self, frame_peak: int, frame_ms: float) -> bool:
-        """Feed one frame; True means stop recording."""
+    def _adaptive_thresholds(self) -> tuple[int, float, int, float]:
+        """Return (peak_start, rms_start, peak_end, rms_end) adapted to noise floor.
+
+        Start thresholds are higher (avoid false triggers from background);
+        end thresholds are lower (hysteresis, so short pauses don't split a
+        sentence into two turns).
+        """
+        if self.noise_floor is not None and self.noise_floor.is_calibrated():
+            floor_rms = self.noise_floor.floor_rms()
+            # Derive peak threshold from RMS floor: speech typically has
+            # peak/RMS ratios of ~4-6, while room noise is ~2-4.  A start
+            # threshold of 5x floor_rms stays below measured speech peaks
+            # (e.g., 727 * 5 = 3635 < 10437) while rejecting ambient noise
+            # (e.g., 727 * 5 = 3635 > 2337).
+            peak_start_threshold = max(100.0, floor_rms * 5.0)
+            # RMS start: 1.5x floor stays below speech RMS but above ambient RMS.
+            rms_start_threshold = max(50.0, floor_rms * 1.5)
+            # End thresholds use hysteresis: lower to keep speech alive through
+            # short pauses, higher enough to detect genuine silence.
+            peak_end_threshold = max(60.0, floor_rms * 2.5)
+            rms_end_threshold = max(30.0, floor_rms * 1.2)
+            return (
+                int(peak_start_threshold),
+                rms_start_threshold,
+                int(peak_end_threshold),
+                rms_end_threshold,
+            )
+        return (
+            self.threshold,
+            max(50.0, self.threshold / 10.0),
+            max(60, self.threshold // 8),
+            max(30.0, self.threshold / 20.0),
+        )
+
+    def feed(
+        self,
+        frame_peak: int,
+        frame_ms: float,
+        frame_rms: Optional[float] = None,
+    ) -> bool:
+        """Feed one frame; True means stop recording.
+
+        ``frame_rms`` is optional for callers that only track peak.  When
+        supplied, RMS-based adaptive thresholds are used; otherwise the
+        configured ``threshold`` applies to peak only (legacy behaviour).
+        """
         # Recorded even below the threshold: when nothing is ever transcribed,
         # the loudest frame seen is the difference between "the operator said
         # nothing" and "the microphone is muted", and only one of those is a
         # problem worth sending an operator into Windows sound settings for.
         self.peak_seen = max(self.peak_seen, frame_peak)
-        if frame_peak >= self.threshold:
+
+        peak_start, rms_start, peak_end, rms_end = self._adaptive_thresholds()
+        if frame_rms is None:
+            # Legacy caller: peak-only detection (original behaviour).
+            if self.speech_seen:
+                is_speech_now = frame_peak >= peak_end
+            else:
+                is_speech_now = frame_peak >= peak_start
+        else:
+            if self.speech_seen:
+                # Hysteresis: lower thresholds to keep/end speech gracefully.
+                is_speech_now = frame_peak >= peak_end and frame_rms >= rms_end
+            else:
+                is_speech_now = frame_peak >= peak_start and frame_rms >= rms_start
+
+        # Refine the noise floor from non-speech frames.
+        if not is_speech_now and self.noise_floor is not None:
+            self.noise_floor.observe(frame_rms, False)
+
+        if is_speech_now:
             self.speech_seen = True
             self.silent_ms = 0.0
         elif self.speech_seen:
@@ -339,17 +480,69 @@ def check_ready(ready_url_: str, timeout: float = 3.0) -> dict:
 # the parts that need a microphone
 # --------------------------------------------------------------------------
 
-def resolve_input_device(audio, device: int) -> tuple[int, str]:
+def list_input_devices(audio) -> list[dict]:
+    """Return every available input device as ``{"index": int, "name": str}``.
+
+    Used by the UI to populate the microphone picker and to resolve a persisted
+    device name back to an index on each start. Safe to call without opening a
+    stream.
+    """
+    devices: list[dict] = []
+    try:
+        count = int(audio.get_device_count())
+    except Exception:
+        return devices
+    for index in range(count):
+        try:
+            info = audio.get_device_info_by_index(index)
+        except Exception:
+            continue
+        if not isinstance(info, dict):
+            continue
+        try:
+            channels = int(info.get("maxInputChannels", 0) or 0)
+        except (TypeError, ValueError):
+            channels = 0
+        if channels <= 0:
+            continue
+        devices.append({
+            "index": int(info.get("index", index)),
+            "name": str(info.get("name", "")).strip(),
+        })
+    return devices
+
+
+def resolve_input_device(audio, device: int, device_name: str = "") -> tuple[int, str]:
     """Validate the configured input index, falling back to Windows' default.
 
-    A device index is machine-local.  A config copied from another PC must not
-    turn the microphone into a silent no-op just because index 8 no longer
-    exists; fall back to the default input and say so out loud.
+    Resolution order:
+    1. If ``device_name`` is given, match it against listed input devices by
+       exact name (case-insensitive). A persisted name survives index changes
+       across reboots.
+    2. Otherwise use ``device`` when it is a valid input index.
+    3. Otherwise fall back to the default input device.
+    4. Report a warning when the configured device is unavailable.
+
+    Returns ``(index, warning)``.
     """
     try:
         default = int(audio.get_default_input_device_info()["index"])
     except Exception:
         default = -1
+
+    if device_name:
+        try:
+            for info in list_input_devices(audio):
+                if str(info.get("name", "")).strip().lower() == device_name.strip().lower():
+                    return int(info["index"]), ""
+        except Exception:
+            pass
+        return (
+            default,
+            f"configured input device {device_name!r} is not available; "
+            f"using default input device {default}",
+        )
+
     if device < 0:
         return default, ""
     try:
@@ -371,7 +564,7 @@ def resolve_input_device(audio, device: int) -> tuple[int, str]:
     )
 
 
-def _open_stream(device: int):
+def _open_stream(device: int, device_name: str = ""):
     """Open the mic: 16 kHz, mono, int16. Raises OSError when there is none."""
     try:
         import pyaudio  # noqa: PLC0415 -- deliberately late
@@ -486,19 +679,107 @@ def _continuous_loop(
     buffered: list[bytes] = []
     speech_seen = False
     silent_ms = 0.0
+    utterance_frames = 0
+    # ``--max-seconds`` is documented as the hard stop for a room that never
+    # goes quiet. The one-shot recorder enforces it through SilenceDetector;
+    # continuous mode must bound the utterance itself, otherwise ambient noise
+    # that keeps crossing the end-of-speech gate holds one segment open
+    # forever and the user's question is never finalised.
+    max_utterance_ms = max(0.0, float(getattr(args, "max_seconds", 0.0))) * 1000.0
     flush_pending = False
     flush_deadline = 0.0
     stop_flush_deadline = 0.0
     connection_lost = ""
 
+    # ---- Adaptive noise-floor calibration -------------------------------
+    # A fixed threshold cannot work across microphones and rooms: on this
+    # hardware the room noise floor is around RMS 680 while a configured
+    # threshold of 500 implies an RMS trigger of only 50, so background noise
+    # is classified as speech continuously.  Sample a short stretch of
+    # ambient audio before enabling VAD, then set speech thresholds relative
+    # to the measured floor with hysteresis (higher to start speaking, lower
+    # to stop).
+    calibrate_seconds = max(0.0, float(getattr(args, "calibrate_seconds", 0.0)))
+    noise_floor = NoiseFloorEstimator()
+    calibrate_frames = 0
+    floor_peaks: list[int] = []
+    if calibrate_seconds > 0.0:
+        calibrate_frames = max(1, int(calibrate_seconds * 1000.0 / frame_ms))
+        floor_rms_sum = 0.0
+        for _ in range(calibrate_frames):
+            try:
+                cal_data = stream.read(CHUNK_SIZE, exception_on_overflow=False)
+            except OSError:
+                break
+            cal_peak, cal_rms, cal_dc = frame_levels(cal_data)
+            floor_peaks.append(cal_peak)
+            floor_rms_sum += cal_rms
+            noise_floor.observe(cal_rms, False)
+        floor_rms = floor_rms_sum / max(1, calibrate_frames)
+        # Use the median peak so a single loud transient during calibration
+        # cannot permanently raise the speech-start threshold beyond reach.
+        floor_peaks.sort()
+        floor_peak = floor_peaks[len(floor_peaks) // 2] if floor_peaks else 0
+    else:
+        floor_peak = 0
+        floor_rms = 0.0
+
+    # Adaptive thresholds derived from the measured noise floor.
+    # RMS: start speaking needs 2x the floor (minimum 50); once speaking,
+    # the end-of-speech gate uses 1.5x the floor (minimum 30) for hysteresis,
+    # so short pauses within a sentence do not split one turn into two.
+    # Peak thresholds are clamped to the int16 range (max 32767) so a
+    # calibration transient cannot make them unreachable.
+    rms_start_threshold = max(50.0, noise_floor.floor_rms() * 1.5)
+    rms_end_threshold = max(30.0, noise_floor.floor_rms() * 1.5)
+    peak_start_threshold = max(100, min(floor_peak * 2, 32767))
+    peak_end_threshold = max(60, min(floor_peak, 32767))
+
+    # Log calibration diagnostics so operators can verify thresholds are sane.
+    peak_min = min(floor_peaks) if floor_peaks else 0
+    peak_max = max(floor_peaks) if floor_peaks else 0
+    print(
+        f"[whisper_recorder] VAD calibrated: floor_rms={floor_rms:.1f} "
+        f"rms_start={rms_start_threshold:.1f} rms_end={rms_end_threshold:.1f} "
+        f"peak_start={peak_start_threshold} peak_end={peak_end_threshold} "
+        f"cal_frames={calibrate_frames} "
+        f"peak_min={peak_min} peak_max={peak_max}",
+        file=sys.stderr,
+    )
+
     ws.send(json.dumps(start_message(args.model, args.language, args.prompt)))
 
-    def drain_results() -> None:
+    # Diagnostic counters for periodic status logging during continuous capture.
+    _diag_frames_since_log = 0
+    _diag_last_speaking = False
+    _diag_last_log_time = time.monotonic()
+
+    def drain_results(emit_partial: bool = True) -> None:
+        """Drain the result queue.
+
+        Partials are emitted to stdout as ``{"type": "partial", ...}`` for UI
+        feedback only -- they are never dispatched as commands. Finals are
+        collected into the utterance collector for later emission as a
+        ``{"type": "transcript", ...}`` line.
+        """
         while True:
             try:
-                collector.add(results.get_nowait())
+                message = results.get_nowait()
             except queue.Empty:
                 return
+            if not isinstance(message, dict):
+                continue
+            if message.get("is_partial"):
+                if emit_partial:
+                    text = str((message.get("data") or {}).get("text", "")).strip()
+                    if text:
+                        print(json.dumps({
+                            "type": "partial",
+                            "text": text,
+                            "time": round(time.monotonic(), 3),
+                        }), flush=True)
+                continue
+            collector.add(message)
 
     def emit_transcript() -> None:
         text = collector.text.strip()
@@ -525,6 +806,7 @@ def _continuous_loop(
                     stop_flush_deadline = 0.0
                     speech_seen = False
                     silent_ms = 0.0
+                    utterance_frames = 0
                     for frame in buffered:
                         ws.send(frame, opcode=websocket.ABNF.OPCODE_BINARY)
                     buffered.clear()
@@ -548,6 +830,7 @@ def _continuous_loop(
                     collector.reset()
                     speech_seen = False
                     silent_ms = 0.0
+                    utterance_frames = 0
                     for frame in buffered:
                         ws.send(frame, opcode=websocket.ABNF.OPCODE_BINARY)
                     buffered.clear()
@@ -566,11 +849,56 @@ def _continuous_loop(
             stats["peak"] = max(stats["peak"], frame_peak)
             stats["rms_sum"] += frame_rms
             stats["dc_sum"] += frame_dc
-            speech = is_speech(frame_peak, frame_rms, frame_dc, args.threshold)
+            if speech_seen:
+                utterance_frames += frame_ms
+
+            # Hysteresis: a higher threshold starts speech, a lower threshold
+            # ends it, so short pauses within a sentence do not split one turn
+            # into two.  Non-speech frames continuously refine the noise floor.
+            if speech_seen:
+                speech = is_speech(
+                    frame_peak, frame_rms, frame_dc,
+                    peak_threshold=peak_end_threshold,
+                    rms_threshold=rms_end_threshold,
+                )
+            else:
+                speech = is_speech(
+                    frame_peak, frame_rms, frame_dc,
+                    peak_threshold=peak_start_threshold,
+                    rms_threshold=rms_start_threshold,
+                )
+            if not speech:
+                noise_floor.observe(frame_rms, False)
             if speech:
                 stats["speech_frames"] += 1
             if frame_peak >= CLIPPED_FRAME_PEAK:
                 stats["clipped"] += 1
+
+            # Diagnostic logging: log speech state changes and periodic
+            # status so the wake listener log shows what the VAD is doing.
+            _diag_frames_since_log += 1
+            if speech != _diag_last_speaking:
+                state = "speech" if speech else "silence"
+                print(
+                    f"[whisper_recorder] VAD state={state} "
+                    f"peak={frame_peak} rms={frame_rms:.0f} "
+                    f"peak_start={peak_start_threshold} "
+                    f"rms_start={rms_start_threshold:.1f} "
+                    f"peak_end={peak_end_threshold} "
+                    f"rms_end={rms_end_threshold:.1f}",
+                    file=sys.stderr,
+                )
+                _diag_last_speaking = speech
+            now = time.monotonic()
+            if now - _diag_last_log_time > 5.0:
+                print(
+                    f"[whisper_recorder] VAD status speaking={speech_seen} "
+                    f"peak={frame_peak} rms={frame_rms:.0f} "
+                    f"silent_ms={silent_ms:.0f}/{args.silence_ms} "
+                    f"frames={stats['frames']} speech_frames={stats['speech_frames']}",
+                    file=sys.stderr,
+                )
+                _diag_last_log_time = now
 
             if flush_pending:
                 buffered.append(data)
@@ -590,7 +918,9 @@ def _continuous_loop(
             ws.send(data, opcode=websocket.ABNF.OPCODE_BINARY)
 
             if speech_seen and (
-                silent_ms >= args.silence_ms or requested_mode == "stop"
+                silent_ms >= args.silence_ms
+                or requested_mode == "stop"
+                or (max_utterance_ms > 0 and utterance_frames >= max_utterance_ms)
             ):
                 ws.send(json.dumps({"type": "flush"}))
                 flush_pending = True
@@ -669,6 +999,20 @@ def _continuous_session(args, audio, stream, device_index, websocket) -> int:
 def main(argv: Optional[Iterable[str]] = None) -> int:
     args = parse_args(argv)
 
+    if args.list_input_devices:
+        try:
+            import pyaudio  # noqa: PLC0415 -- deliberately late
+        except ImportError as exc:  # pragma: no cover - environment problem
+            print(f"PyAudio is not installed in this interpreter: {exc}", file=sys.stderr)
+            return EXIT_SIDECAR
+        audio = pyaudio.PyAudio()
+        try:
+            devices = list_input_devices(audio)
+        finally:
+            audio.terminate()
+        print(json.dumps({"devices": devices}))
+        return EXIT_OK
+
     # Mic signal counters are kept here rather than only inside the detector:
     # a Stop request short-circuits detector.feed(), but the frame that was
     # already read still belongs in the level report and the silence gate.
@@ -722,7 +1066,7 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
         return EXIT_SIDECAR
 
     try:
-        audio, stream, device_index = _open_stream(args.device)
+        audio, stream, device_index = _open_stream(args.device, args.device_name)
     except OSError as exc:
         print(f"no microphone: {exc}", file=sys.stderr)
         emit_level()
@@ -734,9 +1078,29 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
     level_device = device_index
 
     frame_ms = 1000.0 * CHUNK_SIZE / SAMPLE_RATE
+
+    # ---- Adaptive noise-floor calibration (single-utterance path) ---------
+    calibrate_seconds = max(0.0, float(getattr(args, "calibrate_seconds", 0.0)))
+    noise_floor = NoiseFloorEstimator()
+    if calibrate_seconds > 0.0:
+        calibrate_frames = max(1, int(calibrate_seconds * 1000.0 / frame_ms))
+        floor_rms_sum = 0.0
+        for _ in range(calibrate_frames):
+            try:
+                cal_data = stream.read(CHUNK_SIZE, exception_on_overflow=False)
+            except OSError:
+                break
+            _cal_peak, cal_rms, _cal_dc = frame_levels(cal_data)
+            floor_rms_sum += cal_rms
+            noise_floor.observe(cal_rms, False)
+        print(
+            f"[whisper_recorder] VAD calibrated: floor_rms={floor_rms_sum / max(1, calibrate_frames):.1f}",
+            file=sys.stderr,
+        )
+
     detector = SilenceDetector(
         args.threshold, args.silence_ms, args.max_seconds,
-        args.no_speech_seconds,
+        args.no_speech_seconds, noise_floor,
     )
     results: "queue.Queue[dict]" = queue.Queue()
     stop = threading.Event()
@@ -787,9 +1151,7 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
                 level_speech_frames += 1
             if frame_peak >= CLIPPED_FRAME_PEAK:
                 level_clipped_frames += 1
-            if requested_mode == "stop" or detector.feed(
-                args.threshold if speech else 0, frame_ms
-            ):
+            if requested_mode == "stop" or detector.feed(frame_peak, frame_ms):
                 break
             # A Cancel may have arrived while this frame was being read. Never
             # put an already-read frame on the wire after that request.

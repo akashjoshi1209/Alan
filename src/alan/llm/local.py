@@ -196,6 +196,12 @@ class OllamaProvider(Provider):
         # ~12 s reload; that cost lands on the answer the user is waiting for.
         if self.keep_alive:
             kwargs["keep_alive"] = self.keep_alive
+        # qwen3-vl thinks by default. On CPU its hidden reasoning can consume
+        # the whole num_predict budget, leaving an empty content reply that the
+        # vision engine correctly rejects as malformed; it also roughly doubled
+        # latency. Dedicated camera providers need a bounded, direct answer.
+        if self.name in ("ollama-vision", "ollama-door-vision"):
+            kwargs["think"] = False
         return kwargs
 
     def chat(

@@ -31,6 +31,15 @@ class NeonSpeechInitTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls._app = QApplication.instance() or QApplication([])
+        # Door Watch is an autonomous background network/VLM loop. Starting it
+        # here leaks a real watcher into unrelated tests (its snapshot fetch can
+        # consume another test's global urlopen mock). This suite only needs the
+        # speech wiring, so keep the watcher inert in-process.
+        watcher_patch = mock.patch(
+            "alan.vision.door_watch.DoorWatch.start", autospec=True
+        )
+        watcher_patch.start()
+        cls.addClassCleanup(watcher_patch.stop)
 
     def test_init_alan_creates_speech_output_from_voice_settings(self):
         window = AlanNeonWindow()

@@ -380,10 +380,13 @@ class AudioSidecar:
         sample_rate: int = SAMPLE_RATE,
         channels: int = CHANNELS,
         frames_per_buffer: int = FRAMES_PER_BUFFER,
+        output_device_index: Optional[int] = None,
     ) -> str:
         """Start speaker playback owned by *client_id*.
 
-        Returns a session id. Only one playback session may be active at a time.
+        Returns a session id. Only one playback session may be active at a
+        time.  When *output_device_index* is None, the Windows default output
+        device is used.
         """
         if self._playback_session_id is not None:
             raise SidecarAlreadyRunning(
@@ -438,7 +441,7 @@ class AudioSidecar:
                 channels=channels,
                 rate=sample_rate,
                 output=True,
-                output_device_index=None,
+                output_device_index=output_device_index,
                 frames_per_buffer=frames_per_buffer,
                 stream_callback=_callback,
             )
@@ -752,12 +755,14 @@ class AudioSidecar:
                 "type": "capture.stopped", "session_id": client_id,
             })
         elif mtype == "playback.start":
+            output_device_index = msg.get("output_device_index")
             try:
                 sid = self.start_playback(
                     client_id=client_id,
                     sample_rate=msg.get("sample_rate", SAMPLE_RATE),
                     channels=msg.get("channels", CHANNELS),
                     frames_per_buffer=msg.get("frames_per_buffer", FRAMES_PER_BUFFER),
+                    output_device_index=output_device_index,
                 )
             except SidecarAlreadyRunning as exc:
                 await self._send_error(websocket, text, msg, "playback_busy", str(exc))
@@ -770,7 +775,21 @@ class AudioSidecar:
                 "type": "playback.started",
                 "session_id": sid,
                 "started_monotonic": self._playback_start_monotonic,
+                "output_device_index": output_device_index,
             })
+        elif mtype == "devices.enumerate":
+            try:
+                dev_info = self.enumerate_devices()
+                await self._respond(websocket, msg, {
+                    "type": "devices.enumerated",
+                    "input_devices": dev_info["input_devices"],
+                    "output_devices": dev_info["output_devices"],
+                    "default_input": dev_info["default_input"],
+                    "default_output": dev_info["default_output"],
+                })
+            except Exception as exc:
+                logger.exception("devices.enumerate failed")
+                await self._send_error(websocket, text, msg, "device_enumeration_failed", str(exc))
         elif mtype == "playback.stop":
             if self._playback_session_id != client_id:
                 await self._send_error(

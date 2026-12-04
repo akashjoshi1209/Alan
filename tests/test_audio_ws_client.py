@@ -342,6 +342,45 @@ class TestWebSocketReceiveTimeouts(unittest.TestCase):
         self.assertEqual(["closed"], closed)
         self.assertFalse(client.is_connected())
 
+    def test_ping_keepalive_is_answered_but_not_dispatched(self):
+        # The server pings every 20s. The reader answered the ping before this
+        # fix, but still handed the empty/control payload to on_message, which
+        # tried to JSON-decode it and logged "received invalid JSON".
+        messages: list[tuple[bytes, bool]] = []
+        closed: list[str] = []
+        client = WebSocketClient(
+            "ws://127.0.0.1:8183/",
+            on_message=lambda data, is_binary: messages.append((data, is_binary)),
+            on_close=lambda: closed.append("closed"),
+        )
+        sock = ScriptedSocket(b"\x89\x02", b"hi", b"")
+        client._sock = sock  # type: ignore[assignment]
+        client._connected.set()
+
+        client._read_loop()
+
+        self.assertEqual([], messages)
+        self.assertEqual(["closed"], closed)
+        self.assertGreaterEqual(len(sock.sent), 1)
+        pong_opcode, _, _, decoded = decode_client_frame(sock.sent[0])
+        self.assertEqual(OPCODE_PONG, pong_opcode)
+        self.assertEqual(b"hi", decoded)
+
+    def test_text_and_binary_frames_are_dispatched(self):
+        messages: list[tuple[bytes, bool]] = []
+        client = WebSocketClient(
+            "ws://127.0.0.1:8183/",
+            on_message=lambda data, is_binary: messages.append((data, is_binary)),
+        )
+        # One text frame then one binary frame, then a closed connection.
+        sock = ScriptedSocket(b"\x81\x02", b"{}", b"\x82\x02", b"\x00\x01", b"")
+        client._sock = sock  # type: ignore[assignment]
+        client._connected.set()
+
+        client._read_loop()
+
+        self.assertEqual([(b"{}", False), (b"\x00\x01", True)], messages)
+
 
 if __name__ == "__main__":
     unittest.main()

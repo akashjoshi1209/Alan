@@ -33,10 +33,25 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable, Optional
 
+import numpy as np
+
 from ..camera.manager import CameraManager, Frame
 from ..core.events import EventBus, Events
 from ..interfaces.model import ModelCategory, ModelProvider
 from ..models.router import ModelRouter, NoModelAvailable, RoutingRequest
+
+
+#: A bounded prompt keeps the local CPU VLM's reasoning plus answer inside its
+#: token budget. Open-ended "describe exactly" prompts can consume all output
+#: tokens on thinking and leave an empty reply.
+DEFAULT_ANALYSIS_PROMPT = "What do you see? Reply in one short sentence."
+
+#: Door Watch must decide within seconds, not the generous on-demand ceiling.
+#: The first image request on a cold Ollama vision path measured 5-23 s on this
+#: CPU box, so the old 5 s ceiling discarded real crossings. Warm-up now loads
+#: the image path before polling; this larger ceiling is only a safety bound,
+#: and Door Watch drops decisions older than its own freshness limit.
+DOOR_WATCH_TIMEOUT_SECONDS = 30.0
 
 
 @dataclass(frozen=True)
@@ -91,6 +106,8 @@ class VisionConfig:
 
     #: Camera device to use (None = auto-detect Iriun Webcam).
     camera_index: Optional[int] = None
+    #: PhoneCam HTTP snapshot URLs. Non-empty means read the phones directly.
+    camera_urls: tuple[str, ...] = ()
     #: Requested capture width.
     width: int = 1280
     #: Requested capture height.
@@ -163,6 +180,7 @@ class VisionEngine:
                 width=self.config.width,
                 height=self.config.height,
                 fps=self.config.fps,
+                urls=self.config.camera_urls,
                 prefer_iriun=True,
             )
             self._running = True
@@ -188,7 +206,7 @@ class VisionEngine:
 
     # -- on-demand vision --------------------------------------------------
 
-    def look(self, prompt: str = "Describe exactly what you see in this image.") -> VisionObservation:
+    def look(self, prompt: str = DEFAULT_ANALYSIS_PROMPT) -> VisionObservation:
         """Capture one frame and analyze it with a vision-capable model.
 
         This is the on-demand vision path. Blocks until the model returns a
@@ -213,13 +231,24 @@ class VisionEngine:
         )
         return observation
 
-    def analyze_frame(self, frame: Frame, prompt: str, *, mode: str = "on_demand") -> VisionObservation:
+    def analyze_frame(
+        self,
+        frame: Frame,
+        prompt: str,
+        *,
+        mode: str = "on_demand",
+        prefer_provider: Optional[str] = None,
+    ) -> VisionObservation:
         """Public wrapper around :meth:`_analyze_frame` for external callers.
 
         Allows VisionTools to analyze a frame captured from the preview buffer
         without contending with the preview thread over the camera device.
+        A caller can prefer a different vision provider for one bounded mode,
+        e.g. Door Watch's low-latency endpoint.
         """
-        return self._analyze_frame(frame, prompt, mode=mode)
+        return self._analyze_frame(
+            frame, prompt, mode=mode, prefer_provider=prefer_provider
+        )
 
     def _acquire_frame(self) -> Frame:
         """Get a frame for analysis.
@@ -241,6 +270,7 @@ class VisionEngine:
                 width=self.config.width,
                 height=self.config.height,
                 fps=self.config.fps,
+                urls=self.config.camera_urls,
                 prefer_iriun=True,
             )
         return self._camera.capture_frame()
@@ -249,6 +279,15 @@ class VisionEngine:
         """The most recent vision observation, or None."""
         with self._lock:
             return self._last_observation
+
+    def cached_http_frame(self, url: str) -> Optional[np.ndarray]:
+        """Return a fresh cached frame for one PhoneCam URL, when available.
+
+        Door Watch uses this instead of opening another HTTP connection to the
+        Samsung phone. If the camera is not an HTTP source or the cache is
+        stale, the caller falls back to its bounded direct snapshot fetch.
+        """
+        return self._camera.cached_http_frame(url)
 
     # -- continuous awareness ----------------------------------------------
 
@@ -296,6 +335,7 @@ class VisionEngine:
                             width=self.config.width,
                             height=self.config.height,
                             fps=self.config.fps,
+                            urls=self.config.camera_urls,
                             prefer_iriun=True,
                         )
                     frame = self._camera.capture_frame()
@@ -329,11 +369,17 @@ class VisionEngine:
     # -- analysis ----------------------------------------------------------
 
     def _analyze_frame(
-        self, frame: Frame, prompt: str, *, mode: str
+        self,
+        frame: Frame,
+        prompt: str,
+        *,
+        mode: str,
+        prefer_provider: Optional[str] = None,
     ) -> VisionObservation:
         """Send a frame to a vision-capable model and return an observation.
 
-        The whole router call is bounded by ``VisionConfig.timeout_seconds``.
+        The router call is bounded by ``VisionConfig.timeout_seconds``, with a
+        tighter ceiling for Door Watch so a stuck VLM cannot stall greetings.
         A late provider result is discarded by the worker thread and can never
         become an observation. All failures carry a fixed category instead of a
         free-form string; none of them include image payloads.
@@ -353,18 +399,25 @@ class VisionEngine:
         # Prefer the dedicated VLM endpoint over a legacy exact-model hint. Both
         # are provider ids from RoutingRequest's point of view, so a configured
         # "provider:model" value still works as before.
-        prefer = self.config.prefer_provider or self.config.prefer_model
+        prefer = (
+            prefer_provider
+            if prefer_provider is not None
+            else (self.config.prefer_provider or self.config.prefer_model)
+        )
         request = RoutingRequest(
             category=ModelCategory.VISION,
             local_only=False,
             prefer=prefer or "",
         )
+        timeout = self.config.timeout_seconds
+        if mode == "door_watch":
+            timeout = min(timeout, DOOR_WATCH_TIMEOUT_SECONDS)
         try:
             reply, provider, _meta = self._invoke_with_timeout(
                 lambda: self.router.complete(
                     messages, system=None, request=request, agent="vision"
                 ),
-                self.config.timeout_seconds,
+                timeout,
             )
         except VisionFailure:
             raise
@@ -493,6 +546,7 @@ class VisionEngine:
                 "running": self._running,
                 "camera_active": self._camera.is_running(),
                 "camera": device.name if device else None,
+                "camera_urls": list(self.config.camera_urls),
                 "continuous_awareness": self.config.sample_interval_seconds > 0,
                 "sample_interval_seconds": self.config.sample_interval_seconds,
                 "last_observation": (

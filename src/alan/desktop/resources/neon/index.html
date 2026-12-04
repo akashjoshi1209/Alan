@@ -4,6 +4,7 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Alan</title>
+<link rel="icon" href="data:," />
 <style>
   :root {
     --bg: #080A12;
@@ -93,6 +94,11 @@
   #voiceControls button { width: auto; height: 36px; padding: 0 12px; font-size: 12px; }
   .voice-stop { background: var(--red); color: #fff; }
   .voice-cancel { background: transparent; color: var(--text-muted); border: 1px solid var(--border); }
+  .voice-mode-listening { background: #22c55e; color: #fff; }
+  .voice-mode-processing { background: var(--violet); color: #fff; }
+  .voice-mode-active { background: var(--violet); color: #fff; animation: micPulse 1.5s infinite; }
+  .voice-mode-warning { background: #facc15; color: #000; }
+  .voice-mode-error { background: var(--red); color: #fff; }
   @keyframes micPulse { 0%,100% { opacity: 1; } 50% { opacity: 0.6; } }
   .voice-indicator { max-width: 768px; margin: 0 auto 6px; min-height: 20px; display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--text-muted); }
   .voice-indicator:empty { min-height: 0; margin: 0; }
@@ -121,30 +127,140 @@
   .weather-card .temp { font-size: 14px; font-weight: 500; color: var(--text); }
   .weather-card .hl { font-size: 11px; color: var(--text-muted); }
 
-  /* Camera preview panel */
-  .vision-panel { flex: 1; min-height: 0; display: flex; flex-direction: column; background: var(--panel); border-right: 1px solid var(--border); }
-  .vision-header { display: flex; align-items: center; justify-content: space-between; padding: 12px 16px; border-bottom: 1px solid var(--border); background: var(--bg); flex-shrink: 0; }
-  .vision-header h2 { margin: 0; font-size: 16px; font-weight: 600; color: var(--text); }
-  .vision-badge { font-size: 10px; padding: 2px 8px; border-radius: 10px; background: var(--surface); color: var(--text-muted); border: 1px solid var(--border); }
+  /* ---- Vision workspace ------------------------------------------------ */
+  .app.vision-active .main { display: none; }
+  .app.vision-active .vision-panel { display: flex; }
+  .vision-panel { flex: 1; min-width: 0; min-height: 0; height: 100%; display: flex; flex-direction: column; background: var(--bg); overflow: hidden; }
+  .vision-workspace { height: 100%; min-height: 0; overflow-y: auto; padding: 20px 24px 28px; display: flex; flex-direction: column; gap: 16px; }
+  .vision-page-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+  .vision-title h2 { margin: 0; font-size: 20px; font-weight: 650; letter-spacing: -0.01em; color: var(--text); }
+  .vision-title p { margin: 4px 0 0; font-size: 12px; line-height: 1.45; color: var(--text-muted); max-width: 680px; }
+  .vision-header-actions { display: flex; align-items: center; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
+  .vision-overall, .conn-chip, .meta-chip { display: inline-flex; align-items: center; gap: 6px; border: 1px solid var(--border); border-radius: 7px; background: var(--surface); color: var(--text-muted); font-size: 11px; white-space: nowrap; }
+  .vision-overall { padding: 6px 10px; }
+  .vision-overall .dot { width: 7px; height: 7px; border-radius: 50%; background: #6b7280; flex-shrink: 0; }
+  .vision-overall.active .dot { background: #22c55e; box-shadow: 0 0 8px rgba(34,197,94,0.8); }
+  .vision-overall.warn .dot { background: #facc15; }
+  .vision-overall.err .dot { background: #ef4444; }
+  .conn-strip { display: flex; gap: 6px; flex-wrap: wrap; }
+  .conn-chip { padding: 5px 8px; }
+  .conn-chip::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: #6b7280; flex-shrink: 0; }
+  .conn-chip.active { color: #22c55e; border-color: rgba(34,197,94,0.32); background: rgba(34,197,94,0.08); }
+  .conn-chip.active::before { background: #22c55e; box-shadow: 0 0 7px rgba(34,197,94,0.8); }
+  .conn-chip.warn { color: #facc15; border-color: rgba(250,204,21,0.3); }
+  .conn-chip.warn::before { background: #facc15; }
+  .conn-chip.err { color: #ef4444; border-color: rgba(239,68,68,0.3); }
+  .conn-chip.err::before { background: #ef4444; }
+  .vision-badge { font-size: 10px; padding: 4px 9px; border-radius: 7px; background: var(--surface); color: var(--text-muted); border: 1px solid var(--border); white-space: nowrap; }
   .vision-badge.active { background: rgba(34,197,94,0.15); color: #22c55e; border-color: rgba(34,197,94,0.4); }
   .vision-badge.off { background: rgba(239,68,68,0.12); color: #ef4444; border-color: rgba(239,68,68,0.3); }
-  .vision-preview-wrap { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; background: #05070c; overflow: hidden; position: relative; }
-  .vision-preview-wrap img { max-width: 100%; max-height: 100%; object-fit: contain; display: block; }
-  .vision-placeholder { color: var(--text-muted); font-size: 14px; text-align: center; padding: 40px; }
-  .vision-controls { display: flex; gap: 8px; padding: 12px 16px; border-top: 1px solid var(--border); background: var(--bg); flex-shrink: 0; }
-  .vision-btn { border: none; border-radius: 8px; padding: 8px 14px; font-size: 13px; font-weight: 600; cursor: pointer; display: flex; align-items: center; gap: 6px; }
+  .vision-badge.warn { background: rgba(250,204,21,0.12); color: #facc15; border-color: rgba(250,204,21,0.3); }
+
+  .overview-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+  .overview-card { min-width: 0; border: 1px solid var(--border); border-radius: 10px; background: var(--panel); padding: 11px 12px; }
+  .overview-card .label, .intel-label { font-size: 10px; font-weight: 600; letter-spacing: 0.12em; text-transform: uppercase; color: var(--text-muted); }
+  .overview-card .value { margin-top: 5px; font-size: 18px; font-weight: 650; line-height: 1.1; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .overview-card .value.ok { color: #22c55e; }
+  .overview-card .value.warn { color: #facc15; }
+  .overview-card .value.err { color: #ef4444; }
+  .overview-card .note { margin-top: 4px; font-size: 10px; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  .vision-grid { display: grid; grid-template-columns: minmax(0, 1.62fr) minmax(320px, 1fr); gap: 16px; align-items: start; }
+  .vision-column { min-width: 0; display: flex; flex-direction: column; gap: 14px; }
+  .vision-card { min-width: 0; border: 1px solid var(--border); border-radius: 11px; background: var(--panel); overflow: hidden; }
+  .card-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 11px 13px; border-bottom: 1px solid var(--border); background: rgba(255,255,255,0.015); }
+  .card-head h3 { margin: 0; font-size: 13px; font-weight: 650; color: var(--text); }
+  .card-head .subtitle { margin-top: 2px; font-size: 10px; color: var(--text-muted); }
+  .card-body { padding: 13px; min-width: 0; }
+  .card-body.flush { padding: 0; }
+  .meta-chip { padding: 4px 7px; font-size: 10px; }
+
+  .vision-preview-wrap { position: relative; width: 100%; aspect-ratio: 16 / 9; display: flex; align-items: center; justify-content: center; background: #05070c; overflow: hidden; }
+  .vision-preview-wrap img { display: none; width: 100%; height: 100%; object-fit: contain; }
+  .vision-placeholder { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; padding: 24px; text-align: center; color: var(--text-muted); font-size: 12px; background: radial-gradient(circle at 50% 50%, rgba(139,61,255,0.09), transparent 62%); }
+  .vision-placeholder strong { color: var(--text); font-size: 13px; font-weight: 600; }
+  .frame-meta { position: absolute; left: 10px; top: 10px; z-index: 2; display: flex; gap: 6px; }
+  .frame-meta span { padding: 3px 7px; border: 1px solid var(--border); border-radius: 5px; background: rgba(8,10,18,0.82); color: var(--text-muted); font-size: 10px; }
+  .frame-meta span.live { color: #22c55e; border-color: rgba(34,197,94,0.35); }
+  .vision-controls { display: flex; flex-wrap: wrap; gap: 8px; padding: 12px 13px 0; }
+  .vision-controls.tight { padding: 0 0 12px; }
+  .status-note { align-self: center; font-size: 11px; color: var(--text-muted); }
+  .vision-btn { border: none; border-radius: 8px; padding: 8px 13px; font-size: 12px; font-weight: 650; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
+  .vision-btn.small { padding: 6px 10px; font-size: 11px; }
   .vision-btn.primary { background: var(--purple); color: #fff; }
-  .vision-btn.primary:hover { background: #7a2ee8; }
+  .vision-btn.primary:hover:not(:disabled) { background: #7a2ee8; }
   .vision-btn.secondary { background: transparent; color: var(--text-muted); border: 1px solid var(--border); }
-  .vision-btn.secondary:hover { background: rgba(255,255,255,0.05); }
-  .vision-btn.secondary:disabled { opacity: 0.4; cursor: not-allowed; }
+  .vision-btn.secondary:hover:not(:disabled) { background: rgba(255,255,255,0.05); }
+  .vision-btn:disabled { opacity: 0.4; cursor: not-allowed; }
   .vision-btn.danger { background: rgba(239,68,68,0.15); color: #ef4444; border: 1px solid rgba(239,68,68,0.3); }
-  .vision-btn.danger:hover { background: rgba(239,68,68,0.25); }
-  .vision-status-wrap { display: flex; flex-direction: column; gap: 6px; padding: 12px 16px; background: var(--surface); border-top: 1px solid var(--border); flex-shrink: 0; }
-  .vision-status-row { display: flex; justify-content: space-between; font-size: 12px; color: var(--text-muted); }
-  .vision-status-row .val { color: var(--text); font-weight: 600; }
-  .vision-status-row .val.ok { color: #22c55e; }
-  .vision-status-row .val.err { color: #ef4444; }
+  .vision-btn.danger:hover:not(:disabled) { background: rgba(239,68,68,0.25); }
+  .vision-result { flex-shrink: 0; padding: 9px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); color: var(--text); font-size: 12px; line-height: 1.45; white-space: pre-wrap; word-break: break-word; min-height: 36px; max-height: 96px; overflow: auto; }
+  .inline-result { margin: 10px 13px 0; }
+  .vision-result.pending { color: var(--text-muted); }
+  .vision-result.error { color: #ef4444; border-color: rgba(239,68,68,0.3); }
+  .info-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-top: 12px; padding: 0 13px 13px; }
+  .vision-card > .info-grid.flush { margin-top: 0; padding: 0 0 12px; }
+  .info-cell { min-width: 0; padding: 8px 9px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); }
+  .info-cell .k { font-size: 10px; color: var(--text-muted); }
+  .info-cell .v { margin-top: 3px; font-size: 12px; font-weight: 600; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .info-cell .v.ok { color: #22c55e; }
+  .info-cell .v.err { color: #ef4444; }
+  .info-cell .v.warn { color: #facc15; }
+
+  .door-config { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(220px, 0.85fr); gap: 12px; align-items: start; }
+  .door-side { min-width: 0; display: flex; flex-direction: column; gap: 8px; }
+  .door-watch-preview { position: relative; min-width: 0; background: #05070c; }
+  .door-watch-frame { position: relative; width: 100%; aspect-ratio: 4 / 3; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; background: #05070c; }
+  .door-watch-frame img { position: absolute; inset: 0; display: block; width: 100%; height: 100%; object-fit: fill; }
+  #doorWatchRoiOverlay { position: absolute; display: none; border: 2px solid #f5a524; background: rgba(245,165,36,0.12); box-shadow: inset 0 0 0 1px rgba(0,0,0,0.35); box-sizing: border-box; pointer-events: none; }
+  #doorWatchLineBand { position: absolute; display: none; border: 1px solid rgba(239,68,68,0.22); background: rgba(239,68,68,0.10); box-sizing: border-box; pointer-events: none; }
+  #doorWatchLineOverlay { position: absolute; display: none; background: #ef4444; box-shadow: 0 0 6px rgba(239,68,68,0.75); box-sizing: border-box; pointer-events: none; }
+  .door-watch-roi { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; }
+  .door-watch-roi label { display: flex; flex-direction: column; gap: 3px; font-size: 10px; color: var(--text-muted); }
+  .door-watch-roi input { width: 100%; min-width: 0; box-sizing: border-box; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); color: var(--text); padding: 5px 6px; font-size: 12px; }
+  .roi-actions { display: flex; gap: 7px; }
+  .roi-actions .vision-btn { flex: 1; }
+
+  .intel-block { padding: 12px 13px; }
+  .intel-value { margin-top: 5px; font-size: 12px; line-height: 1.5; color: var(--text); white-space: pre-wrap; word-break: break-word; overflow-wrap: anywhere; }
+  .intel-value.muted { color: var(--text-muted); }
+  .intel-meta { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .empty-state { padding: 10px; border: 1px dashed var(--border); border-radius: 8px; background: rgba(255,255,255,0.015); color: var(--text-muted); font-size: 11px; line-height: 1.45; }
+  .event-list, .history-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 7px; max-height: 220px; overflow-y: auto; }
+  .event-item { min-width: 0; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); padding: 8px 9px; }
+  .event-item .top { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 10px; color: var(--text-muted); }
+  .event-item .kind { font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; }
+  .kind-enter { color: #22c55e; }
+  .kind-exit { color: #f5a524; }
+  .kind-analysis { color: var(--violet); }
+  .kind-error { color: #ef4444; }
+  .event-item .text { margin-top: 4px; font-size: 12px; line-height: 1.4; color: var(--text); overflow-wrap: anywhere; }
+  .diag-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; }
+
+  @media (max-width: 1400px) {
+    .vision-grid { grid-template-columns: minmax(0, 1.35fr) minmax(300px, 1fr); }
+  }
+  @media (max-width: 1120px) {
+    .vision-grid { grid-template-columns: minmax(0, 1fr); }
+    .overview-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .vision-workspace { padding: 16px; }
+  }
+  @media (max-width: 760px) {
+    .app.vision-active .sidebar { width: 58px; }
+    .app.vision-active .sidebar .section, .app.vision-active .status-card { display: none; }
+    .app.vision-active .nav { padding: 0 8px; }
+    .app.vision-active .nav button { justify-content: center; padding: 9px; }
+    .app.vision-active .nav button span:last-child { display: none; }
+    .vision-workspace { padding: 12px; gap: 12px; }
+    .vision-header-actions { justify-content: flex-start; }
+    .door-config { grid-template-columns: minmax(0, 1fr); }
+    .info-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .vision-controls.tight { padding-bottom: 10px; }
+    .vision-btn { flex: 1 1 auto; }
+  }
+  @media (max-width: 480px) {
+    .overview-grid, .info-grid, .diag-grid { grid-template-columns: minmax(0, 1fr); }
+  }
 </style>
 </head>
 <body>
@@ -173,26 +289,217 @@
     </aside>
 
     <section class="vision-panel" id="visionPanel" style="display:none">
-      <div class="vision-header">
-        <h2>Camera Preview</h2>
-        <span id="visionBadge" class="vision-badge off">Camera Off</span>
-      </div>
-      <div class="vision-preview-wrap">
-        <img id="visionImg" />
-        <div id="visionPlaceholder" class="vision-placeholder">Camera not started. Click Start to begin live preview.</div>
-      </div>
-      <div class="vision-controls">
-        <button class="vision-btn primary" id="visionStartBtn">Start Camera</button>
-        <button class="vision-btn secondary" id="visionStopBtn" disabled>Stop Camera</button>
-        <button class="vision-btn danger" id="visionAnalyzeBtn" disabled>Analyze Frame</button>
-      </div>
-      <div class="vision-status-wrap">
-        <div class="vision-status-row"><span>Camera:</span> <span id="visionCamName" class="val">—</span></div>
-        <div class="vision-status-row"><span>Status:</span> <span id="visionCamStatus" class="val">inactive</span></div>
-        <div class="vision-status-row"><span>Preview:</span> <span id="visionPreviewStatus" class="val">off</span></div>
-        <div class="vision-status-row"><span>Last Analyzed:</span> <span id="visionLastTs" class="val">—</span></div>
-        <div class="vision-status-row"><span>Model:</span> <span id="visionModel" class="val">—</span></div>
-        <div class="vision-status-row"><span>Resolution:</span> <span id="visionRes" class="val">—</span></div>
+      <div class="vision-workspace">
+        <header class="vision-page-header">
+          <div class="vision-title">
+            <h2>Vision</h2>
+            <p>Live camera monitoring, door detection, and on-demand AI analysis in one workspace.</p>
+          </div>
+          <div class="vision-header-actions">
+            <span class="vision-overall" id="visionOverallStatus"><span class="dot"></span><span id="visionOverallText">Standby</span></span>
+            <span id="visionBadge" class="vision-badge off">Camera Off</span>
+            <div class="conn-strip" aria-label="Vision connections">
+              <span class="conn-chip" id="visionConnCamera">Camera offline</span>
+              <span class="conn-chip" id="visionConnDoor">Door offline</span>
+              <span class="conn-chip" id="visionConnVoice">Voice checking</span>
+            </div>
+          </div>
+        </header>
+
+        <section class="overview-grid" aria-label="Vision system overview">
+          <div class="overview-card">
+            <div class="label">Connected cameras</div>
+            <div class="value" id="overviewCameras">—</div>
+            <div class="note" id="overviewCamerasNote">Checking sources…</div>
+          </div>
+          <div class="overview-card">
+            <div class="label">Active monitoring sessions</div>
+            <div class="value" id="overviewSessions">—</div>
+            <div class="note">Camera preview + Door Watch</div>
+          </div>
+          <div class="overview-card">
+            <div class="label">Recent detections</div>
+            <div class="value" id="overviewDetections">0</div>
+            <div class="note">Observed in this session</div>
+          </div>
+          <div class="overview-card">
+            <div class="label">Door Watch</div>
+            <div class="value" id="overviewDoor">—</div>
+            <div class="note" id="overviewDoorNote">Checking watcher…</div>
+          </div>
+        </section>
+
+        <div class="vision-grid">
+          <div class="vision-column">
+            <section class="vision-card">
+              <div class="card-head">
+                <div>
+                  <h3>Camera monitoring</h3>
+                  <div class="subtitle">Primary vision source</div>
+                </div>
+                <span class="meta-chip" id="visionFrameMeta">No frame</span>
+              </div>
+              <div class="card-body flush">
+                <div class="vision-preview-wrap" id="visionStage">
+                  <img id="visionImg" alt="Live camera preview" />
+                  <div class="frame-meta">
+                    <span class="live" id="visionLiveTag" style="display:none">LIVE</span>
+                    <span id="visionStageResolution">—</span>
+                  </div>
+                  <div id="visionPlaceholder" class="vision-placeholder">
+                    <strong>Camera not started</strong>
+                    <span>Click Start Camera to begin the live preview.</span>
+                  </div>
+                </div>
+                <div class="vision-controls">
+                  <button class="vision-btn primary" id="visionStartBtn">Start Camera</button>
+                  <button class="vision-btn secondary" id="visionStopBtn" disabled>Stop Camera</button>
+                  <button class="vision-btn danger" id="visionAnalyzeBtn" disabled>Analyze Frame</button>
+                </div>
+                <div id="visionResult" class="vision-result inline-result" role="status" aria-live="polite">Analysis will appear here.</div>
+              </div>
+              <div class="info-grid">
+                <div class="info-cell"><div class="k">Camera</div><div class="v" id="visionCamName">—</div></div>
+                <div class="info-cell"><div class="k">Connection</div><div class="v" id="visionCamStatus">inactive</div></div>
+                <div class="info-cell"><div class="k">Preview</div><div class="v" id="visionPreviewStatus">off</div></div>
+                <div class="info-cell"><div class="k">Last analyzed</div><div class="v" id="visionLastTs">—</div></div>
+                <div class="info-cell"><div class="k">AI model</div><div class="v" id="visionModel">—</div></div>
+                <div class="info-cell"><div class="k">Resolution</div><div class="v" id="visionRes">—</div></div>
+              </div>
+            </section>
+
+            <section class="vision-card">
+              <div class="card-head">
+                <div>
+                  <h3>Door Watch</h3>
+                  <div class="subtitle">Samsung camera · entry and exit greetings</div>
+                </div>
+                <span id="doorWatchBadge" class="vision-badge off">Stopped</span>
+              </div>
+              <div class="card-body">
+                <div class="vision-controls tight">
+                  <button class="vision-btn primary" id="doorWatchStartBtn">Watch Door</button>
+                  <button class="vision-btn secondary" id="doorWatchStopBtn" disabled>Stop Watching</button>
+                  <span class="status-note" id="doorWatchStatusText">Checking watcher…</span>
+                </div>
+                <div class="info-grid flush">
+                  <div class="info-cell"><div class="k">Status</div><div class="v" id="doorWatchStatus">starting…</div></div>
+                  <div class="info-cell"><div class="k">Door area</div><div class="v" id="doorWatchRoiLabel">—</div></div>
+                  <div class="info-cell"><div class="k">Crossing line</div><div class="v" id="doorWatchLine">—</div></div>
+                  <div class="info-cell"><div class="k">Tracking</div><div class="v" id="doorWatchTracks">—</div></div>
+                  <div class="info-cell"><div class="k">Last crossing</div><div class="v" id="doorWatchCrossing">—</div></div>
+                  <div class="info-cell"><div class="k">Last decision</div><div class="v" id="doorWatchDecision">—</div></div>
+                  <div class="info-cell"><div class="k">Motion ratio</div><div class="v" id="doorWatchMotion">—</div></div>
+                  <div class="info-cell"><div class="k">Snapshot</div><div class="v" id="doorWatchSnapshot">—</div></div>
+                  <div class="info-cell"><div class="k">Cooldown</div><div class="v" id="doorWatchCooldown">—</div></div>
+                </div>
+                <div class="door-config">
+                  <div class="door-watch-preview">
+                    <div class="door-watch-frame" id="doorWatchFrame">
+                      <img id="doorWatchRoiImage" alt="Samsung door camera preview with the active door area highlighted" />
+                      <div id="doorWatchRoiOverlay"></div>
+                      <div id="doorWatchLineBand"></div>
+                      <div id="doorWatchLineOverlay"></div>
+                    </div>
+                  </div>
+                  <div class="door-side">
+                    <div class="intel-label">Detection area · normalized 0–1</div>
+                    <div class="door-watch-roi">
+                      <label>Left <input type="number" id="doorWatchRoiX" min="0" max="1" step="0.01" value="0.10" /></label>
+                      <label>Top <input type="number" id="doorWatchRoiY" min="0" max="1" step="0.01" value="0.05" /></label>
+                      <label>Width <input type="number" id="doorWatchRoiW" min="0.01" max="1" step="0.01" value="0.80" /></label>
+                      <label>Height <input type="number" id="doorWatchRoiH" min="0.01" max="1" step="0.01" value="0.85" /></label>
+                    </div>
+                    <div class="roi-actions">
+                      <button class="vision-btn primary small" id="doorWatchRoiBtn">Apply door area</button>
+                      <button class="vision-btn secondary small" id="doorWatchRoiCancelBtn">Cancel</button>
+                    </div>
+                    <div class="intel-label">Last greeting</div>
+                    <div id="doorWatchResult" class="vision-result" role="status" aria-live="polite">No door greeting yet.</div>
+                  </div>
+                </div>
+              </div>
+            </section>
+          </div>
+
+          <aside class="vision-column vision-intelligence" aria-label="AI vision intelligence">
+            <section class="vision-card">
+              <div class="card-head">
+                <div>
+                  <h3>Latest analysis</h3>
+                  <div class="subtitle">Most recent on-demand frame</div>
+                </div>
+                <span class="meta-chip" id="visionAnalysisStatus">Idle</span>
+              </div>
+              <div class="intel-block">
+                <div id="visionLatestDescription" class="intel-value muted">No analysis has been requested in this session.</div>
+                <div class="intel-meta">
+                  <span class="meta-chip" id="visionLatestTimestamp">—</span>
+                  <span class="meta-chip" id="visionAnalysisDuration">Duration not reported</span>
+                  <span class="meta-chip" id="visionAnalysisMode">—</span>
+                </div>
+              </div>
+            </section>
+
+            <section class="vision-card">
+              <div class="card-head">
+                <div>
+                  <h3>Detected objects</h3>
+                  <div class="subtitle">Structured results from the active model</div>
+                </div>
+              </div>
+              <div class="intel-block">
+                <div id="visionObjects" class="empty-state">The active vision model returns a description, not object records. Confidence scores and bounding boxes are unavailable.</div>
+              </div>
+            </section>
+
+            <section class="vision-card">
+              <div class="card-head">
+                <div>
+                  <h3>Analysis history</h3>
+                  <div class="subtitle">Real analyses observed in this session</div>
+                </div>
+              </div>
+              <div class="intel-block">
+                <ul id="visionHistory" class="history-list"></ul>
+                <div id="visionHistoryEmpty" class="empty-state">No analyses yet. Use Analyze Frame to record one.</div>
+              </div>
+            </section>
+
+            <section class="vision-card">
+              <div class="card-head">
+                <div>
+                  <h3>System diagnostics</h3>
+                  <div class="subtitle">Live vision and door-watch state</div>
+                </div>
+              </div>
+              <div class="intel-block">
+                <div class="diag-grid">
+                  <div class="info-cell"><div class="k">Vision model</div><div class="v" id="visionDiagModel">—</div></div>
+                  <div class="info-cell"><div class="k">Camera source</div><div class="v" id="visionDiagCamera">—</div></div>
+                  <div class="info-cell"><div class="k">Resolution</div><div class="v" id="visionDiagResolution">—</div></div>
+                  <div class="info-cell"><div class="k">Processing</div><div class="v" id="visionDiagProcessing">idle</div></div>
+                  <div class="info-cell"><div class="k">Last success</div><div class="v" id="visionDiagLastSuccess">—</div></div>
+                  <div class="info-cell"><div class="k">Door model</div><div class="v" id="visionDiagDoorModel">—</div></div>
+                </div>
+                <div class="empty-state" id="visionDiagErrors" style="margin-top:8px">No errors reported.</div>
+              </div>
+            </section>
+
+            <section class="vision-card">
+              <div class="card-head">
+                <div>
+                  <h3>Activity / events</h3>
+                  <div class="subtitle">Door decisions and vision results, newest first</div>
+                </div>
+              </div>
+              <div class="intel-block">
+                <ul id="visionEvents" class="event-list"></ul>
+                <div id="visionEventsEmpty" class="empty-state">No events recorded yet.</div>
+              </div>
+            </section>
+          </aside>
+        </div>
       </div>
     </section>
 
@@ -208,9 +515,13 @@
       <div class="composer-wrap">
         <div id="voiceIndicator" class="voice-indicator" role="status" aria-live="polite"></div>
         <div id="ttsStatus" class="tts-status" role="status" aria-live="polite"></div>
-        <div id="handsFreeBar" style="display:flex;align-items:center;gap:8px">
-          <button type="button" class="voice-stop" id="handsFreeBtn" title="Toggle always-listening mode">Hands-free: off</button>
-          <span id="handsFreeStatus" class="tts-status" role="status" aria-live="polite">Checking…</span>
+        <div id="voiceModeBar" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <button type="button" class="voice-stop" id="voiceModeBtn" title="Toggle conversational Voice Mode">Voice Mode: off</button>
+          <span id="voiceModeStatus" class="tts-status" role="status" aria-live="polite">Checking…</span>
+          <span id="voiceModePartial" class="tts-status" style="font-style:italic;opacity:0.7"></span>
+          <select id="voiceMicDevice" title="Select microphone" style="display:none"></select>
+          <button type="button" id="voiceMicTestBtn" title="Test selected microphone" style="display:none">Test mic</button>
+          <button type="button" id="voiceMicMuteBtn" title="Mute/unmute microphone" style="display:none">Mute mic</button>
         </div>
         <details id="voiceDetails" class="voice-details" style="display:none">
           <summary>Show details</summary>
@@ -275,12 +586,31 @@ const NAV_SYS = [
 ];
 let activeNav = "chat";
 
+// Shared Vision workspace state. Declared here so the global voice poller can
+// publish TTS status before the Vision section has been opened.
+let latestVisionStatus = null;
+let latestDoorStatus = null;
+let latestTtsStatus = null;
+let visionLastModel = "";
+let visionLastResolution = "";
+let visionLastCapturedAt = "";
+let visionLastDurationMs = null;
+let visionLastError = "";
+let visionAnalysisHistory = [];
+let visionActivity = [];
+let visionAnalysisPending = false;
+let doorWatchLastId = null;
+let doorWatchLastRoi = "";
+let doorWatchAppliedRoi = [0.10, 0.05, 0.80, 0.85];
+let doorWatchSnapshotTick = 3;
+
 function renderNav(containerId, items) {
   const c = document.getElementById(containerId);
   c.innerHTML = "";
   items.forEach(it => {
     const b = document.createElement("button");
     b.innerHTML = `<span style="width:16px;text-align:center">${it.icon}</span><span>${it.label}</span>`;
+    b.title = it.label;
     if (it.id === activeNav) b.classList.add("active");
     b.onclick = async () => {
       if (it.id === "newchat") {
@@ -304,7 +634,12 @@ renderNav("navSys", NAV_SYS);
 
 const infoView = document.getElementById("infoView");
 const composerWrap = document.querySelector(".composer-wrap");
+const mainEl = document.querySelector(".main");
+const appEl = document.querySelector(".app");
 async function showView(id) {
+  const visionActive = id === "vision";
+  if (mainEl) mainEl.style.display = visionActive ? "none" : "";
+  if (appEl) appEl.classList.toggle("vision-active", visionActive);
   if (id === "chat" || id === "newchat") {
     chatScroll.style.display = "";
     infoView.style.display = "none";
@@ -815,36 +1150,72 @@ let micIdleTitle = "Checking voice…";
 let voiceIndicatorTimer = null;
 let voicePollTimer = null;
 let voiceRun = 0;
-let handsFreeRunning = false;
 
-// ---- Hands-free: "Alan, wake up" -------------------------------------------
-const handsFreeBtn = document.getElementById("handsFreeBtn");
-const handsFreeStatus = document.getElementById("handsFreeStatus");
+// ---- Voice Mode: conversational listen → understand → speak → listen -----
+const voiceModeBtn = document.getElementById("voiceModeBtn");
+const voiceModeStatus = document.getElementById("voiceModeStatus");
+const voiceModePartial = document.getElementById("voiceModePartial");
+const voiceMicDevice = document.getElementById("voiceMicDevice");
+const voiceMicTestBtn = document.getElementById("voiceMicTestBtn");
+const voiceMicMuteBtn = document.getElementById("voiceMicMuteBtn");
+let voiceModeRunning = false;
+let voiceModeMuted = false;
+let voiceMicDevices = [];
+let voiceMicDeviceSelecting = false;
 
-function applyHandsFreeStatus(d) {
-  handsFreeRunning = d.running === true;
-  handsFreeBtn.textContent = handsFreeRunning
-    ? "Hands-free: on"
-    : d.enabled ? "Hands-free: ready" : "Hands-free: off";
-  handsFreeBtn.classList.toggle("listening", handsFreeRunning);
-  handsFreeStatus.textContent = d.note || "";
+function applyVoiceModeStatus(d) {
+  voiceModeRunning = d.enabled === true;
+  const state = d.session_state || (d.running === true ? "listening" : "stopped");
+  let label, stateClass;
+  switch (state) {
+    case "disabled": label = "Voice Mode: off"; stateClass = ""; break;
+    case "starting": label = "Voice Mode: initializing…"; stateClass = "voice-mode-processing"; break;
+    case "idle": label = "Voice Mode: ready"; stateClass = ""; break;
+    case "listening": label = "Voice Mode: listening"; stateClass = "voice-mode-listening"; break;
+    case "user_speaking": label = "You're speaking"; stateClass = "voice-mode-listening"; break;
+    case "processing": label = "Processing…"; stateClass = "voice-mode-processing"; break;
+    case "alan_speaking": label = "Alan is speaking"; stateClass = "voice-mode-active"; break;
+    case "interrupting": label = "Interrupted"; stateClass = "voice-mode-warning"; break;
+    case "recovering": label = "Recovering…"; stateClass = "voice-mode-warning"; break;
+    case "error": label = "Voice Mode: error"; stateClass = "voice-mode-error"; break;
+    case "stopping": label = "Stopping…"; stateClass = "voice-mode-processing"; break;
+    default: label = "Voice Mode: off"; stateClass = "";
+  }
+  voiceModeBtn.textContent = label;
+  voiceModeBtn.className = "voice-stop" + (stateClass ? " " + stateClass : "");
+
+  // Status note with device and error context.
+  let note = d.note || "";
+  if (d.device_name) note = (note ? note + " · " : "") + "mic: " + d.device_name;
+  if (d.last_exit_reason && state === "error") note = (note ? note + " · " : "") + d.last_exit_reason;
+  voiceModeStatus.textContent = note;
+
+  // Partial transcript as live feedback (never a chat message or LLM request).
+  const partial = d.last_partial || "";
+  voiceModePartial.textContent = partial ? "…" + partial : "";
+
+  // Show mic controls when voice mode is available.
+  const showMic = state !== "disabled" && state !== "error";
+  voiceMicDevice.style.display = showMic ? "inline-block" : "none";
+  voiceMicTestBtn.style.display = showMic ? "inline-block" : "none";
+  voiceMicMuteBtn.style.display = showMic ? "inline-block" : "none";
+  voiceMicMuteBtn.textContent = d.microphone_muted === true ? "Unmute mic" : "Mute mic";
+  voiceModeMuted = d.microphone_muted === true;
 }
 
-async function checkHandsFreeStatus() {
+async function checkVoiceModeStatus() {
   try {
     const r = await fetch("/api/hands-free/status");
     if (!r.ok) return;
-    applyHandsFreeStatus(await r.json());
+    applyVoiceModeStatus(await r.json());
   } catch (e) {
-    handsFreeStatus.textContent = "Hands-free status unavailable";
+    voiceModeStatus.textContent = "Voice Mode status unavailable";
   }
 }
 
-async function toggleHandsFree() {
-  const path = handsFreeRunning
-    ? "/api/hands-free/stop"
-    : "/api/hands-free/start";
-  handsFreeBtn.disabled = true;
+async function toggleVoiceMode() {
+  const path = voiceModeRunning ? "/api/hands-free/stop" : "/api/hands-free/start";
+  voiceModeBtn.disabled = true;
   try {
     const r = await fetch(path, {
       method: "POST",
@@ -853,18 +1224,113 @@ async function toggleHandsFree() {
     });
     const d = await r.json();
     if (!r.ok || d.ok === false) {
-      handsFreeStatus.textContent = d.error || d.note || "Hands-free request failed";
+      voiceModeStatus.textContent = d.error || d.note || "Voice Mode request failed";
       return;
     }
-    await checkHandsFreeStatus();
+    await checkVoiceModeStatus();
   } catch (e) {
-    handsFreeStatus.textContent = e.message || "Hands-free request failed";
+    voiceModeStatus.textContent = e.message || "Voice Mode request failed";
   } finally {
-    handsFreeBtn.disabled = false;
+    voiceModeBtn.disabled = false;
   }
 }
 
-handsFreeBtn.addEventListener("click", toggleHandsFree);
+voiceModeBtn.addEventListener("click", toggleVoiceMode);
+
+async function loadVoiceMicDevices() {
+  try {
+    const r = await fetch("/api/voice/devices");
+    if (!r.ok) return;
+    const d = await r.json();
+    if (!d || !Array.isArray(d.devices)) return;
+    voiceMicDevices = d.devices;
+    voiceMicDevice.innerHTML = "";
+    voiceMicDevices.forEach(dev => {
+      const o = document.createElement("option");
+      o.value = dev.index;
+      o.textContent = dev.name + " (device " + dev.index + ")";
+      voiceMicDevice.appendChild(o);
+    });
+  } catch (e) { /* device listing is optional */ }
+}
+
+voiceMicDevice.addEventListener("change", async () => {
+  const index = parseInt(voiceMicDevice.value, 10);
+  if (!Number.isFinite(index)) return;
+  voiceMicDeviceSelecting = true;
+  voiceMicDevice.disabled = true;
+  try {
+    const r = await fetch("/api/voice/use-device", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ index: index }),
+    });
+    const d = await r.json();
+    if (!r.ok || d.ok !== true) {
+      voiceModeStatus.textContent = d.error || "could not select microphone";
+    } else {
+      voiceModeMuted = false;
+      voiceMicMuteBtn.textContent = "Mute mic";
+      await checkVoiceModeStatus();
+    }
+  } catch (e) {
+    voiceModeStatus.textContent = e.message || "could not select microphone";
+  } finally {
+    voiceMicDevice.disabled = false;
+    voiceMicDeviceSelecting = false;
+  }
+});
+
+voiceMicTestBtn.addEventListener("click", async () => {
+  const index = parseInt(voiceMicDevice.value, 10);
+  if (!Number.isFinite(index)) {
+    voiceModeStatus.textContent = "select a microphone first";
+    return;
+  }
+  voiceMicTestBtn.disabled = true;
+  try {
+    const r = await fetch("/api/voice/test-device", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ index: index, seconds: 3 }),
+    });
+    const d = await r.json();
+    if (!r.ok || d.ok !== true) {
+      voiceModeStatus.textContent = d.error || "mic test failed";
+    } else {
+      voiceModeStatus.textContent = "mic test OK: " + (d.result || "");
+      setVoiceIndicator("mic test OK", "success", 3000);
+    }
+  } catch (e) {
+    voiceModeStatus.textContent = e.message || "mic test failed";
+  } finally {
+    voiceMicTestBtn.disabled = false;
+  }
+});
+
+voiceMicMuteBtn.addEventListener("click", async () => {
+  const endpoint = voiceModeMuted ? "/api/hands-free/unmute" : "/api/hands-free/mute";
+  voiceMicMuteBtn.disabled = true;
+  try {
+    const r = await fetch(endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+    });
+    const d = await r.json();
+    if (!r.ok || d.ok === false) {
+      voiceModeStatus.textContent = d.error || "Mute/unmute failed";
+      return;
+    }
+    voiceModeMuted = !voiceModeMuted;
+    voiceMicMuteBtn.textContent = voiceModeMuted ? "Unmute mic" : "Mute mic";
+    await checkVoiceModeStatus();
+  } catch (e) {
+    voiceModeStatus.textContent = e.message || "Mute/unmute failed";
+  } finally {
+    voiceMicMuteBtn.disabled = false;
+  }
+});
 
 function setVoiceIndicator(text, state, holdMs) {
   if (voiceIndicatorTimer) { clearTimeout(voiceIndicatorTimer); voiceIndicatorTimer = null; }
@@ -1030,6 +1496,8 @@ function voiceReason(d) {
 function setTtsStatus(tts) {
   const box = document.getElementById("ttsStatus");
   const controls = document.getElementById("ttsControls");
+  latestTtsStatus = tts || null;
+  if (typeof updateVisionConnections === "function") updateVisionConnections();
   if (!box || !tts) return;
   const speaking = tts.speaking === true || tts.audible === true || tts.queued === true;
   if (controls) controls.style.display = speaking ? "flex" : "none";
@@ -1103,12 +1571,12 @@ async function checkVoiceStatus() {
     } else {
       setVoiceUnavailable("Voice not ready" + voiceReason(d));
     }
-    if (handsFreeRunning) {
+    if (voiceModeRunning) {
       // The continuous recorder owns the microphone; the manual button must
       // not race it or return the misleading "already in use" conflict.
       micBtn.disabled = true;
       micEnabled = false;
-      micIdleTitle = "Hands-free is listening";
+      micIdleTitle = "Voice Mode is listening";
       micBtn.title = micIdleTitle;
     }
     if (micListening && speaking) {
@@ -1452,8 +1920,9 @@ if (voiceDevicesBtn && voiceDevicesBody) {
 // Poll voice status so the mic button reflects whether Alan is speaking.
 setInterval(checkVoiceStatus, 1000);
 checkVoiceStatus();
-setInterval(checkHandsFreeStatus, 2000);
-checkHandsFreeStatus();
+setInterval(checkVoiceModeStatus, 2000);
+checkVoiceModeStatus();
+loadVoiceMicDevices();
 
 let attachedImages = [];
 let imageAnalysis = null;
@@ -1607,28 +2076,441 @@ let visionPreviewInterval = null;
 let visionStatusInterval = null;
 let visionStreaming = false;
 
+function visionEl(id) {
+  return document.getElementById(id);
+}
+
+function visionSetText(id, value) {
+  const node = visionEl(id);
+  if (node) node.textContent = value === null || value === undefined ? "" : String(value);
+  return node;
+}
+
+function visionFormatTime(value) {
+  if (!value) return "—";
+  const d = new Date(value);
+  if (Number.isNaN(d.getTime())) return String(value);
+  return d.toLocaleTimeString();
+}
+
+function visionFormatDuration(ms) {
+  if (!Number.isFinite(ms)) return "Duration not reported";
+  if (ms < 1000) return Math.round(ms) + " ms";
+  return (ms / 1000).toFixed(1) + " s";
+}
+
+function visionCameraRunning(s) {
+  const state = s || latestVisionStatus;
+  return !!(state && (state.camera_active || state.running));
+}
+
+function visionDoorRunning(d) {
+  const state = d || latestDoorStatus;
+  return !!(state && state.ok !== false && state.running);
+}
+
+function visionChip(id, text, state) {
+  const node = visionEl(id);
+  if (!node) return;
+  node.textContent = text;
+  node.className = "conn-chip" + (state ? " " + state : "");
+}
+
+function visionCell(id, text, tone) {
+  const node = visionEl(id);
+  if (!node) return;
+  node.textContent = text;
+  node.className = "v" + (tone ? " " + tone : "");
+}
+
+function recordVisionActivity(kind, text, timestamp, key) {
+  const tone = String(kind).toLowerCase();
+  const entry = {
+    key: key || (tone + ":" + timestamp + ":" + text),
+    kind: String(kind),
+    tone: tone,
+    text: String(text),
+    timestamp: timestamp || nowTime(),
+  };
+  if (visionActivity.some(item => item.key === entry.key)) return;
+  visionActivity.unshift(entry);
+  if (visionActivity.length > 40) visionActivity = visionActivity.slice(0, 40);
+  renderVisionActivity();
+  updateVisionOverview();
+}
+
+function renderVisionActivity() {
+  const list = visionEl("visionEvents");
+  if (!list) return;
+  list.innerHTML = "";
+  visionActivity.forEach(entry => {
+    const li = document.createElement("li");
+    li.className = "event-item";
+    const top = document.createElement("div");
+    top.className = "top";
+    const kind = document.createElement("span");
+    kind.className = "kind kind-" + entry.tone;
+    kind.textContent = entry.kind;
+    const ts = document.createElement("span");
+    ts.textContent = entry.timestamp || "—";
+    top.appendChild(kind);
+    top.appendChild(ts);
+    const text = document.createElement("div");
+    text.className = "text";
+    text.textContent = entry.text;
+    li.appendChild(top);
+    li.appendChild(text);
+    list.appendChild(li);
+  });
+  const empty = visionEl("visionEventsEmpty");
+  if (empty) empty.style.display = visionActivity.length ? "none" : "";
+}
+
+function renderVisionHistory() {
+  const list = visionEl("visionHistory");
+  if (!list) return;
+  list.innerHTML = "";
+  visionAnalysisHistory.forEach(entry => {
+    const li = document.createElement("li");
+    li.className = "event-item";
+    const top = document.createElement("div");
+    top.className = "top";
+    const kind = document.createElement("span");
+    kind.className = "kind kind-analysis";
+    kind.textContent = "ANALYSIS";
+    const ts = document.createElement("span");
+    ts.textContent = entry.timestamp || "—";
+    top.appendChild(kind);
+    top.appendChild(ts);
+    const text = document.createElement("div");
+    text.className = "text";
+    text.textContent = entry.description;
+    li.appendChild(top);
+    li.appendChild(text);
+    list.appendChild(li);
+  });
+  const empty = visionEl("visionHistoryEmpty");
+  if (empty) empty.style.display = visionAnalysisHistory.length ? "none" : "";
+}
+
+function renderVisionObjects(d) {
+  const box = visionEl("visionObjects");
+  if (!box) return;
+  const objects = d && Array.isArray(d.objects)
+    ? d.objects
+    : (d && Array.isArray(d.detections) ? d.detections : null);
+  if (!objects || objects.length === 0) {
+    box.className = "empty-state";
+    box.textContent = "The active vision model returns a description, not object records. Confidence scores and bounding boxes are unavailable.";
+    return;
+  }
+  box.className = "event-list";
+  box.innerHTML = "";
+  objects.forEach(obj => {
+    const item = document.createElement("div");
+    item.className = "event-item";
+    const top = document.createElement("div");
+    top.className = "top";
+    const label = document.createElement("span");
+    label.className = "kind kind-analysis";
+    label.textContent = obj.label || obj.name || obj.class || "object";
+    const confidence = Number(obj.confidence);
+    const score = Number.isFinite(confidence) ? Math.round(confidence * 100) + "%" : "confidence unavailable";
+    const meta = document.createElement("span");
+    meta.textContent = score;
+    top.appendChild(label);
+    top.appendChild(meta);
+    const text = document.createElement("div");
+    text.className = "text";
+    const bbox = obj.bbox || obj.box;
+    text.textContent = bbox ? "Box: " + JSON.stringify(bbox) : "No bounding box reported";
+    item.appendChild(top);
+    item.appendChild(text);
+    box.appendChild(item);
+  });
+}
+
+function updateVisionOverview() {
+  const status = latestVisionStatus;
+  let cameras = 0;
+  let cameraNote = "No active source";
+  if (status && status.ok !== false) {
+    const urls = Array.isArray(status.camera_urls) ? status.camera_urls : [];
+    if (urls.length) {
+      cameras = urls.length;
+      cameraNote = urls.length === 1 ? "PhoneCam HTTP source" : urls.length + " PhoneCam HTTP sources";
+    } else if (status.camera) {
+      cameras = 1;
+      cameraNote = status.camera;
+    }
+  }
+  visionSetText("overviewCameras", String(cameras));
+  visionSetText("overviewCamerasNote", cameraNote);
+
+  const sessions = (visionCameraRunning() ? 1 : 0) + (visionDoorRunning() ? 1 : 0);
+  visionSetText("overviewSessions", String(sessions));
+  const detections = visionActivity.filter(entry =>
+    entry.kind === "ENTER" || entry.kind === "EXIT" || entry.kind === "ANALYSIS"
+  ).length;
+  visionSetText("overviewDetections", String(detections));
+
+  const door = latestDoorStatus;
+  let doorValue = "—";
+  let doorNote = "Checking watcher…";
+  let doorTone = "";
+  if (door && door.ok !== false) {
+    doorValue = door.running ? "Active" : "Stopped";
+    doorTone = door.running ? "ok" : "warn";
+    doorNote = door.last_decision
+      ? "Last decision: " + door.last_decision
+      : (door.last_error ? "Error: " + door.last_error : "Samsung door camera");
+  } else if (door && door.error) {
+    doorValue = "Unavailable";
+    doorTone = "err";
+    doorNote = String(door.error).slice(0, 80);
+  }
+  visionSetText("overviewDoor", doorValue);
+  const doorNode = visionEl("overviewDoor");
+  if (doorNode) doorNode.className = "value" + (doorTone ? " " + doorTone : "");
+  visionSetText("overviewDoorNote", doorNote);
+
+  const overall = visionEl("visionOverallStatus");
+  const overallText = visionEl("visionOverallText");
+  if (overall) {
+    let cls = "vision-overall";
+    let label = "Checking vision";
+    if (status && status.ok === false) {
+      cls += " err";
+      label = "Vision unavailable";
+    } else if (sessions === 2) {
+      cls += " active";
+      label = "Camera + Door Watch active";
+    } else if (sessions === 1) {
+      cls += " active";
+      label = "1 monitoring session active";
+    } else if (status || door) {
+      cls += " warn";
+      label = "Standby";
+    }
+    overall.className = cls;
+    if (overallText) overallText.textContent = label;
+  }
+}
+
+function updateVisionConnections() {
+  const statusBad = latestVisionStatus && latestVisionStatus.ok === false;
+  visionChip(
+    "visionConnCamera",
+    statusBad ? "Camera unavailable" : (visionCameraRunning() ? "Camera online" : "Camera offline"),
+    statusBad ? "err" : (visionCameraRunning() ? "active" : "")
+  );
+  const doorBad = latestDoorStatus && latestDoorStatus.ok === false;
+  visionChip(
+    "visionConnDoor",
+    doorBad ? "Door unavailable" : (visionDoorRunning() ? "Door watching" : "Door offline"),
+    doorBad ? "err" : (visionDoorRunning() ? "active" : "")
+  );
+  let voiceText = "Voice checking";
+  let voiceState = "";
+  if (latestTtsStatus) {
+    if (latestTtsStatus.speaking || latestTtsStatus.audible || latestTtsStatus.queued) {
+      voiceText = "Voice speaking";
+      voiceState = "active";
+    } else if (latestTtsStatus.ok === true && latestTtsStatus.playable !== false) {
+      voiceText = "Voice ready";
+      voiceState = "active";
+    } else {
+      voiceText = "Voice degraded";
+      voiceState = "warn";
+    }
+  }
+  visionChip("visionConnVoice", voiceText, voiceState);
+}
+
+function updateVisionDiagnostics() {
+  const status = latestVisionStatus || {};
+  const obs = status.last_observation || null;
+  visionSetText("visionDiagModel", visionLastModel || (obs && obs.model) || "—");
+  visionSetText(
+    "visionDiagCamera",
+    status.camera || (Array.isArray(status.camera_urls) && status.camera_urls.length ? status.camera_urls.join(", ") : "—")
+  );
+  visionSetText(
+    "visionDiagResolution",
+    visionLastResolution || (obs && Array.isArray(obs.size) && obs.size.length === 2 ? obs.size.join("×") : "—")
+  );
+  visionSetText(
+    "visionDiagProcessing",
+    visionAnalysisPending
+      ? "Analyzing"
+      : (status.preview_active ? "Preview streaming" : (visionCameraRunning() ? "Camera ready" : "idle"))
+  );
+  visionSetText(
+    "visionDiagLastSuccess",
+    visionLastCapturedAt
+      ? visionFormatTime(visionLastCapturedAt)
+      : (obs && obs.captured_at ? visionFormatTime(obs.captured_at) : "—")
+  );
+  const doorEvent = latestDoorStatus && latestDoorStatus.last_event;
+  visionSetText(
+    "visionDiagDoorModel",
+    doorEvent && doorEvent.model
+      ? doorEvent.model
+      : (latestDoorStatus && latestDoorStatus.last_vlm_ok ? "VLM ready" : "—")
+  );
+  const errors = [];
+  if (visionLastError) errors.push("Vision: " + visionLastError);
+  if (status.ok === false && status.error) errors.push("Camera: " + status.error);
+  if (latestDoorStatus && latestDoorStatus.last_error) errors.push("Door: " + latestDoorStatus.last_error);
+  const box = visionEl("visionDiagErrors");
+  if (box) {
+    box.textContent = errors.length ? errors.join(" · ") : "No errors reported.";
+    box.className = errors.length ? "vision-result error" : "empty-state";
+    box.style.marginTop = "8px";
+  }
+}
+
+function updateVisionUI(s) {
+  if (!s) return;
+  if (s.ok === false && s.error) {
+    visionLastError = s.error;
+    visionCell("visionCamStatus", "unavailable", "err");
+    visionSetText("visionCamName", "—");
+    visionSetText("visionPreviewStatus", "off", "err");
+    const badge = visionEl("visionBadge");
+    if (badge) {
+      badge.textContent = "Camera Off";
+      badge.className = "vision-badge off";
+    }
+    updateVisionOverview();
+    updateVisionConnections();
+    updateVisionDiagnostics();
+    return;
+  }
+
+  const hasStatusShape =
+    Object.prototype.hasOwnProperty.call(s, "camera_active") ||
+    Object.prototype.hasOwnProperty.call(s, "camera_urls") ||
+    Object.prototype.hasOwnProperty.call(s, "preview_active");
+  if (hasStatusShape) {
+    latestVisionStatus = { ...(latestVisionStatus || {}), ...s };
+  } else if (s.description || s.model || s.captured_at || s.size) {
+    const previousObs = latestVisionStatus && latestVisionStatus.last_observation;
+    latestVisionStatus = {
+      ...(latestVisionStatus || {}),
+      camera: s.camera || (latestVisionStatus && latestVisionStatus.camera),
+      last_observation: {
+        captured_at: s.captured_at || (previousObs && previousObs.captured_at),
+        model: s.model || visionLastModel,
+        summary: s.description || "",
+        size: s.size || (previousObs && previousObs.size) || [],
+      },
+    };
+  }
+
+  const status = latestVisionStatus || s;
+  const running = visionCameraRunning(status);
+  const preview = !!status.preview_active;
+  const obs = status.last_observation;
+
+  if (s.model) visionLastModel = s.model;
+  else if (obs && obs.model) visionLastModel = obs.model;
+  if (s.captured_at) visionLastCapturedAt = s.captured_at;
+  else if (obs && obs.captured_at) visionLastCapturedAt = obs.captured_at;
+  if (Array.isArray(s.size) && s.size.length === 2) visionLastResolution = s.size.join("×");
+  else if (obs && Array.isArray(obs.size) && obs.size.length === 2) visionLastResolution = obs.size.join("×");
+
+  const badge = visionEl("visionBadge");
+  if (badge) {
+    badge.textContent = running ? "Camera On" : "Camera Off";
+    badge.className = "vision-badge " + (running ? "active" : "off");
+  }
+  visionSetText(
+    "visionCamName",
+    status.camera || (Array.isArray(status.camera_urls) && status.camera_urls.length ? status.camera_urls.join(", ") : "—")
+  );
+  visionCell("visionCamStatus", running ? "active" : "inactive", running ? "ok" : "err");
+  visionCell("visionPreviewStatus", preview ? "streaming" : "off", preview ? "ok" : "err");
+  visionSetText("visionLastTs", visionLastCapturedAt ? visionFormatTime(visionLastCapturedAt) : "—");
+  visionSetText("visionModel", visionLastModel || "—");
+  visionSetText("visionRes", visionLastResolution || "—");
+  const live = visionEl("visionLiveTag");
+  if (live) live.style.display = preview ? "inline-flex" : "none";
+  visionSetText("visionStageResolution", visionLastResolution || "—");
+
+  const startBtn = visionEl("visionStartBtn");
+  const stopBtn = visionEl("visionStopBtn");
+  const analyzeBtn = visionEl("visionAnalyzeBtn");
+  if (startBtn) startBtn.disabled = running;
+  if (stopBtn) stopBtn.disabled = !running;
+  if (analyzeBtn) analyzeBtn.disabled = !running;
+
+  updateVisionOverview();
+  updateVisionConnections();
+  updateVisionDiagnostics();
+}
+
+function updateLatestAnalysis(d, durationMs) {
+  const description = visionEl("visionLatestDescription");
+  if (description) {
+    description.textContent = d.description || "The model returned an empty description.";
+    description.classList.remove("muted");
+  }
+  visionLastDurationMs = durationMs;
+  visionSetText("visionLatestTimestamp", visionFormatTime(d.captured_at || nowTime()));
+  visionSetText("visionAnalysisDuration", visionFormatDuration(durationMs));
+  visionSetText("visionAnalysisMode", d.mode || "on_demand");
+  visionSetText("visionAnalysisStatus", "Complete");
+  visionLastError = "";
+  renderVisionObjects(d);
+  updateVisionDiagnostics();
+}
+
 async function initVision() {
+  updateVisionOverview();
+  updateVisionConnections();
+  updateVisionDiagnostics();
   try {
     const r = await fetch("/api/vision/status");
     const d = await r.json();
     updateVisionUI(d);
   } catch (e) {
     console.error("Vision status init failed:", e);
+    updateVisionUI({ ok: false, error: "Vision status unavailable" });
   }
 }
 
 async function startVision() {
+  const result = visionEl("visionResult");
+  if (result) {
+    result.textContent = "Starting camera…";
+    result.classList.add("pending");
+    result.classList.remove("error");
+  }
+  visionSetText("visionAnalysisStatus", "Camera starting");
   try {
     const r = await fetch("/api/vision/camera/start", { method: "POST" });
     const d = await r.json();
     if (d.ok) {
       await startVisionPreview();
       updateVisionUI({ ...d, preview_active: true });
+      if (result) result.classList.remove("pending");
       return true;
     }
-    alert("Start failed: " + (d.error || "unknown"));
+    const message = d.error || "unknown";
+    if (result) {
+      result.textContent = "Start failed: " + message;
+      result.classList.add("error");
+      result.classList.remove("pending");
+    }
+    alert("Start failed: " + message);
     return false;
   } catch (e) {
+    if (result) {
+      result.textContent = "Start failed: " + e.message;
+      result.classList.add("error");
+      result.classList.remove("pending");
+    }
     alert("Start failed: " + e.message);
     return false;
   }
@@ -1640,6 +2522,7 @@ async function stopVision() {
     const r = await fetch("/api/vision/camera/stop", { method: "POST" });
     const d = await r.json();
     updateVisionUI({ ...d, camera: null, camera_active: false, preview_active: false });
+    visionSetText("visionAnalysisStatus", "Idle");
   } catch (e) {
     console.error("Stop failed:", e);
   }
@@ -1652,7 +2535,9 @@ async function startVisionPreview() {
     const d = await r.json();
     if (d.ok) {
       visionStreaming = true;
+      updateVisionUI({ preview_active: true });
       pollVisionFrame();
+      pollVisionStatus();
     }
   } catch (e) {
     console.error("Preview start failed:", e);
@@ -1662,11 +2547,11 @@ async function startVisionPreview() {
 function stopVisionPreview() {
   visionStreaming = false;
   if (visionPreviewInterval) {
-    clearInterval(visionPreviewInterval);
+    clearTimeout(visionPreviewInterval);
     visionPreviewInterval = null;
   }
   if (visionStatusInterval) {
-    clearInterval(visionStatusInterval);
+    clearTimeout(visionStatusInterval);
     visionStatusInterval = null;
   }
   try {
@@ -1676,32 +2561,44 @@ function stopVisionPreview() {
 
 function pollVisionFrame() {
   if (!visionStreaming) return;
-  fetch("/api/vision/camera/frame")
+  fetch("/api/vision/camera/frame", { cache: "no-store" })
     .then(r => r.json())
     .then(d => {
       if (d.ok && d.data_uri) {
-        const img = document.getElementById("visionImg");
-        const ph = document.getElementById("visionPlaceholder");
+        const img = visionEl("visionImg");
+        const ph = visionEl("visionPlaceholder");
         if (img && ph) {
           img.src = d.data_uri;
           img.style.display = "block";
           ph.style.display = "none";
         }
-      }
-      if (visionStreaming) {
-        visionPreviewInterval = setTimeout(pollVisionFrame, 200);
+        visionSetText(
+          "visionFrameMeta",
+          (Array.isArray(d.size) && d.size.length === 2 ? d.size.join("×") + " · " : "") + visionFormatTime(d.timestamp)
+        );
+        visionSetText("visionStageResolution", Array.isArray(d.size) && d.size.length === 2 ? d.size.join("×") : "—");
+      } else {
+        const ph = visionEl("visionPlaceholder");
+        if (ph && !d.ok) {
+          ph.innerHTML = "<strong>Waiting for frame</strong><span>" + String(d.error || "No camera frame available.") + "</span>";
+          ph.style.display = "flex";
+        }
+        visionSetText("visionFrameMeta", "No frame");
       }
     })
-    .catch(() => {
+    .catch(() => {})
+    .finally(() => {
+      // Frames come from an in-memory buffer, so poll fast enough to feel
+      // live. The background capture thread independently targets 15 fps.
       if (visionStreaming) {
-        visionPreviewInterval = setTimeout(pollVisionFrame, 500);
+        visionPreviewInterval = setTimeout(pollVisionFrame, 80);
       }
     });
 }
 
 function pollVisionStatus() {
   if (!visionStreaming) return;
-  fetch("/api/vision/status")
+  fetch("/api/vision/status", { cache: "no-store" })
     .then(r => r.json())
     .then(d => updateVisionUI(d))
     .catch(() => {})
@@ -1712,75 +2609,375 @@ function pollVisionStatus() {
     });
 }
 
-function updateVisionUI(s) {
-  const badge = document.getElementById("visionBadge");
-  const camName = document.getElementById("visionCamName");
-  const camStatus = document.getElementById("visionCamStatus");
-  const previewStatus = document.getElementById("visionPreviewStatus");
-  const lastTs = document.getElementById("visionLastTs");
-  const model = document.getElementById("visionModel");
-  const res = document.getElementById("visionRes");
-  const startBtn = document.getElementById("visionStartBtn");
-  const stopBtn = document.getElementById("visionStopBtn");
-  const analyzeBtn = document.getElementById("visionAnalyzeBtn");
-
-  const running = s.camera_active || s.running;
-  const preview = s.preview_active || false;
-
-  if (badge) {
-    badge.textContent = running ? "Camera On" : "Camera Off";
-    badge.className = "vision-badge " + (running ? "active" : "off");
-  }
-  if (camName) camName.textContent = s.camera || "—";
-  if (camStatus) {
-    camStatus.textContent = running ? "active" : "inactive";
-    camStatus.className = "val " + (running ? "ok" : "err");
-  }
-  if (previewStatus) {
-    previewStatus.textContent = preview ? "streaming" : "off";
-    previewStatus.className = "val " + (preview ? "ok" : "err");
-  }
-  if (lastTs) {
-    lastTs.textContent = s.last_observation ? new Date(s.last_observation.captured_at || s.last_observation).toLocaleTimeString() : "—";
-  }
-  if (model) model.textContent = s.last_observation ? s.last_observation.model : "—";
-  if (res) {
-    res.textContent = s.last_observation ? s.last_observation.size.join("×") : "—";
-  }
-  if (startBtn) startBtn.disabled = running;
-  if (stopBtn) stopBtn.disabled = !running;
-  if (analyzeBtn) analyzeBtn.disabled = !running;
-}
-
 async function analyzeVisionFrame() {
-  const btn = document.getElementById("visionAnalyzeBtn");
-  const original = btn.textContent;
-  btn.textContent = "Analyzing…";
-  btn.disabled = true;
+  const btn = visionEl("visionAnalyzeBtn");
+  const result = visionEl("visionResult");
+  const original = btn ? (btn.textContent || "Analyze Frame") : "Analyze Frame";
+  const started = (typeof performance !== "undefined" && performance.now) ? performance.now() : Date.now();
+  visionAnalysisPending = true;
+  if (btn) {
+    btn.textContent = "Analyzing…";
+    btn.disabled = true;
+  }
+  if (result) {
+    result.classList.remove("error");
+    result.classList.add("pending");
+    result.textContent = "Analyzing frame…";
+  }
+  visionSetText("visionAnalysisStatus", "Analyzing");
+  updateVisionDiagnostics();
+  updateVisionOverview();
   try {
     const r = await fetch("/api/vision/analyze", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ prompt: "Describe exactly what you see in this image. Be specific about objects, people, and any text visible." }),
+      body: JSON.stringify({ prompt: "What do you see? Reply in one short sentence." }),
     });
+    if (!r.ok) {
+      const detail = await r.json().catch(() => ({}));
+      throw new Error(detail.error || ("HTTP " + r.status));
+    }
     const d = await r.json();
-    if (d.ok) {
+    const durationMs = ((typeof performance !== "undefined" && performance.now) ? performance.now() : Date.now()) - started;
+    if (d.ok && d.description) {
+      result.textContent = "Vision: " + d.description;
       addMsg("alan", "Vision: " + d.description, nowTime(), false);
       updateVisionUI({ ...d, last_observation: { captured_at: d.captured_at, model: d.model, size: d.size } });
+      updateLatestAnalysis(d, durationMs);
+      const entry = { timestamp: d.captured_at || nowTime(), description: d.description };
+      visionAnalysisHistory.unshift(entry);
+      if (visionAnalysisHistory.length > 20) visionAnalysisHistory = visionAnalysisHistory.slice(0, 20);
+      renderVisionHistory();
+      recordVisionActivity("ANALYSIS", d.description, d.captured_at || nowTime(), "analysis:" + entry.timestamp + ":" + d.description);
     } else {
-      addMsg("alan", "Vision analysis failed: " + (d.error || "unknown"), nowTime(), false);
+      const message = d.error || "The model returned an empty description.";
+      result.textContent = "Vision analysis failed: " + message;
+      result.classList.add("error");
+      visionSetText("visionAnalysisStatus", "Failed");
+      visionLastError = message;
+      recordVisionActivity("ERROR", "Vision analysis failed: " + message, nowTime(), "analysis-error:" + Date.now());
     }
   } catch (e) {
-    addMsg("alan", "Vision analysis error: " + e.message, nowTime(), false);
+    const message = e.message || String(e);
+    result.textContent = "Vision analysis error: " + message;
+    result.classList.add("error");
+    visionSetText("visionAnalysisStatus", "Failed");
+    visionLastError = message;
+    recordVisionActivity("ERROR", "Vision analysis error: " + message, nowTime(), "analysis-error:" + Date.now());
   } finally {
-    btn.textContent = original;
-    btn.disabled = false;
+    result.classList.remove("pending");
+    if (btn) {
+      btn.textContent = original;
+      btn.disabled = !visionCameraRunning();
+    }
+    updateVisionDiagnostics();
+    updateVisionOverview();
   }
 }
 
 document.getElementById("visionStartBtn").onclick = startVision;
 document.getElementById("visionStopBtn").onclick = stopVision;
 document.getElementById("visionAnalyzeBtn").onclick = analyzeVisionFrame;
+
+// ---- Samsung door watch ----------------------------------------------------
+// The server starts the watcher automatically. Polling continues even when the
+// Vision view is closed so a confirmed greeting reaches chat like any reply.
+
+function syncDoorWatchFrameRatio(img) {
+  const frame = visionEl("doorWatchFrame");
+  if (frame && img && img.naturalWidth && img.naturalHeight) {
+    frame.style.aspectRatio = img.naturalWidth + " / " + img.naturalHeight;
+  }
+}
+
+function updateDoorWatchRoiOverlay(roi) {
+  const overlay = visionEl("doorWatchRoiOverlay");
+  const img = visionEl("doorWatchRoiImage");
+  const values = Array.isArray(roi) ? roi : (latestDoorStatus && latestDoorStatus.roi);
+  if (!overlay || !img || !Array.isArray(values) || values.length !== 4) return;
+  if (!img.complete || !img.naturalWidth) {
+    overlay.style.display = "none";
+    return;
+  }
+  overlay.style.left = (Number(values[0]) * 100) + "%";
+  overlay.style.top = (Number(values[1]) * 100) + "%";
+  overlay.style.width = (Number(values[2]) * 100) + "%";
+  overlay.style.height = (Number(values[3]) * 100) + "%";
+  overlay.style.display = "block";
+}
+
+function updateDoorWatchLineOverlay(line) {
+  const band = visionEl("doorWatchLineBand");
+  const marker = visionEl("doorWatchLineOverlay");
+  const img = visionEl("doorWatchRoiImage");
+  const hide = () => {
+    if (band) band.style.display = "none";
+    if (marker) marker.style.display = "none";
+  };
+  if (!band || !marker || !img || !img.complete || !img.naturalWidth || !line) {
+    hide();
+    return;
+  }
+  const horizontal = String(line.orientation || "vertical").toLowerCase() === "horizontal";
+  const position = Number(line.position);
+  const start = Number(line.start);
+  const end = Number(line.end);
+  const tolerance = Math.max(0, Number(line.tolerance) || 0);
+  if (!Number.isFinite(position) || !Number.isFinite(start) || !Number.isFinite(end)) {
+    hide();
+    return;
+  }
+  const lo = Math.max(0, Math.min(start, end));
+  const hi = Math.min(1, Math.max(start, end));
+  if (hi <= lo) {
+    hide();
+    return;
+  }
+  const bandLo = Math.max(0, position - tolerance);
+  const bandHi = Math.min(1, position + tolerance);
+  if (horizontal) {
+    band.style.left = (lo * 100) + "%";
+    band.style.top = (bandLo * 100) + "%";
+    band.style.width = ((hi - lo) * 100) + "%";
+    band.style.height = ((bandHi - bandLo) * 100) + "%";
+    marker.style.left = band.style.left;
+    marker.style.top = (position * 100) + "%";
+    marker.style.width = band.style.width;
+    marker.style.height = "2px";
+  } else {
+    band.style.left = (bandLo * 100) + "%";
+    band.style.top = (lo * 100) + "%";
+    band.style.width = ((bandHi - bandLo) * 100) + "%";
+    band.style.height = ((hi - lo) * 100) + "%";
+    marker.style.left = (position * 100) + "%";
+    marker.style.top = band.style.top;
+    marker.style.width = "2px";
+    marker.style.height = band.style.height;
+  }
+  band.style.display = bandHi > bandLo ? "block" : "none";
+  marker.style.display = "block";
+}
+
+function setDoorRoiFields(roi) {
+  if (!Array.isArray(roi) || roi.length !== 4) return;
+  ["X", "Y", "W", "H"].forEach((suffix, i) => {
+    const field = visionEl("doorWatchRoi" + suffix);
+    if (field) field.value = Number(roi[i]).toFixed(2);
+  });
+}
+
+function updateDoorWatchUI(d) {
+  latestDoorStatus = d;
+  const status = visionEl("doorWatchStatus");
+  const roiLabel = visionEl("doorWatchRoiLabel");
+  const lineLabel = visionEl("doorWatchLine");
+  const tracksLabel = visionEl("doorWatchTracks");
+  const crossingLabel = visionEl("doorWatchCrossing");
+  const decision = visionEl("doorWatchDecision");
+  const result = visionEl("doorWatchResult");
+  const startBtn = visionEl("doorWatchStartBtn");
+  const stopBtn = visionEl("doorWatchStopBtn");
+  const badge = visionEl("doorWatchBadge");
+  const statusText = visionEl("doorWatchStatusText");
+
+  if (!d || d.ok === false) {
+    const message = d && d.error ? String(d.error).slice(0, 120) : "unavailable";
+    visionCell("doorWatchStatus", message, "err");
+    visionSetText("doorWatchStatusText", "Door watch status unavailable");
+    if (startBtn) startBtn.disabled = false;
+    if (stopBtn) stopBtn.disabled = true;
+    if (badge) {
+      badge.textContent = "Unavailable";
+      badge.className = "vision-badge off";
+    }
+    updateVisionOverview();
+    updateVisionConnections();
+    updateVisionDiagnostics();
+    return;
+  }
+
+  if (Array.isArray(d.roi) && d.roi.length === 4) {
+    const roiKey = d.roi.map(v => Number(v).toFixed(2)).join(",");
+    const editing = ["X", "Y", "W", "H"].some(suffix =>
+      document.activeElement === visionEl("doorWatchRoi" + suffix));
+    if (roiKey !== doorWatchLastRoi && !editing) {
+      setDoorRoiFields(d.roi);
+      doorWatchAppliedRoi = d.roi.slice();
+      doorWatchLastRoi = roiKey;
+    }
+    if (roiLabel) roiLabel.textContent = d.roi.map(v => Number(v).toFixed(2)).join(", ");
+    updateDoorWatchRoiOverlay(d.roi);
+  }
+  updateDoorWatchLineOverlay(d.crossing_line);
+
+  visionCell("doorWatchStatus", d.running ? "watching Samsung camera" : "stopped", d.running ? "ok" : "err");
+  visionSetText("doorWatchStatusText", d.running ? "Tracked crossings + local VLM" : "Watcher stopped");
+  if (badge) {
+    badge.textContent = d.running ? "Watching" : "Stopped";
+    badge.className = "vision-badge " + (d.running ? "active" : "off");
+  }
+  if (lineLabel) {
+    const line = d.crossing_line;
+    if (line && Number.isFinite(Number(line.position))) {
+      const horizontal = String(line.orientation || "vertical").toLowerCase() === "horizontal";
+      const axis = horizontal ? "y" : "x";
+      const position = Number(line.position).toFixed(2);
+      const start = Number(line.start);
+      const end = Number(line.end);
+      const span = Number.isFinite(start) && Number.isFinite(end)
+        ? Number(start).toFixed(2) + "–" + Number(end).toFixed(2) + " · "
+        : "";
+      lineLabel.textContent = axis + "=" + position + " · " + span +
+        String(line.inside_side || "—") + " inside";
+    } else {
+      lineLabel.textContent = "—";
+    }
+  }
+  if (tracksLabel) {
+    const tracks = d.tracked_candidates || {};
+    const count = Number(tracks.count);
+    const candidates = Number(d.last_candidate_count);
+    tracksLabel.textContent = Number.isFinite(count) && Number.isFinite(candidates)
+      ? count + " tracks · " + candidates + " candidates"
+      : "—";
+  }
+  if (crossingLabel) {
+    const crossing = d.last_crossing;
+    if (crossing && crossing.direction) {
+      const confidence = Number(crossing.confidence);
+      const sides = crossing.from_side && crossing.to_side
+        ? " · " + crossing.from_side + "→" + crossing.to_side
+        : "";
+      crossingLabel.textContent = crossing.direction +
+        (Number.isFinite(confidence) ? " · candidate " + Math.round(confidence * 100) + "%" : "") +
+        sides;
+      crossingLabel.className = "v" + (
+        crossing.direction === "ENTER" || crossing.direction === "EXIT" ? " ok" : ""
+      );
+    } else {
+      crossingLabel.textContent = "none yet";
+      crossingLabel.className = "v";
+    }
+  }
+  visionCell("doorWatchDecision", d.last_decision || "—", (d.last_decision === "ENTER" || d.last_decision === "EXIT") ? "ok" : "");
+  const motion = Number(d.last_motion_ratio);
+  visionCell("doorWatchMotion", Number.isFinite(motion) ? motion.toFixed(4) : "—", Number.isFinite(motion) && motion >= Number(d.motion_ratio) ? "warn" : "");
+  visionCell(
+    "doorWatchSnapshot",
+    d.last_snapshot_ok ? visionFormatTime(d.last_snapshot_ok) : (Number(d.consecutive_failures) > 0 ? "failing" : "waiting"),
+    d.last_snapshot_ok ? "ok" : (Number(d.consecutive_failures) > 0 ? "err" : "")
+  );
+  const cooldown = Number(d.cooldown_remaining);
+  visionCell("doorWatchCooldown", cooldown > 0 ? cooldown + "s" : "ready", cooldown > 0 ? "warn" : "");
+  if (startBtn) startBtn.disabled = d.running === true;
+  if (stopBtn) stopBtn.disabled = d.running !== true;
+
+  const event = d.last_event;
+  if (event && event.message) {
+    if (doorWatchLastId === null) {
+      // Do not replay an older greeting into chat on page load.
+      doorWatchLastId = event.id;
+    } else if (event.id !== doorWatchLastId) {
+      doorWatchLastId = event.id;
+      addMsg("alan", event.message, nowTime(), false);
+    }
+    if (result) {
+      result.textContent = event.message;
+      result.classList.remove("error");
+    }
+    const key = "door:" + event.id;
+    if (!visionActivity.some(entry => entry.key === key)) {
+      recordVisionActivity(String(event.kind || "DOOR").toUpperCase(), event.message, event.captured_at || nowTime(), key);
+    }
+  } else if (result && d.last_decision) {
+    result.textContent = "Last door decision: " + d.last_decision +
+      (Number(d.cooldown_remaining) > 0 ? " (cooling down)" : "");
+  }
+  if (result && d.last_error) {
+    result.textContent = "Door watch error: " + d.last_error;
+    result.classList.add("error");
+  } else if (result) {
+    result.classList.remove("error");
+  }
+
+  updateVisionOverview();
+  updateVisionConnections();
+  updateVisionDiagnostics();
+}
+
+async function pollDoorWatchStatus() {
+  try {
+    const r = await fetch("/api/door-watch/status", { cache: "no-store" });
+    const d = await r.json();
+    doorWatchSnapshotTick += 1;
+    const panel = visionEl("visionPanel");
+    const roiImage = visionEl("doorWatchRoiImage");
+    if (roiImage && panel && panel.style.display !== "none" && doorWatchSnapshotTick % 4 === 0) {
+      roiImage.onload = () => {
+        syncDoorWatchFrameRatio(roiImage);
+        updateDoorWatchRoiOverlay(d && d.roi ? d.roi : doorWatchAppliedRoi);
+        updateDoorWatchLineOverlay(d && d.crossing_line ? d.crossing_line : null);
+      };
+      roiImage.onerror = () => {
+        const overlay = visionEl("doorWatchRoiOverlay");
+        if (overlay) overlay.style.display = "none";
+        updateDoorWatchLineOverlay(null);
+      };
+      roiImage.src = "/api/door-watch/snapshot?t=" + Date.now();
+    }
+    updateDoorWatchUI(d);
+  } catch (e) {
+    visionCell("doorWatchStatus", "status unavailable", "err");
+    visionSetText("doorWatchStatusText", "Status unavailable");
+  } finally {
+    setTimeout(pollDoorWatchStatus, 1500);
+  }
+}
+
+async function doorWatchAction(action, body) {
+  try {
+    const r = await fetch("/api/door-watch/" + action, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body || {}),
+    });
+    const d = await r.json();
+    updateDoorWatchUI(d);
+    return d;
+  } catch (e) {
+    visionCell("doorWatchStatus", e.message || action + " failed", "err");
+    return { ok: false, error: e.message };
+  }
+}
+
+async function applyDoorWatchRoi() {
+  const values = ["X", "Y", "W", "H"].map(suffix => {
+    const field = visionEl("doorWatchRoi" + suffix);
+    return Number(field ? field.value : 0);
+  });
+  if (values.some(v => !Number.isFinite(v))) {
+    const result = visionEl("doorWatchResult");
+    if (result) result.textContent = "Door area needs four numbers.";
+    return;
+  }
+  await doorWatchAction("roi", { roi: values });
+}
+
+function cancelDoorWatchRoi() {
+  setDoorRoiFields(doorWatchAppliedRoi);
+  updateDoorWatchRoiOverlay(doorWatchAppliedRoi);
+  const result = visionEl("doorWatchResult");
+  if (result) {
+    result.textContent = "Door area edit cancelled.";
+    result.classList.remove("error");
+  }
+}
+
+document.getElementById("doorWatchStartBtn").onclick = () => doorWatchAction("start");
+document.getElementById("doorWatchStopBtn").onclick = () => doorWatchAction("stop");
+document.getElementById("doorWatchRoiBtn").onclick = applyDoorWatchRoi;
+document.getElementById("doorWatchRoiCancelBtn").onclick = cancelDoorWatchRoi;
+
 
 // ---- Approvals -------------------------------------------------------------
 // When auto_confirm is off, a tool that needs a human answer blocks Alan's
@@ -1832,6 +3029,7 @@ async function pollApprovals() {
   } catch (err) { /* server down; keep the last frame */ }
 }
 setInterval(pollApprovals, 1500);
+pollDoorWatchStatus();
 
 </script>
 </body>

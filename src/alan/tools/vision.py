@@ -3,8 +3,8 @@
 Registers camera and vision capabilities as ordinary tools behind the
 permission gate:
 
-* ``camera.capture_frame`` — grab one frame from the Iriun Webcam (or
-  auto-detected camera) and return it as a base64 JPEG data URI plus a
+* ``camera.capture_frame`` — grab one frame from PhoneCam over Wi-Fi (or the
+  Iriun Webcam / auto-detected camera) and return it as a base64 JPEG data URI plus a
   timestamp. Risk: SAFE (read-only observation).
 * ``vision.analyze`` — capture a frame and send it to a vision-capable model
   for analysis. Returns a structured description of what the model sees.
@@ -24,7 +24,7 @@ import base64
 import threading
 import time
 from dataclasses import asdict
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 
 from ..camera.manager import CameraManager, Frame
 from ..core.events import EventBus, Events
@@ -32,7 +32,7 @@ from ..interfaces.model import ModelCategory, ModelProvider
 from ..interfaces.tools import ToolProvider
 from ..interfaces.types import RiskLevel, ToolSpec
 from ..models.router import ModelRouter, NoModelAvailable, RoutingRequest
-from ..vision.engine import VisionConfig, VisionEngine
+from ..vision.engine import DEFAULT_ANALYSIS_PROMPT, VisionConfig, VisionEngine
 
 
 class VisionTools(ToolProvider):
@@ -55,6 +55,7 @@ class VisionTools(ToolProvider):
         bus: EventBus,
         *,
         camera_index: Optional[int] = None,
+        camera_urls: Sequence[str] = (),
         width: int = 1280,
         height: int = 720,
         fps: float = 15.0,
@@ -67,6 +68,7 @@ class VisionTools(ToolProvider):
     ) -> None:
         self.router = router
         self.bus = bus
+        self._camera_urls = tuple(camera_urls)
         self._camera = CameraManager()
         self._vision = VisionEngine(
             router,
@@ -74,6 +76,7 @@ class VisionTools(ToolProvider):
             camera=self._camera,
             config=VisionConfig(
                 camera_index=camera_index,
+                camera_urls=self._camera_urls,
                 width=width,
                 height=height,
                 fps=fps,
@@ -101,7 +104,7 @@ class VisionTools(ToolProvider):
         return [
             ToolSpec(
                 name="camera.capture_frame",
-                description="Capture one frame from the camera (Iriun Webcam or auto-detected device) and return it as a base64 JPEG data URI with a timestamp.",
+                description="Capture one frame from the camera (PhoneCam over Wi-Fi, Iriun Webcam, or auto-detected device) and return it as a base64 JPEG data URI with a timestamp.",
                 executor=self._capture_frame,
                 risk=RiskLevel.SAFE,
                 input_schema={
@@ -113,7 +116,7 @@ class VisionTools(ToolProvider):
             ),
             ToolSpec(
                 name="vision.analyze",
-                description="Capture a frame from the camera and send it to a vision-capable model for analysis. Returns a description of what the model sees.",
+                description="Capture a frame from the camera (PhoneCam or webcam) and send it to a vision-capable model for analysis. Returns a description of what the model sees.",
                 executor=self._analyze,
                 # The tool-registry ceiling must match the VLM budget. A shorter
                 # default here reports a timeout while the provider is still
@@ -126,7 +129,7 @@ class VisionTools(ToolProvider):
                         "prompt": {
                             "type": "string",
                             "description": "What to ask the vision model about the image.",
-                            "default": "Describe exactly what you see in this image.",
+                            "default": DEFAULT_ANALYSIS_PROMPT,
                         }
                     },
                     "additionalProperties": False,
@@ -208,13 +211,21 @@ class VisionTools(ToolProvider):
         ]
 
     def available(self) -> tuple[bool, str]:
-        """Vision tools are available when a camera can be opened."""
+        """Vision tools are available when a camera can produce a frame."""
         try:
-            self._camera.start(device_index=None, prefer_iriun=True)
-            self._camera.stop()
+            self._camera.start(device_index=None, prefer_iriun=True, urls=self._camera_urls)
+            if self._camera_urls:
+                # HTTP sources open instantly; prove at least one phone is
+                # actually streaming before reporting vision as available.
+                self._camera.capture_frame()
             return True, "ready"
         except Exception as exc:  # noqa: BLE001
             return False, f"no camera available: {exc}"
+        finally:
+            try:
+                self._camera.stop()
+            except Exception:  # pragma: no cover - cleanup must not mask result
+                pass
 
     # -- tool executors ----------------------------------------------------
 
@@ -256,7 +267,7 @@ class VisionTools(ToolProvider):
             "camera": self._camera.device().name if self._camera.device() else "unknown",
         }
 
-    def _analyze(self, prompt: str = "Describe exactly what you see in this image.") -> dict[str, Any]:
+    def _analyze(self, prompt: str = DEFAULT_ANALYSIS_PROMPT) -> dict[str, Any]:
         """Capture a frame and send it to a vision-capable model.
 
         Uses the latest preview buffer frame when available, so the preview
@@ -368,6 +379,7 @@ class VisionTools(ToolProvider):
             "preview_thread_alive": preview_thread_alive,
             "camera_index": device.index if device else None,
             "camera_name": device.name if device else None,
+            "camera_urls": list(getattr(self, "_camera_urls", ())),
         }
 
     def close(self) -> None:

@@ -21,6 +21,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+import uuid
 import wave
 from io import BytesIO
 from typing import Callable, Optional
@@ -41,6 +42,10 @@ class NeonSpeechCancelled(Exception):
     """Internal signal: this playback generation was cancelled."""
 
 
+class NeonSpeechTimeout(Exception):
+    """A synthesis or playback stage exceeded its bounded deadline."""
+
+
 class NeonSpeechOutput(SpeechOutput):
     """SpeechOutput with Neon's real audio-sidecar playback lifecycle."""
 
@@ -57,6 +62,10 @@ class NeonSpeechOutput(SpeechOutput):
         clock: Optional[Callable[[], float]] = None,
         health_ttl: float = 1.0,
         drain_grace: float = 0.08,
+        synthesis_timeout: float = 180.0,
+        playback_timeout: float = 300.0,
+        on_playback_started: Optional[Callable[[str], None]] = None,
+        on_playback_finished: Optional[Callable[[str, bool, str], None]] = None,
     ) -> None:
         super().__init__(settings, coordinator, engine)
         # One lock for both the inherited queue fields and Neon's lifecycle.
@@ -73,20 +82,45 @@ class NeonSpeechOutput(SpeechOutput):
         self._clock = clock or time.monotonic
         self._health_ttl = max(0.0, health_ttl)
         self._drain_grace = max(0.0, drain_grace)
+        self._synthesis_timeout = max(0.001, synthesis_timeout)
+        self._playback_timeout = max(0.001, playback_timeout)
+        # Notifications carry a unique request id so stale generations can
+        # never release the mic or change the conversation state.  Each
+        # accepted speech request gets its own id even when it is queued.
+        self._on_playback_started = on_playback_started
+        self._on_playback_finished = on_playback_finished
 
         self._generation = 0
+        self._queue_ids: list[str] = []
+        self._request_id = ""
+        self._request_started_at: Optional[float] = None
+        self._notified_started = False
+        self._notified_finished = False
+        self._finish_on_cancel = False
         self._current_priority = 0
         self._speaking = False
+        self._generating = False
+        self._playback_started = False
+        self._playback_completed = False
         self._last_error = ""
         self._last_note = ""
         self._health_cache_at = 0.0
         self._health_cache: Optional[dict] = None
+        self._last_queue_wait_ms = 0.0
+        self._last_speech_start_ms = 0.0
+        self._active_queued_at: Optional[float] = None
 
     # ------------------------------------------------------------------
     # Public API
     # ------------------------------------------------------------------
 
-    def speak(self, text: str, priority: int = 0) -> bool:
+    def speak(
+        self,
+        text: str,
+        priority: int = 0,
+        *,
+        request_id: Optional[str] = None,
+    ) -> bool:
         """Accept *text* for audible Neon playback.
 
         Unlike the shared implementation, acceptance is fail-closed: when the
@@ -115,7 +149,8 @@ class NeonSpeechOutput(SpeechOutput):
                     # Higher priority wins now; do not wait for a long
                     # utterance to finish before the alert can be heard.
                     self._cancel_current_locked(
-                        "preempted by higher-priority speech"
+                        "preempted by higher-priority speech",
+                        emit_finish=False,
                     )
                     preempted_thread = self._thread
             if preempted_thread is not None:
@@ -125,16 +160,22 @@ class NeonSpeechOutput(SpeechOutput):
                 if preempted_thread is not threading.current_thread():
                     preempted_thread.join(timeout=2.0)
 
+            request_id = str(request_id or uuid.uuid4().hex)
             with self._state_lock:
-                entry = (text, priority, time.monotonic())
+                entry = (text, priority, self._clock())
                 inserted = False
                 for i, (_, queued_priority, _) in enumerate(self._queue):
                     if queued_priority < priority:
                         self._queue.insert(i, entry)
+                        self._queue_ids.insert(i, request_id)
                         inserted = True
                         break
                 if not inserted:
                     self._queue.append(entry)
+                    self._queue_ids.append(request_id)
+                if not self._in_progress:
+                    self._request_id = request_id
+                    self._request_started_at = self._clock()
 
                 self._current_priority = priority
                 self._last_error = ""
@@ -142,6 +183,10 @@ class NeonSpeechOutput(SpeechOutput):
                 if not self._in_progress:
                     self._in_progress = True
                     self._stop_evt.clear()
+                    self._finish_on_cancel = False
+                    self._notified_started = False
+                    self._notified_finished = False
+                    self._playback_completed = False
                     self._thread = threading.Thread(
                         target=self._dispatch,
                         name="neon-speech",
@@ -150,11 +195,19 @@ class NeonSpeechOutput(SpeechOutput):
                     self._thread.start()
         return True
 
+    def set_playback_callbacks(self, started=None, finished=None) -> None:
+        """Bind the hands-free lifecycle notifications after construction."""
+        with self._state_lock:
+            if started is not None:
+                self._on_playback_started = started
+            if finished is not None:
+                self._on_playback_finished = finished
+
     def stop(self) -> None:
         """Cancel queued speech and stop any sidecar playback session."""
         with self._transition_lock:
             with self._state_lock:
-                self._cancel_current_locked("stopped")
+                self._cancel_current_locked("stopped", emit_finish=True)
                 thread = self._thread
             self._engine_cancel()
             if thread is not None and thread is not threading.current_thread():
@@ -182,8 +235,18 @@ class NeonSpeechOutput(SpeechOutput):
             "in_progress": bool(self._in_progress),
             "speaking": bool(self._speaking),
             "audible": bool(self._speaking),
+            "tts_request_active": bool(self._in_progress or self._queue),
+            "tts_generating": bool(self._generating),
+            "audio_queued": bool(self._queue),
+            "audio_playback_active": bool(self._speaking),
+            "audio_playback_started": bool(self._playback_started),
+            "audio_playback_completed": bool(self._playback_completed),
+            "request_id": self._request_id,
+            "generation": self._generation,
             "last_error": self._last_error,
             "last_note": self._last_note,
+            "last_queue_wait_ms": round(self._last_queue_wait_ms, 3),
+            "last_speech_start_ms": round(self._last_speech_start_ms, 3),
         }
 
     def health_check(self, force: bool = False) -> dict:
@@ -265,13 +328,20 @@ class NeonSpeechOutput(SpeechOutput):
     # Internal lifecycle
     # ------------------------------------------------------------------
 
-    def _cancel_current_locked(self, reason: str) -> None:
+    def _cancel_current_locked(
+        self, reason: str, *, emit_finish: bool = True
+    ) -> None:
         self._generation += 1
+        self._finish_on_cancel = bool(emit_finish)
         self._stop_evt.set()
         self._queue.clear()
+        self._queue_ids.clear()
         self._in_progress = False
         self._speaking = False
+        self._generating = False
+        self._playback_started = False
         self._current_priority = 0
+        self._active_queued_at = None
         self._last_error = reason
         self._health_cache = None
 
@@ -289,34 +359,65 @@ class NeonSpeechOutput(SpeechOutput):
 
     def _dispatch(self) -> None:
         generation = self._generation
+        with self._state_lock:
+            request_id = self._request_id
+        ok = False
+        note = "speech did not finish"
         try:
-            self._dispatch_loop(generation)
+            ok, note = self._dispatch_loop(generation)
+        except NeonSpeechCancelled as exc:
+            note = str(exc) or "cancelled"
         except Exception as exc:  # noqa: BLE001 - never strand the mic guard
             logger.exception("Neon speech dispatch failed")
+            note = str(exc) or exc.__class__.__name__
             with self._state_lock:
                 if generation == self._generation:
                     self._queue.clear()
-                    self._last_error = str(exc)
+                    self._queue_ids.clear()
+                    self._last_error = note
         finally:
             with self._state_lock:
-                if generation == self._generation:
+                stale = generation != self._generation
+                cancelled = stale and self._finish_on_cancel
+                if not stale or cancelled:
+                    if cancelled and not note:
+                        note = self._last_error or "stopped"
                     self._in_progress = False
                     self._speaking = False
+                    self._generating = False
                     self._current_priority = 0
+                    self._request_started_at = None
+                    self._playback_completed = True
+                    notify = not self._notified_finished
+                    self._notified_finished = True
+                else:
+                    notify = False
+            # Notify the hands-free manager that the TTS transaction is over so
+            # it can return to LISTENING.  Exactly-once and best-effort: a
+            # callback exception must never strand the speech pipeline.
+            if notify and self._on_playback_finished is not None:
+                try:
+                    self._on_playback_finished(request_id, ok, note)
+                except Exception:  # noqa: BLE001
+                    logger.exception("playback-finished callback failed")
 
-    def _dispatch_loop(self, generation: int) -> None:
+    def _dispatch_loop(self, generation: int) -> tuple[bool, str]:
         if not self._is_current(generation):
-            return
+            return False, "cancelled"
         if not self.health_check(force=True).get("ok"):
+            note = "speech output unavailable"
             with self._state_lock:
                 if generation == self._generation:
                     self._queue.clear()
-                    self._last_error = "speech output unavailable"
-            return
+                    self._queue_ids.clear()
+                    self._last_error = note
+            return False, note
 
         thread_id = threading.get_ident()
         coordinator_token = None
         engine_reserved = False
+        last_ok = False
+        last_note = "no speech was played"
         try:
             # Hold the logical coordinator token exactly like the shared
             # SpeechOutput does, so microphone capture cannot overlap TTS.
@@ -326,11 +427,12 @@ class NeonSpeechOutput(SpeechOutput):
                     if coordinator_token is not None:
                         break
                 if coordinator_token is None:
+                    note = "audio resource is in use"
                     with self._state_lock:
                         if generation == self._generation:
                             self._in_progress = False
-                            self._last_error = "audio resource is in use"
-                    return
+                            self._last_error = note
+                    return False, note
 
             if self._engine is None or not self._engine.reserve_tts(thread_id):
                 raise RuntimeError("audio sidecar refused playback reservation")
@@ -344,30 +446,40 @@ class NeonSpeechOutput(SpeechOutput):
 
             with self._state_lock:
                 if generation != self._generation:
-                    return
-                self._speaking = True
+                    return False, "cancelled"
 
             while True:
                 if not self._is_current(generation):
-                    break
+                    raise NeonSpeechCancelled("cancelled")
                 with self._state_lock:
                     if not self._queue:
                         break
-                    text, _priority, _timestamp = self._queue.pop(0)
+                    text, _priority, queued_at = self._queue.pop(0)
+                    if self._queue_ids:
+                        request_id = self._queue_ids.pop(0)
+                    else:
+                        request_id = uuid.uuid4().hex
+                    self._request_id = request_id
+                    self._notified_started = False
+                    self._active_queued_at = queued_at
+                    self._last_queue_wait_ms = max(
+                        0.0, (self._clock() - queued_at) * 1000.0
+                    )
 
-                ok, note = _voice_say(
+                last_ok, last_note = _voice_say(
                     self._settings,
                     text,
                     synthesizer=self._make_synthesizer(generation),
-                    player=self._make_player(generation),
+                    player=self._make_player(generation, request_id),
                 )
                 with self._state_lock:
                     if generation != self._generation:
-                        return
-                    if ok:
-                        self._last_note = note
+                        return False, "cancelled"
+                    if last_ok:
+                        self._last_note = last_note
                     else:
-                        self._last_error = note
+                        self._last_error = last_note
+            return last_ok, last_note
         finally:
             with self._state_lock:
                 self._speaking = False
@@ -382,27 +494,74 @@ class NeonSpeechOutput(SpeechOutput):
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("Neon coordinator release failed: %s", exc)
 
+    def _mark_speech_start(self, started: Optional[float] = None) -> None:
+        """Record queue-to-audio latency when PCM actually reaches playback."""
+        started_at = self._clock() if started is None else started
+        with self._state_lock:
+            queued_at = self._active_queued_at
+            if queued_at is not None:
+                self._last_speech_start_ms = max(
+                    0.0, (started_at - queued_at) * 1000.0
+                )
+
+    def _notify_playback_started(self, request_id: str) -> None:
+        """Fire the real-playback signal once per TTS request."""
+        with self._state_lock:
+            if self._notified_started:
+                return
+            self._notified_started = True
+            self._playback_started = True
+            self._speaking = True
+        if self._on_playback_started is not None:
+            try:
+                self._on_playback_started(request_id)
+            except Exception:  # noqa: BLE001
+                logger.exception("playback-started callback failed")
+
     def _make_synthesizer(self, generation: int) -> Callable:
         def synthesize(settings, text):
             if not self._is_current(generation):
-                return b""
-            return self._synthesizer(settings, text)
+                raise NeonSpeechCancelled("cancelled")
+            started = self._clock()
+            with self._state_lock:
+                self._generating = True
+            try:
+                wav = self._synthesizer(settings, text)
+            finally:
+                with self._state_lock:
+                    self._generating = False
+            elapsed = self._clock() - started
+            if elapsed > self._synthesis_timeout:
+                raise NeonSpeechTimeout(
+                    f"synthesis deadline exceeded after {elapsed:.1f}s"
+                )
+            return wav
 
         return synthesize
 
-    def _make_player(self, generation: int) -> Callable[[bytes], None]:
+    def _make_player(
+        self, generation: int, request_id: str
+    ) -> Callable[[bytes], None]:
         if self._player is not None:
             custom = self._player
 
             def play_custom(wav: bytes) -> None:
                 if not self._is_current(generation):
                     raise NeonSpeechCancelled("cancelled")
+                self._mark_speech_start()
+                self._notify_playback_started(request_id)
                 custom(wav)
 
             return play_custom
-        return lambda wav: self._play_wav_timed(wav, generation)
 
-    def _play_wav_timed(self, wav: bytes, generation: int) -> None:
+        def play_timed(wav: bytes) -> None:
+            self._play_wav_timed(wav, generation, request_id)
+
+        return play_timed
+
+    def _play_wav_timed(
+        self, wav: bytes, generation: int, request_id: str
+    ) -> None:
         """Submit WAV PCM to the sidecar at its real playback rate."""
         if self._engine is None:
             raise RuntimeError("audio engine unavailable")
@@ -446,8 +605,15 @@ class NeonSpeechOutput(SpeechOutput):
         started = self._clock()
         if hasattr(self._engine, "register_playback_start"):
             self._engine.register_playback_start(started)
+        self._mark_speech_start(started)
         frame_duration = frames_per_buffer / float(sample_rate) if sample_rate else 0.0
+        first_frame = True
         for chunk in chunks:
+            elapsed = self._clock() - started
+            if elapsed > self._playback_timeout:
+                raise NeonSpeechTimeout(
+                    f"playback deadline exceeded after {elapsed:.1f}s"
+                )
             if not self._is_current(generation):
                 raise NeonSpeechCancelled("cancelled")
             self._engine.submit_output_frame(
@@ -457,6 +623,10 @@ class NeonSpeechOutput(SpeechOutput):
                 sample_width=sample_width,
                 submit_time_monotonic=self._clock(),
             )
+            if first_frame:
+                # Only claim real playback after the sidecar accepted PCM.
+                self._notify_playback_started(request_id)
+                first_frame = False
             # submit_output_frame already advances the engine's playback
             # sample counter; registering again would double-count the audio.
             self._sleep(frame_duration)

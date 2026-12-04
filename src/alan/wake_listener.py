@@ -9,6 +9,7 @@ is no watchdog and no automatic relaunch after the user closes Alan.
 """
 from __future__ import annotations
 
+import ctypes
 import logging
 import os
 import queue
@@ -16,7 +17,9 @@ import re
 import subprocess
 import threading
 import time
+from ctypes import wintypes
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
 from typing import Callable
 from urllib.parse import urlsplit
@@ -44,6 +47,220 @@ _SECRET_RE = re.compile(
 )
 
 
+# ---------------------------------------------------------------------------
+# Windows process identity enumeration (stdlib-only via ctypes).
+#
+# Used by alan_is_running() as the *primary* detection mechanism so the wake
+# listener can detect Alan even when its HTTP server is unavailable, and to
+# avoid PID-reuse false positives by tracking executable path + creation time.
+# ---------------------------------------------------------------------------
+
+if os.name == "nt":
+    _kernel32 = ctypes.windll.kernel32
+
+    PROCESS_QUERY_INFORMATION = 0x0400
+    TH32CS_SNAPPROCESS = 0x00000002
+    INVALID_HANDLE_VALUE = wintypes.HANDLE(-1).value
+
+    class PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("cntUsage", wintypes.DWORD),
+            ("th32ProcessID", wintypes.DWORD),
+            ("th32DefaultHeapID", ctypes.POINTER(wintypes.ULONG)),
+            ("th32ModuleID", wintypes.DWORD),
+            ("cntThreads", wintypes.DWORD),
+            ("th32ParentProcessID", wintypes.DWORD),
+            ("pcPriClassBase", wintypes.LONG),
+            ("dwFlags", wintypes.DWORD),
+            ("szExeFile", wintypes.WCHAR * 260),
+        ]
+
+    _kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    _kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    _kernel32.Process32FirstW.restype = wintypes.BOOL
+    _kernel32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+    _kernel32.Process32NextW.restype = wintypes.BOOL
+    _kernel32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+    _kernel32.OpenProcess.restype = wintypes.HANDLE
+    _kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    _kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+    _kernel32.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+    _kernel32.GetProcessTimes.restype = wintypes.BOOL
+    _kernel32.GetProcessTimes.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.FILETIME), ctypes.POINTER(wintypes.FILETIME), ctypes.POINTER(wintypes.FILETIME), ctypes.POINTER(wintypes.FILETIME)]
+    _kernel32.CloseHandle.restype = wintypes.BOOL
+    _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+    # ntdll for ProcessCommandLineInformation (to distinguish Alan Desktop
+    # from the wake listener -- both use .venv\Scripts\python.exe).
+    _ntdll = ctypes.windll.ntdll
+    _ntdll.NtQueryInformationProcess.restype = wintypes.LONG
+    _ntdll.NtQueryInformationProcess.argtypes = [
+        wintypes.HANDLE,  # ProcessHandle
+        wintypes.DWORD,   # ProcessInformationClass
+        wintypes.LPVOID,  # ProcessInformation
+        wintypes.ULONG,   # ProcessInformationLength
+        ctypes.POINTER(wintypes.ULONG),  # ReturnLength
+    ]
+
+    ProcessCommandLineInformation = 60
+
+
+class UNICODE_STRING(ctypes.Structure):
+    _fields_ = [
+        ("Length", wintypes.USHORT),
+        ("MaximumLength", wintypes.USHORT),
+        ("Buffer", wintypes.LPWSTR),
+    ]
+
+
+def _query_command_line(handle: wintypes.HANDLE) -> str:
+    """Return the command line of a process via NtQueryInformationProcess."""
+    try:
+        length = wintypes.ULONG(0)
+        # First call to get required size.
+        _ntdll.NtQueryInformationProcess(
+            handle, ProcessCommandLineInformation, None, 0, ctypes.byref(length)
+        )
+        if length.value == 0:
+            return ""
+        buffer = ctypes.create_unicode_buffer(length.value // 2 + 1)
+        us = UNICODE_STRING()
+        us.Length = wintypes.USHORT(length.value)
+        us.MaximumLength = wintypes.USHORT(length.value + 2)
+        us.Buffer = buffer
+        status = _ntdll.NtQueryInformationProcess(
+            handle,
+            ProcessCommandLineInformation,
+            ctypes.byref(us),
+            ctypes.sizeof(UNICODE_STRING),
+            None,
+        )
+        if status == 0 and us.Buffer:
+            return us.Buffer[: us.Length // 2]
+    except Exception:
+        pass
+    return ""
+
+
+def _filetime_to_monotonic_ms(ft: wintypes.FILETIME) -> float:
+    return ft.dwLowDateTime | (ft.dwHighDateTime << 32)
+
+
+def _iter_processes() -> list[dict]:
+    results: list[dict] = []
+    snapshot = _kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    if snapshot == INVALID_HANDLE_VALUE:
+        return results
+    entry = PROCESSENTRY32W()
+    entry.dwSize = ctypes.sizeof(entry)
+    try:
+        if not _kernel32.Process32FirstW(snapshot, ctypes.byref(entry)):
+            return results
+        while True:
+            pid = entry.th32ProcessID
+            exe_name = entry.szExeFile.strip("\x00")
+            exe_path = ""
+            command_line = ""
+            creation_time = 0.0
+            handle = _kernel32.OpenProcess(PROCESS_QUERY_INFORMATION, False, pid)
+            if handle:
+                try:
+                    size = wintypes.DWORD(260)
+                    buffer = ctypes.create_unicode_buffer(260)
+                    if _kernel32.QueryFullProcessImageNameW(handle, 0, buffer, ctypes.byref(size)):
+                        exe_path = buffer.value
+                    command_line = _query_command_line(handle)
+                    ft_creation = wintypes.FILETIME()
+                    ft_dummy = wintypes.FILETIME()
+                    if _kernel32.GetProcessTimes(
+                        handle,
+                        ctypes.byref(ft_creation),
+                        ctypes.byref(ft_dummy),
+                        ctypes.byref(ft_dummy),
+                        ctypes.byref(ft_dummy),
+                    ):
+                        creation_time = _filetime_to_monotonic_ms(ft_creation)
+                except Exception:
+                    pass
+                finally:
+                    _kernel32.CloseHandle(handle)
+            results.append({
+                "pid": pid,
+                "exe_name": exe_name,
+                "exe_path": exe_path,
+                "command_line": command_line,
+                "creation_time": creation_time,
+            })
+            if not _kernel32.Process32NextW(snapshot, ctypes.byref(entry)):
+                break
+    finally:
+        _kernel32.CloseHandle(snapshot)
+    return results
+
+
+def find_alan_processes() -> list[dict]:
+    """Find Alan Desktop processes by executable path and command line.
+
+    Alan Desktop is launched as ``.venv\\Scripts\\python.exe run_desktop_neon.py``,
+    so we look for python.exe processes whose executable path is the Alan
+    virtual environment interpreter AND whose command line contains
+    ``run_desktop_neon.py``.  The wake listener (also running under the venv
+    interpreter) is excluded by PID and by command line.  Sidecar processes
+    live under ``env\\tts\\python``, ``env\\whisper\\python``, and
+    ``env\\audio\\python`` and are excluded.  This works even when the HTTP
+    server is not yet up.
+    """
+    alan_processes: list[dict] = []
+    venv_python = str(ROOT / ".venv" / "Scripts" / "python.exe").lower()
+    my_pid = os.getpid()
+    for proc in _iter_processes():
+        if proc["pid"] == my_pid:
+            continue  # Never match ourselves (the wake listener)
+        exe_path = proc.get("exe_path", "").lower()
+        cmd_line = proc.get("command_line", "").lower()
+        if (
+            proc.get("exe_name", "").lower() == "python.exe"
+            and exe_path == venv_python
+            and "run_desktop_neon.py" in cmd_line
+        ):
+            alan_processes.append(proc)
+    return alan_processes
+
+
+def alan_pid_still_same(pid: int, creation_time: float) -> bool:
+    for proc in _iter_processes():
+        if proc["pid"] == pid:
+            return abs(proc["creation_time"] - creation_time) < 1000.0
+    return False
+
+
+class WakeListenerState(Enum):
+    """Explicit microphone ownership lifecycle states.
+
+    WAKE_LISTENING    Closed-state recorder owns the mic, listening for wake.
+    WAKE_MATCHED      Wake phrase accepted, one launch transaction starting.
+    RELEASING_MICROPHONE  Recorder stopped, mic being released before launch.
+    LAUNCHING_ALAN    Launcher in flight; no new wake events accepted.
+    ALAN_ACTIVE       Alan Desktop is running; wake listener dormant, no mic.
+    WAITING_FOR_ALAN_EXIT  Alan confirmed running; monitoring for termination.
+    REACQUIRING_MICROPHONE  Alan exited; about to restart the wake recorder.
+    RECOVERING        Recorder exited on its own; bounded backoff before retry.
+    STOPPING          Listener is shutting down; releasing all resources.
+    ERROR             Unrecoverable state; needs operator intervention.
+    """
+    WAKE_LISTENING = "wake_listening"
+    WAKE_MATCHED = "wake_matched"
+    RELEASING_MICROPHONE = "releasing_microphone"
+    LAUNCHING_ALAN = "launching_alan"
+    ALAN_ACTIVE = "alan_active"
+    WAITING_FOR_ALAN_EXIT = "waiting_for_alan_exit"
+    REACQUIRING_MICROPHONE = "reacquiring_microphone"
+    RECOVERING = "recovering"
+    STOPPING = "stopping"
+    ERROR = "error"
+
+
 def _safe_text(value: object) -> str:
     """Short, credential-safe preview for logs and status fields."""
     text = str(value or "").replace("\n", " ").replace("\r", " ")
@@ -55,8 +272,33 @@ def is_wake_phrase(text: str) -> bool:
     return bool(_WAKE_RE.search((text or "").strip()))
 
 
-def alan_is_running(url: str = "http://127.0.0.1:8767/api/status") -> bool:
-    """True while the Alan desktop HTTP service answers on loopback."""
+def alan_is_running(
+    url: str = "http://127.0.0.1:8767/api/status",
+    *,
+    pid: int | None = None,
+    creation_time: float | None = None,
+) -> bool:
+    """True while Alan Desktop is running.
+
+    Process identity is the *primary* detection mechanism: we track Alan's PID
+    and creation time so the wake listener can detect Alan even when its HTTP
+    server is unavailable, and avoid PID-reuse false positives.  The HTTP
+    health check is supplementary readiness information only.
+    """
+    # ---- Primary: process identity ---------------------------------------
+    if pid is not None and creation_time is not None:
+        if alan_pid_still_same(pid, creation_time):
+            return True
+        # PID no longer matches (process exited or was reused): Alan is down.
+        return False
+
+    # ---- Fallback: discover Alan by executable path ----------------------
+    if os.name == "nt":
+        for proc in find_alan_processes():
+            if alan_pid_still_same(proc["pid"], proc["creation_time"]):
+                return True
+
+    # ---- Supplementary: HTTP health check --------------------------------
     try:
         with urlopen(url, timeout=1.0) as response:  # nosec B310 - loopback
             return int(getattr(response, "status", 200)) == 200
@@ -189,7 +431,30 @@ class WakeListener:
         self.config = config or WakeListenerConfig()
         self._recorder_factory = recorder_factory
         self._process_factory = process_factory
-        self._alan_running = alan_running or alan_is_running
+        if alan_running is not None:
+            self._alan_running = alan_running
+        else:
+            # Bound closure that tracks Alan's PID + creation time so process
+            # identity is the primary detection mechanism, with HTTP as
+            # supplementary readiness information only.
+            def _check_alan_running() -> bool:
+                # Fast path: check our tracked PID + creation time first.
+                if self._alan_pid is not None and self._alan_creation_time is not None:
+                    if alan_pid_still_same(self._alan_pid, self._alan_creation_time):
+                        return True
+                    # PID no longer matches: Alan has exited or PID was reused.
+                    self._alan_pid = None
+                    self._alan_creation_time = None
+                    return False
+                # Discovery path: find Alan by executable path.
+                for proc in find_alan_processes():
+                    self._alan_pid = proc["pid"]
+                    self._alan_creation_time = proc["creation_time"]
+                    return True
+                # Supplementary: HTTP health check.
+                return alan_is_running()
+
+            self._alan_running = _check_alan_running
         self._launch_alan = launch_alan or launch_alan_desktop
         self._voice_ready = voice_ready_fn or voice_ready
         self._monotonic = monotonic
@@ -216,6 +481,11 @@ class WakeListener:
         self.last_decision = ""
         self.last_action = ""
         self.last_error = ""
+        #: Explicit microphone ownership lifecycle state.
+        self._state: WakeListenerState = WakeListenerState.WAKE_LISTENING
+        self._state_entry_at: float | None = self._monotonic()
+        self._alan_pid: int | None = None
+        self._alan_creation_time: str | None = None
 
     @property
     def transcript_queue(self) -> "queue.Queue[str]":
@@ -225,6 +495,8 @@ class WakeListener:
         """Credential-safe state for diagnostics."""
         with self._state_lock:
             return {
+                "state": self._state.value,
+                "state_entry_at": self._state_entry_at,
                 "running": self._recorder is not None and self._recorder.poll() is None,
                 "alan_running": bool(self._alan_running()),
                 "launching": self.launching,
@@ -294,6 +566,7 @@ class WakeListener:
                     stderr=subprocess.PIPE,
                     text=True,
                     env=env,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
             except Exception as exc:
                 self._record(action="recorder-failed", error=exc)
@@ -467,14 +740,26 @@ class WakeListener:
             < self.config.launch_cooldown_seconds
         )
 
+    def _set_state(self, state: WakeListenerState) -> None:
+        """Transition to a new lifecycle state and record the entry time."""
+        with self._state_lock:
+            if self._state != state:
+                self._state = state
+                self._state_entry_at = self._monotonic()
+                logger.info(
+                    "[wake] state=%s pid=%s", state.value, os.getpid()
+                )
+
     def tick(self) -> None:
         """Perform one observation/decision cycle."""
+        # ---- Alan-active path: no mic ownership, just monitor --------------
         if self._alan_running():
-            # Anything queued here predates the handoff to Alan's own recorder.
-            # Keeping it would let a late final relaunch him after a manual
-            # close, so drop it when the microphone is released.
+            self._set_state(WakeListenerState.ALAN_ACTIVE)
+            # Anything queued here predates the handoff to Alan's recorder.
+            # Drop it so a late final cannot relaunch Alan after a manual close.
             self._drain_transcripts()
             if self._recorder is not None:
+                self._set_state(WakeListenerState.RELEASING_MICROPHONE)
                 self._stop_recorder()
             if self.launching:
                 self.launching = False
@@ -482,9 +767,10 @@ class WakeListener:
             self._record(decision="alan-running", action="microphone-released")
             return
 
+        # ---- Launch-in-progress path: no new wake events ------------------
         if self.launching:
-            # Duplicates arriving while the launcher is in flight belong to
-            # the same utterance, not to a new spoken request.
+            self._set_state(WakeListenerState.LAUNCHING_ALAN)
+            # Duplicates while launching belong to the same utterance.
             self._drain_transcripts()
             started = self._launch_started
             if started is not None and (
@@ -492,44 +778,81 @@ class WakeListener:
             ):
                 self.launching = False
                 self._launch_started = None
+                self._set_state(WakeListenerState.WAKE_LISTENING)
                 self._record(action="launch-wait-expired")
+            elif self._alan_running():
+                self.launching = False
+                self._launch_started = None
+                self._set_state(WakeListenerState.RELEASING_MICROPHONE)
+                self._stop_recorder()
+                self._record(decision="alan-running", action="microphone-released")
             else:
                 self._record(decision="cooldown")
             return
 
+        # ---- Recorder backoff path ---------------------------------------
         if self._restart_after is not None:
+            self._set_state(WakeListenerState.RECOVERING)
             if self._monotonic() < self._restart_after:
                 self._drain_transcripts()
                 self._record(decision="recorder-backoff")
                 return
             self._restart_after = None
+            self._set_state(WakeListenerState.REACQUIRING_MICROPHONE)
 
+        # ---- Ensure one recorder is running --------------------------------
         if self._recorder is None:
-            if not self._start_recorder():
+            if self._alan_running():
+                self._set_state(WakeListenerState.ALAN_ACTIVE)
+                self._record(decision="alan-running", action="microphone-released")
                 return
+            if not self._start_recorder():
+                self._set_state(WakeListenerState.ERROR)
+                return
+            self._set_state(WakeListenerState.WAKE_LISTENING)
         elif self._recorder.poll() is not None:
             self._recover_exited(self._recorder)
             if self._stop_event.is_set() or self._recorder is None:
                 return
 
+        # ---- Process transcripts ------------------------------------------
         for text in self._drain_transcripts():
             self._record(transcript=text)
             if not is_wake_phrase(text):
                 self._record(decision="ignore", action="ignored")
+                logger.info(
+                    "[wake] transcript_received text=%s wake_match=false "
+                    "reason=not_a_wake_phrase", _safe_text(text)
+                )
                 continue
+            logger.info(
+                "[wake] transcript_received text=%s wake_match=true", _safe_text(text)
+            )
             if self._cooldown_active():
                 self._record(decision="cooldown", action="ignored")
+                logger.info(
+                    "[wake] wake_decision=rejected reason=cooldown "
+                    "text=%s", _safe_text(text)
+                )
                 continue
             if self._alan_running():
+                self._set_state(WakeListenerState.ALAN_ACTIVE)
                 self._record(decision="alan-running", action="ignored")
                 self._stop_recorder()
+                logger.info(
+                    "[wake] wake_decision=rejected reason=alan_already_running "
+                    "text=%s", _safe_text(text)
+                )
                 continue
 
+            # ---- Wake phrase accepted: single launch transaction -----------
+            self._set_state(WakeListenerState.WAKE_MATCHED)
             self._record(decision="wake")
             logger.info(
                 "[wake] decision=wake action=launch transcript=%s", _safe_text(text)
             )
-            # Release the mic before the launcher can start Alan's recorder.
+            # Release the mic before the launcher starts Alan's recorder.
+            self._set_state(WakeListenerState.RELEASING_MICROPHONE)
             self._stop_recorder()
             try:
                 ok = bool(self._launch_alan())
@@ -543,6 +866,7 @@ class WakeListener:
             self._last_launch = self._launch_started
             # Do not let a second final from this utterance survive the cooldown.
             self._drain_transcripts()
+            self._set_state(WakeListenerState.LAUNCHING_ALAN)
             break
 
     def _startup_grace_active(self, deadline: float) -> bool:
@@ -568,38 +892,97 @@ class WakeListener:
                 self._record(error=exc)
                 logger.exception("[wake] listener tick failed")
             self._sleep(self.config.poll_interval)
+        self._set_state(WakeListenerState.STOPPING)
         self._stop_recorder()
         logger.info("[wake] listener stopped")
 
     def stop(self) -> None:
+        self._set_state(WakeListenerState.STOPPING)
         self._stop_event.set()
         self._stop_recorder()
+        _release_single_instance_lock()
 
 
 _lock_handle = None
+_lock_mutex = None
 
 
-def acquire_single_instance_lock(path: Path | None = None) -> bool:
-    """Return False when another wake listener already holds the lock."""
+def _release_single_instance_lock(
+    mutex_name: str = "Global\\AlanWakeListenerMutex",
+) -> None:
+    """Release the held named-mutex lock and close its handle."""
+    global _lock_mutex
+    if _lock_mutex is None:
+        return
+    import ctypes
+    handle = ctypes.c_void_p(_lock_mutex)
+    try:
+        ctypes.windll.kernel32.ReleaseMutex(handle)
+    except Exception:
+        pass
+    try:
+        ctypes.windll.kernel32.CloseHandle(handle)
+    except Exception:
+        pass
+    _lock_mutex = None
+
+
+def acquire_single_instance_lock(
+    path: Path | None = None,
+    mutex_name: str = "Global\\AlanWakeListenerMutex",
+) -> bool:
+    """Return False when another wake listener already holds the lock.
+
+    Uses a Windows named mutex with the Global namespace prefix so the
+    lock is machine-wide and contended across every Python interpreter
+    (.venv, system Python, pythonw, etc.), not just within one process.
+    The mutex name is a proper wide string (not bytes) so that
+    CreateMutexW resolves the same object for every caller.
+    """
     global _lock_handle
+    global _lock_mutex
     path = Path(path or (ROOT / "data" / "alan-wake-listener.lock"))
     path.parent.mkdir(parents=True, exist_ok=True)
-    handle = path.open("a+", encoding="utf-8")
-    try:
-        handle.seek(0)
-        handle.write("\0")
-        handle.flush()
-        handle.seek(0)
-        if os.name == "nt":
-            import msvcrt
+    if os.name == "nt":
+        import ctypes
 
-            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-        else:  # pragma: no cover - Windows is the shipping target
+        kernel32 = ctypes.windll.kernel32
+        kernel32.CreateMutexW.restype = ctypes.c_void_p
+        kernel32.CreateMutexW.argtypes = [
+            ctypes.c_void_p,  # lpMutexAttributes
+            ctypes.c_bool,    # bInitialOwner
+            ctypes.c_wchar_p, # lpName
+        ]
+        kernel32.ReleaseMutex.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        # Global\ namespace makes the mutex machine-wide; the Python str
+        # (not bytes) is marshalled as UTF-16 by CreateMutexW so every
+        # interpreter sees the same named object.
+        handle = kernel32.CreateMutexW(None, True, mutex_name)
+        if handle:
+            last_error = ctypes.GetLastError()
+            if last_error == 0:
+                _lock_mutex = int(handle)
+                return True
+            if last_error == 183:  # ERROR_ALREADY_EXISTS
+                kernel32.CloseHandle(handle)
+                return False
+            kernel32.CloseHandle(handle)
+            return False
+        return False
+    else:
+        # Fallback to file locking on non-Windows
+        handle = path.open("a+", encoding="utf-8")
+        try:
+            handle.seek(0)
+            handle.write("\0")
+            handle.flush()
+            handle.seek(0)
             import fcntl
 
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        handle.close()
-        return False
-    _lock_handle = handle
-    return True
+        except OSError:
+            handle.close()
+            return False
+        _lock_handle = handle
+        return True

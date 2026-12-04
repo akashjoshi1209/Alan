@@ -310,15 +310,21 @@ class Alan:
             observer._set_session_id(ctx.session_id)
 
     # -- turn ownership ----------------------------------------------------
-    def _claim_turn(self) -> None:
-        """Atomically claim turn ownership.  Blocks until no other turn owns
-        the conversation.  Check-and-claim happens under the condition lock,
-        so two threads cannot both observe "no owner" and both proceed.
+    def _claim_turn(self, timeout: float | None = None) -> None:
+        """Atomically claim turn ownership.
+
+        Blocks until no other turn owns the conversation.  Check-and-claim
+        happens under the condition lock, so two threads cannot both observe
+        "no owner" and both proceed.
 
         Same-thread reentrant calls are permitted: if the calling thread
         already owns the turn, the reentrancy counter is incremented and the
         call returns immediately.  This prevents an ownership gap during
         nested execution (e.g. stream() delegating to ask()).
+
+        When ``timeout`` is given and another turn owns the conversation for
+        longer than that, ``TimeoutError`` is raised so callers can fail fast
+        instead of blocking for minutes behind a slow generation.
         """
         ident = threading.get_ident()
         with self._turn_cond:
@@ -326,7 +332,15 @@ class Alan:
                 # Same-thread reentrant claim -- no release needed.
                 self._turn_reentrant += 1
                 return
-            self._turn_cond.wait_for(lambda: self._turn_owner is None)
+            if timeout is None:
+                self._turn_cond.wait_for(lambda: self._turn_owner is None)
+            else:
+                if not self._turn_cond.wait_for(
+                    lambda: self._turn_owner is None, timeout=timeout
+                ):
+                    raise TimeoutError(
+                        f"turn held by another thread for more than {timeout:g}s"
+                    )
             self._turn_owner = ident
             self._turn_reentrant = 1
             self._turn_state = "active"
@@ -502,6 +516,7 @@ class Alan:
         remember: bool = True,
         conversation_id: str | None = None,
         allowed_tools: frozenset[str] | None = None,
+        turn_timeout: float | None = None,
     ) -> str:
         """Run one turn through the full pipeline.
 
@@ -512,6 +527,10 @@ class Alan:
         ``allowed_tools``, when provided, restricts which tools the plan may
         reference. Steps naming tools outside the allow-list are replaced with
         an ``answer`` step.
+
+        ``turn_timeout``, when given, bounds how long this call blocks waiting
+        for the turn lock behind another generation.  A timed-out claim
+        returns a short busy reply instead of blocking for minutes.
         """
         # Resolve mutating target once before claiming/releasing turn state so
         # invalid explicit IDs fail safely without perturbing active streams.
@@ -520,7 +539,10 @@ class Alan:
                 conversation_id, for_mutation=True
             )
             target_conversation_id = target_ctx.conversation_id
-        self._claim_turn()
+        try:
+            self._claim_turn(timeout=turn_timeout)
+        except TimeoutError:
+            return "[Alan is busy; please try again in a moment.]"
         try:
             with self._lock:
                 ctx = self._resolve_conversation_context(
@@ -532,6 +554,7 @@ class Alan:
                     session_id=ctx.session_id,
                     remember=remember,
                     allowed_tools=allowed_tools,
+                    history=list(ctx.history),
                 )
                 # Capture provider metadata for the desktop UI and diagnostics.
                 self._last_response_meta = {

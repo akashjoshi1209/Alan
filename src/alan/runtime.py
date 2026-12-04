@@ -62,6 +62,11 @@ from .tools.coding import LocalCoding
 from .tools.cua import CUATools
 from .tools.execution import LocalExecution
 from .tools.multica import MulticaTools
+from .tools.openmanus_mcp import (
+    DEFAULT_OPENMANUS_HOME,
+    OpenManusMCPProvider,
+    OpenManusSettings,
+)
 from .tools.phone import PhoneSafeEventBus, PhoneTools
 from .tools.phone_autonomy import PhoneControl, PhoneTaskExecutor, PhoneTaskTools
 from .tools.phone_transport import PhoneTransport
@@ -73,6 +78,7 @@ from .tools.schedule import ScheduleTools
 from .tools.standard import StandardTools
 from .tools.vibecoder import VibecoderTools
 from .tools.vision import VisionTools
+from .vision.door_watch import DoorWatch, DoorWatchConfig
 
 _RISK_NAMES = {level.name: level for level in RiskLevel}
 
@@ -107,6 +113,8 @@ class AlanRuntime:
     multica: MulticaTools | None = None
     #: Vision tools: camera capture and vision analysis.
     vision: VisionTools | None = None
+    #: Samsung-only door entry/exit greeting watcher (Not started by the CLI).
+    door_watch: DoorWatch | None = None
     #: Zero-config web backends (Exa + Jina Reader) behind the web.* tools.
     internet: Internet | None = None
     #: The second brain: a local, citable knowledge store. ``None`` when
@@ -1027,6 +1035,9 @@ def build_runtime(
             router,
             bus,
             camera_index=None if not settings.camera.camera_index else int(settings.camera.camera_index),
+            camera_urls=tuple(
+                u.strip() for u in settings.camera.urls.split(",") if u.strip()
+            ),
             width=settings.camera.width,
             height=settings.camera.height,
             fps=settings.camera.fps,
@@ -1041,6 +1052,20 @@ def build_runtime(
         else None
     )
 
+    # The door watcher reuses the on-demand vision engine and its already
+    # running PhoneCam poller so it never opens a second connection to the
+    # Samsung phone. The URL still comes from the Samsung-only door_watch
+    # settings; it is attached here so the desktop API can control it and only
+    # Neon starts its background thread.
+    door_watch = (
+        DoorWatch(
+            vision_tools._vision,
+            config=DoorWatchConfig.from_settings(settings.door_watch),
+            snapshot_source=vision_tools._vision.cached_http_frame,
+        )
+        if vision_tools is not None and settings.door_watch.enabled
+        else None
+    )
     if register_tools:
         registry.register_provider(
             StandardTools(
@@ -1060,9 +1085,25 @@ def build_runtime(
                 registry.register_provider(phone_task_tools)
         if multica_tools is not None:
             registry.register_provider(multica_tools)
+        if settings.openmanus.enabled:
+            openmanus_provider = OpenManusMCPProvider(
+                OpenManusSettings(
+                    enabled=settings.openmanus.enabled,
+                    home=settings.openmanus.home or str(DEFAULT_OPENMANUS_HOME),
+                    workspace=settings.openmanus.workspace,
+                    ceiling=settings.openmanus.ceiling,
+                    connect_timeout=settings.openmanus.connect_timeout,
+                    request_timeout=settings.openmanus.request_timeout,
+                )
+            )
+            registry.register_provider(openmanus_provider)
+            closeables.append(openmanus_provider)
         if vision_tools is not None:
             registry.register_provider(vision_tools)
             closeables.append(vision_tools)
+            # Stop the watcher before its shared vision engine is closed.
+            if door_watch is not None:
+                closeables.append(door_watch)
         if coding is not None:
             _register_coding_tools(registry, coding)
         vibecoder_note = _register_vibecoder_tools(registry, settings)
@@ -1203,6 +1244,7 @@ def build_runtime(
         ecc_note=ecc_note,
         knowledge_note=knowledge_note,
         vision=vision_tools,
+        door_watch=door_watch,
     )
     runtime._closeables = closeables
     if memory is not None:

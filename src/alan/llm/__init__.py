@@ -58,14 +58,16 @@ def _construct(name: str, settings: Settings) -> Provider:
     # other than what settings.toml asked for.
     common: dict = {
         "temperature": settings.temperature,
-        "max_tokens": settings.max_tokens,
+        # A provider-level ceiling wins when set. The dedicated vision provider
+        # uses it to keep a forced-choice reply from consuming the chat budget.
+        "max_tokens": table.max_tokens or settings.max_tokens,
         "priority": table.priority,
         "categories": _to_categories(table.categories),
         # Ride along with every backend, so no provider can be constructed
         # with a handshake ceiling other than what settings.toml asked for.
         "connect_timeout": table.connect_timeout,
     }
-    if name in ("ollama", "ollama-vision"):
+    if name in ("ollama", "ollama-vision", "ollama-door-vision"):
         # Both ids speak Ollama's native API. The instance name must match the
         # routing id because router preference and _provider_by_name compare
         # provider.name, not the class name.
@@ -93,8 +95,9 @@ def build_provider(settings: Settings) -> Provider:
 
     provider = "auto" picks the first available general-purpose backend in
     ``_NAMES`` order: openai -> anthropic -> groq -> openrouter -> ollama.
-    ``ollama-vision`` is deliberately excluded from auto selection; it exists
-    for camera requests routed by ``vision.prefer_provider``, not for chat.
+    The dedicated vision endpoints are deliberately excluded from auto
+    selection; they exist for camera requests routed by a vision preference,
+    not for chat.
     """
     requested = (settings.provider or "auto").strip().lower()
 
@@ -104,7 +107,11 @@ def build_provider(settings: Settings) -> Provider:
         )
 
     if requested == "auto":
-        candidates = [name for name in _NAMES if name != "ollama-vision"]
+        candidates = [
+            name
+            for name in _NAMES
+            if name not in ("ollama-vision", "ollama-door-vision")
+        ]
     else:
         candidates = [requested]
 

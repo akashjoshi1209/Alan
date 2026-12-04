@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 import logging.handlers
+import os
 import sys
 from pathlib import Path
 
@@ -36,7 +37,30 @@ logging.getLogger("alan").setLevel(logging.INFO)
 logger = logging.getLogger("alan.wake_listener")
 
 
+def _log_process_identity() -> None:
+    """Log process identity at startup for diagnosing duplicate listener launches."""
+    logger.info(
+        "[wake] process_identity pid=%s ppid=%s executable=%s base_executable=%s "
+        "prefix=%s base_prefix=%s cwd=%s argv=%s",
+        os.getpid(),
+        os.getppid(),
+        sys.executable,
+        getattr(sys, "_base_executable", "<unset>"),
+        sys.prefix,
+        sys.base_prefix,
+        os.getcwd(),
+        sys.argv,
+    )
+    # Log environment variables that could affect interpreter selection
+    for env_var in ("PYTHONPATH", "PYTHONSTARTUP", "PYTHONHOME", "VIRTUAL_ENV",
+                     "PATH"):
+        value = os.environ.get(env_var, "<unset>")
+        logger.info("[wake] env %s=%s", env_var, value)
+
+
 def main() -> int:
+    _log_process_identity()
+    settings = load_settings().voice
     settings = load_settings().voice
     if not settings.enabled:
         logger.info("[wake] voice input is disabled; listener exiting")
