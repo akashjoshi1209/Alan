@@ -122,8 +122,6 @@ _PACKAGE_IN_TEXT = re.compile(r"(?:package|component)[=:\s]+([A-Za-z][A-Za-z0-9_
 # the fixed vocabulary; never persist the message itself.
 _CATEGORY_HINTS: tuple[tuple[str, str], ...] = (
     ("permission denied", "permission_denied"),
-    ("confirmation required", "confirmation_required"),
-    ("needs your approval", "confirmation_required"),
     ("rate limit", "rate_limited"),
     ("unauthor", "unauthorized"),
     ("disconnect", "disconnected"),

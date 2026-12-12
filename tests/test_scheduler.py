@@ -1,15 +1,13 @@
-"""The always-on scheduler and approval queue (Phase 1).
+"""The always-on scheduler (Phase 1).
 
 Behaviour pinned here, not implementation:
 
 * ``parse_when`` reads the phrases people actually type, in any word order,
   and a phrase it cannot read is an error -- never a guess that fires at the
   wrong time forever;
-* the scheduler runs due work one task at a time, records each outcome, and
-  a task that stalls at a permission gate becomes ``waiting_approval`` instead
-  of failing silently;
-* approving re-queues the waiting task the runner would otherwise have to
-  nag about; rejecting pauses it (no retry loop);
+* the scheduler runs due work one task at a time and records each outcome;
+  a run the permission gate refuses is recorded as a failed run (there is no
+  approval queue and no waiting state);
 * run outcomes and the task list survive a restart through the atomically
   written store, and a corrupt file cannot brick the assistant.
 
@@ -40,8 +38,6 @@ from alan.core.scheduler import (
     parse_when,
     WHEN_HELP,
 )
-from alan.interfaces.types import PermissionRequest, RiskLevel
-from alan.permissions.queue import ApprovalQueue
 
 NOW = datetime(2026, 10, 8, 10, 0).astimezone()
 NOON = datetime(2026, 10, 8, 12, 0).astimezone()
@@ -55,7 +51,6 @@ def _scheduler(
     store: ScheduleStore,
     runner: TaskRunner,
     *,
-    approvals=None,
     tick_seconds: float = 0.05,
     task_timeout: float = 5.0,
     now=None,
@@ -63,7 +58,6 @@ def _scheduler(
     return Scheduler(
         store,
         runner,
-        approvals=approvals,
         tick_seconds=tick_seconds,
         task_timeout=task_timeout,
         now_fn=lambda: now or NOW,
@@ -352,93 +346,37 @@ class TestSchedulerExecution(unittest.TestCase):
             self.assertIn("timed out", sched.store.get(task.id).runs[-1]["error"])
 
 
-class TestApprovalInteraction(unittest.TestCase):
-    def test_run_stopping_at_the_gate_becomes_waiting(self) -> None:
+class TestGateRefusal(unittest.TestCase):
+    def test_gate_refused_run_is_recorded_as_failed(self) -> None:
+        class Refused:
+            success = False
+            output = ""
+            error = "denied: filesystem.delete exceeds the risk ceiling"
+
         with tempfile.TemporaryDirectory() as tmp:
-            approvals = ApprovalQueue()
-
-            def gate_stopper(request: str, session_id: str) -> str:
-                # The real flow: the gate's routed confirmer files an approval
-                # and returns False; the run records that it stopped at the gate.
-                approvals.confirmer(
-                    PermissionRequest(
-                        "filesystem.delete", RiskLevel.HIGH_RISK, session_id=session_id
-                    ),
-                    task_id=session_id[len("sched-"):],
-                )
-                return "stopped at the gate"
-
-            sched = _scheduler(
-                _store(Path(tmp)), LocalRunner(gate_stopper), approvals=approvals
-            )
-            approvals.set_on_decide(sched.on_approval_decided)
+            sched = _scheduler(_store(Path(tmp)), LocalRunner(lambda r, s: Refused()))
             task = sched.add("clean temp")
             sched.tick(now=NOON)
             state = sched.store.get(task.id)
-            self.assertEqual(state.status, "waiting_approval")
-            self.assertTrue(state.blocked_by)
+            self.assertEqual(state.status, "failed")
+            self.assertFalse(state.runs[-1]["ok"])
+            self.assertIn("denied", state.runs[-1]["error"])
 
-    def test_approving_requeues_the_waiting_task(self) -> None:
+    def test_gate_refused_interval_run_reschedules(self) -> None:
+        class Refused:
+            success = False
+            output = ""
+            error = "denied: shell.run_privileged is forbidden"
+
         with tempfile.TemporaryDirectory() as tmp:
-            approvals = ApprovalQueue()
             sched = _scheduler(
-                _store(Path(tmp)), _ok_runner(), approvals=approvals
+                _store(Path(tmp)), LocalRunner(lambda r, s: Refused())
             )
-            approvals.set_on_decide(sched.on_approval_decided)
-            task = sched.add("clean temp")
-            # a waiting task, exactly as the gate run above leaves it
-            approval = approvals.submit(
-                PermissionRequest("filesystem.delete", RiskLevel.HIGH_RISK),
-                source="scheduler",
-                task_id=task.id,
-            )
-            state = sched.store.get(task.id)
-            state.status = "waiting_approval"
-            state.blocked_by = approval.id
-            sched.store.persist()
-
-            approvals.decide(approval.id, True)
+            task = sched.add("poll", kind="interval", every_seconds=60.0)
+            sched.tick(now=NOON)
             state = sched.store.get(task.id)
             self.assertEqual(state.status, "pending")
-            self.assertEqual(state.blocked_by, "")
-            self.assertTrue(state.due(NOON), "approving re-queues immediately")
-
-    def test_rejecting_pauses_and_cannot_auto_retry(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            approvals = ApprovalQueue()
-            sched = _scheduler(
-                _store(Path(tmp)), _ok_runner(), approvals=approvals
-            )
-            approvals.set_on_decide(sched.on_approval_decided)
-            task = sched.add("clean temp")
-            approval = approvals.submit(
-                PermissionRequest("filesystem.delete", RiskLevel.HIGH_RISK),
-                source="scheduler",
-                task_id=task.id,
-            )
-            state = sched.store.get(task.id)
-            state.status = "waiting_approval"
-            state.blocked_by = approval.id
-            sched.store.persist()
-            # A rejection is also not cached: re-running is an explicit operator
-            # action, which is what stops "no" from becoming a nag loop.
-            approvals.decide(approval.id, False)
-            self.assertEqual(sched.store.get(task.id).status, "paused")
-            self.assertFalse(approvals.confirmer(
-                PermissionRequest("filesystem.delete", RiskLevel.HIGH_RISK),
-                task_id="tsk_other",
-            ))
-
-    def test_decide_notifies_via_callback(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            approvals = ApprovalQueue()
-            calls = []
-            approvals.set_on_decide(lambda a: calls.append((a.id, a.status)))
-            approval = approvals.submit(
-                PermissionRequest("filesystem.delete", RiskLevel.HIGH_RISK)
-            )
-            approvals.decide(approval.id, True)
-            self.assertEqual(calls, [(approval.id, "approved")])
+            self.assertIn("denied", state.runs[-1]["error"])
 
 
 class TestLocalRunner(unittest.TestCase):
@@ -468,55 +406,6 @@ class TestLocalRunner(unittest.TestCase):
         self.assertIn("exploded", outcome.error)
 
 
-class TestApprovalQueue(unittest.TestCase):
-    def _request(self, task_id: str = "") -> PermissionRequest:
-        return PermissionRequest(
-            "filesystem.delete", RiskLevel.HIGH_RISK,
-            arguments={"path": "D:/tmp/x"}, session_id=f"sched-{task_id or 'x'}",
-        )
-
-    def test_fingerprint_is_stable_across_runs(self) -> None:
-        queue = ApprovalQueue()
-        self.assertFalse(queue.confirmer(self._request("a")))
-        first = queue.pending()[0]
-        self.assertEqual(len(first.fingerprint), 64)
-        queue.decide(first.id, True)
-        # Same action, same arguments -> the cached approval answers it.
-        self.assertTrue(queue.confirmer(self._request("a")))
-
-    def test_different_arguments_are_not_the_same_approval(self) -> None:
-        queue = ApprovalQueue()
-        queue.confirmer(self._request("a"))
-        queue.decide(queue.pending()[0].id, True)
-        other = PermissionRequest(
-            "filesystem.delete", RiskLevel.HIGH_RISK,
-            arguments={"path": "D:/elsewhere"}, session_id="sched-a",
-        )
-        self.assertFalse(queue.confirmer(other))
-
-    def test_same_pending_action_is_deduplicated(self) -> None:
-        queue = ApprovalQueue()
-        queue.confirmer(self._request("a"))
-        again = queue.confirmer(self._request("a"))
-        self.assertEqual(len(queue.pending()), 1)
-        self.assertFalse(again)
-
-    def test_decide_by_task_targets_the_newest(self) -> None:
-        queue = ApprovalQueue()
-        queue.confirmer(self._request("a"), task_id="tsk_a")
-        queue.confirmer(self._request("b"), task_id="tsk_b")
-        result = queue.decide_by_task("tsk_a", True)
-        self.assertEqual(result.status, "approved")
-
-    def test_rejections_leave_no_cache(self) -> None:
-        queue = ApprovalQueue()
-        face = queue.confirmer(self._request("a"))
-        self.assertFalse(face)
-        queue.decide(queue.pending()[0].id, False)
-        self.assertFalse(queue.confirmer(self._request("a")))
-        self.assertEqual(len(queue.history()), 1)
-
-
 class TestSchedulerEvents(unittest.TestCase):
     def test_loop_and_run_events_are_emitted(self) -> None:
         bus = EventBus()
@@ -531,21 +420,16 @@ class TestSchedulerEvents(unittest.TestCase):
             Events.TASK_STARTED,
             Events.TASK_FINISHED,
             Events.TASK_FAILED,
-            Events.TASK_WAITING,
             Events.TASK_PAUSED,
             Events.TASK_RESUMED,
-            Events.APPROVAL_SUBMITTED,
-            Events.APPROVAL_DECIDED,
         ):
             bus.subscribe(pattern, watch)
 
         with tempfile.TemporaryDirectory() as tmp:
-            approvals = ApprovalQueue()
             sched = Scheduler(
-                _store(Path(tmp)), _ok_runner(), bus=bus, approvals=approvals,
+                _store(Path(tmp)), _ok_runner(), bus=bus,
                 tick_seconds=0.02, now_fn=lambda: NOW,
             )
-            approvals.set_on_decide(sched.on_approval_decided)
             task = sched.add("check")
             sched.start()
             time.sleep(0.15)

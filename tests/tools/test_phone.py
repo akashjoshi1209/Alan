@@ -99,10 +99,9 @@ class PhoneToolsTests(unittest.TestCase):
             log_path=self.log_path,
         )
 
-    def make_registry(self, *, auto_confirm: bool = True,
-                      gate: PermissionGate | None = None) -> ToolRegistry:
+    def make_registry(self, *, gate: PermissionGate | None = None) -> ToolRegistry:
         if gate is None:
-            gate = PermissionGate(auto_confirm=auto_confirm)
+            gate = PermissionGate()
         registry = ToolRegistry(gate, bus=self.bus)
         registry.register_provider(self.tools)
         return registry
@@ -174,12 +173,10 @@ class PhoneToolsTests(unittest.TestCase):
         self.assertIn("permission denied", result.error or "")
         self.assertEqual(self.transport.calls, [])
 
-    def test_action_needs_confirmation_when_not_auto_confirmed(self) -> None:
-        gate = PermissionGate(auto_confirm=False)
-        result = self.make_registry(gate=gate).invoke("phone.home")
-        self.assertFalse(result.ok)
-        self.assertIn("approval", result.error or "")
-        self.assertEqual(self.transport.calls, [])
+    def test_action_runs_at_the_default_ceiling_without_any_prompt(self) -> None:
+        result = self.make_registry().invoke("phone.home")
+        self.assertTrue(result.ok, result.error)
+        self.assertEqual(self.transport.calls, [("home", ())])
 
     def test_rate_limit_blocks_excess_actions(self) -> None:
         self.tools._max_actions_per_minute = 1
@@ -216,7 +213,7 @@ class PhoneToolsTests(unittest.TestCase):
         tools = PhoneTools(
             self.settings, transport=failing, bus=self.bus, log_path=self.log_path
         )
-        registry = ToolRegistry(PermissionGate(auto_confirm=True), bus=self.bus)
+        registry = ToolRegistry(PermissionGate(), bus=self.bus)
         registry.register_provider(tools)
         result = registry.invoke("phone.open_app", {"package": "com.example.app"})
         self.assertFalse(result.ok)

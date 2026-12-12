@@ -120,7 +120,6 @@ class RuntimeWiringTests(unittest.TestCase):
             # Keep the build hermetic and fast: no memory sidecar, no scheduler.
             settings.memory.enabled = False
             settings.scheduler.enabled = False
-            settings.permissions.auto_confirm = True
             settings.knowledge.store_path = str(Path(tmp) / "kb.db")
 
             runtime = build_runtime(settings, register_tools=True)

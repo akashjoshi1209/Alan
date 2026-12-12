@@ -12,9 +12,9 @@ records are per-operation rather than per-library.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import Any, Callable, Sequence
+from typing import Any, Sequence
 
-from .types import PermissionRequest, ToolResult, ToolSpec
+from .types import ToolResult, ToolSpec
 
 
 class ToolProvider(ABC):
@@ -52,21 +52,12 @@ class ToolInvoker(ABC):
         agent: str = "alan",
         session_id: str | None = None,
         trace_id: str | None = None,
-        confirm: bool = False,
-        confirmer: Callable[[PermissionRequest], bool] | None = None,
     ) -> ToolResult:
         """Run a registered tool through the permission gate.
 
         Implementations must not raise for ordinary failures: an unknown tool, a
         denied permission and a timeout all come back as a ``ToolResult`` with
         ``ok=False`` so an agent can recover instead of crashing.
-
-        ``confirmer`` is supplied per call rather than held on the gate, because
-        the gate is shared: every subagent invokes through the same registry, so
-        an approval channel attached to the gate would be inherited by agents
-        that have no human to ask. A caller passes one only when it is genuinely
-        able to put the question to a person; with none, a capability that needs
-        approval fails closed rather than proceeding unasked.
         """
 
     @abstractmethod

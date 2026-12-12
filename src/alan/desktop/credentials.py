@@ -10,7 +10,7 @@ _API_KEY_PATTERNS = (
         r"\b(?:sk-[A-Za-z0-9_-]{16,}|gsk_[A-Za-z0-9_-]{16,}|"
         r"AIza[A-Za-z0-9_-]{30,}|hf_[A-Za-z0-9]{16,}|"
         r"tvly-[A-Za-z0-9_-]{16,}|jina_[A-Za-z0-9]{16,}|"
-        r"nvapi-[A-Za-z0-9_-]{16,}|xai-[A-Za-z0-9]{16,}|"
+        r"nvapi-[A-Za-z0-9_-]{16,}|xai-[A-Za-z0-9_-]{16,}|"
         r"pplx-[A-Za-z0-9]{16,}|csk-[A-Za-z0-9]{16,}|"
         r"gh[pousr]_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{16,})\b"
     ),

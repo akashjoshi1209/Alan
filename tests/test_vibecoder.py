@@ -512,7 +512,7 @@ class DelegationHardeningTest(unittest.TestCase):
 
 
 class TwoToolSplitTest(unittest.TestCase):
-    """Inspection and write delegation each require approval before delegation.
+    """Inspection and write delegation each carry the write capability.
 
     Vibecoder can execute its own tools during either operation, so the prompt
     requesting inspection cannot guarantee that no files will be changed.
@@ -534,7 +534,7 @@ class TwoToolSplitTest(unittest.TestCase):
             ["vibecoder.delegate", "vibecoder.inspect", "vibecoder.report"],
         )
 
-    def test_inspection_and_write_delegation_need_confirmation(self) -> None:
+    def test_inspection_and_write_delegation_carry_the_write_capability(self) -> None:
         specs = self._specs()
         self.assertIn("code.delegate_write", specs["vibecoder.delegate"].permissions)
         self.assertIn(
@@ -561,11 +561,11 @@ class TwoToolSplitTest(unittest.TestCase):
             specs["vibecoder.delegate"].input_schema.get("required"), ["task"],
         )
 
-    def test_the_write_capability_is_a_prompt_not_a_refusal(self) -> None:
+    def test_the_write_capability_is_reachable_under_the_default_ceiling(self) -> None:
         """MEDIUM_RISK keeps it reachable under the default ceiling.
 
-        The point is to ask, not to refuse: making it HIGH_RISK would silently
-        disable delegation entirely, which is a confusing way to say no.
+        There is no prompt: making it HIGH_RISK would silently disable
+        delegation entirely, which is a confusing way to say no.
         """
         from alan.interfaces.types import (
             PermissionDecision,
@@ -581,7 +581,7 @@ class TwoToolSplitTest(unittest.TestCase):
                 agent="orchestrator",
             )
         )
-        self.assertIs(decision, PermissionDecision.CONFIRMATION_REQUIRED)
+        self.assertIs(decision, PermissionDecision.ALLOWED)
 
 
 class ReportToolTest(unittest.TestCase):

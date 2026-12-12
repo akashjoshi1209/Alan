@@ -1,10 +1,10 @@
 """Phone tools: observation and bounded interaction on the hidden display.
 
 The transport owns ADB. This module owns the Alan-facing contract: tool specs,
-risk levels, approvals through the existing permission gate, a small action rate
-limit, structured phone logging, and event-bus reporting. It never starts the
-gate script, never accepts a serial from a tool argument, and never falls back
-to the phone's physical display.
+risk levels gated by the permission gate, a small action rate limit, structured
+phone logging, and event-bus reporting. It never starts the gate script, never
+accepts a serial from a tool argument, and never falls back to the phone's
+physical display.
 """
 
 from __future__ import annotations

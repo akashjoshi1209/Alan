@@ -254,7 +254,7 @@ class Phase3DCCollectorPipelineTests(unittest.TestCase):
 
     def harness(self, *, autonomy_enabled: bool = True) -> SimpleNamespace:
         bus = PhoneSafeEventBus()
-        gate = PermissionGate(auto_confirm=True)
+        gate = PermissionGate()
         control = PhoneControl()
         transport = CollectorFakeTransport(self.root / "screens")
         settings = PhoneSettings(

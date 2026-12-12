@@ -12,7 +12,6 @@ class AlanWorker(QThread):
     token_received = Signal(str)
     finished = Signal(str)  # full reply
     error = Signal(str)
-    approval_needed = Signal(object)
     
     def __init__(self, alan, prompt: str, stream: bool = True):
         super().__init__()

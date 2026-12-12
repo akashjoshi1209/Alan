@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import json
 import logging
+import hmac
 import os
 import re
+import secrets
 import inspect
 import subprocess
 import threading
@@ -87,10 +89,6 @@ _VOICE_DEVICE_UNAVAILABLE_RE = re.compile(
     re.IGNORECASE,
 )
 NOTIFY_CALLBACK = None
-#: The thread-safe approval bridge installed by AlanNeonWindow. When it is
-#: absent (headless use, tests) nothing here confirms anything: the runtime
-#: fails closed and the chat shows "confirmation required".
-APPROVAL_BRIDGE = None
 #: Coordination lock protecting the shared Alan runtime lifecycle. All
 #: Alan-dependent HTTP endpoints must hold this lock for their complete
 #: request lifecycle. This serializes Alan operations in Phase 1 while
@@ -147,6 +145,98 @@ def _send_json(handler, payload, status: int = 200) -> None:
     handler.send_header("Content-Length", str(len(out)))
     handler.end_headers()
     handler.wfile.write(out)
+
+
+#: Largest request body accepted. The vision endpoint posts base64 images, so
+#: this is generous -- but bounded, because an unauthenticated socket could
+#: otherwise ask the server to allocate memory from Content-Length alone.
+MAX_REQUEST_BODY = 25 * 1024 * 1024
+
+#: Names that mean "this machine". A request whose Host is anything else is a
+#: DNS-rebinding attempt: the packet still arrives on loopback, but the page
+#: that sent it believes it is talking to its own origin.
+_LOOPBACK_NAMES = frozenset({"127.0.0.1", "localhost", "::1"})
+
+#: Header carrying the per-launch token. The served page learns it from the
+#: bootstrap script; a request without it can still read static files but not
+#: touch /api/*. Empty token means token enforcement is off (tests build the
+#: handler directly); start_server always sets one.
+TOKEN_HEADER = "X-Alan-Token"
+
+
+def _host_name(header_value: str) -> str:
+    """The host part of a Host header, with the port and IPv6 brackets removed."""
+    value = (header_value or "").strip().lower()
+    if value.startswith("["):
+        end = value.find("]")
+        return value[1:end] if end != -1 else value
+    return value.rsplit(":", 1)[0] if ":" in value else value
+
+
+def _loopback_host(header_value: str) -> bool:
+    return _host_name(header_value) in _LOOPBACK_NAMES
+
+
+def _origin_matches(origin: str, host_header: str, port: int) -> bool:
+    """Whether an Origin header names this server, not a page that reached it.
+
+    A cross-origin page can POST here without reading the reply; rejecting a
+    foreign Origin is what stops that page from driving the assistant through a
+    simple request.
+    """
+    from urllib.parse import urlsplit
+
+    if not origin or origin == "null":
+        return False
+    try:
+        parsed = urlsplit(origin)
+    except ValueError:
+        return False
+    if (parsed.scheme or "").lower() not in {"http", "https"}:
+        return False
+    if (parsed.hostname or "").lower() not in _LOOPBACK_NAMES:
+        return False
+    try:
+        origin_port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    except ValueError:
+        return False
+    if origin_port != port:
+        return False
+    # When the browser sends both, they must agree. A mismatch is the
+    # signature of a request assembled by something other than the page.
+    if host_header and _host_name(host_header) not in _LOOPBACK_NAMES:
+        return False
+    return True
+
+
+#: Injected into the served page before any app script runs. It attaches the
+#: per-launch token to same-origin /api/ fetches so the UI keeps working while
+#: an arbitrary local process cannot drive those endpoints.
+_TOKEN_BOOTSTRAP = """<script>
+(function(){
+  window.__ALAN_TOKEN__ = %s;
+  var _fetch = window.fetch;
+  if (_fetch) {
+    window.fetch = function(input, init){
+      try {
+        var url = (typeof input === "string") ? input : (input && input.url) || "";
+        var isApi = url.indexOf("/api/") === 0 ||
+          url.indexOf(location.origin + "/api/") === 0;
+        if (isApi && window.__ALAN_TOKEN__) {
+          init = init || {};
+          var headers = new Headers(init.headers || {});
+          if (!headers.has("X-Alan-Token")) {
+            headers.set("X-Alan-Token", window.__ALAN_TOKEN__);
+          }
+          init.headers = headers;
+        }
+      } catch (e) {}
+      return _fetch.call(this, input, init);
+    };
+  }
+})();
+</script>
+"""
 
 
 #: Recorder lines worth promoting to the plain-language error. Live partials
@@ -1252,11 +1342,13 @@ def _chat_response(
     try:
         # Keep the legacy call shape for unrestricted turns: older Alan stubs
         # and integrations accept only ``text``. Restricted turns must carry
-        # the empty allow-list explicitly.
+        # the empty allow-list explicitly. ``turn_timeout`` is only forwarded
+        # when set so ``None`` does not break those signatures either.
+        ask_kwargs = {} if turn_timeout is None else {"turn_timeout": turn_timeout}
         if allowed_tools is None:
-            reply = alan.ask(text, turn_timeout=turn_timeout)
+            reply = alan.ask(text, **ask_kwargs)
         else:
-            reply = alan.ask(text, allowed_tools=allowed_tools, turn_timeout=turn_timeout)
+            reply = alan.ask(text, allowed_tools=allowed_tools, **ask_kwargs)
         meta = getattr(alan, "last_response_meta", {}) or {}
         return {
             "reply": reply,
@@ -1402,24 +1494,90 @@ class NeonHandler(BaseHTTPRequestHandler):
     alan = None
     speech_output = None
 
+    def end_headers(self):
+        """Add the headers every response needs, including error pages.
+
+        Overriding here rather than at each call site means a route added later
+        cannot forget them: the UI must not be frameable (clickjacking its own
+        controls), sniffed (a JSON body rendered as HTML), or cached.
+        """
+        try:
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
+            self.send_header("Cache-Control", "no-store")
+        except Exception:
+            pass
+        super().end_headers()
+
+    def _guard_request(self, *, api: bool, require_token: bool = True) -> bool:
+        """Reject requests a browser page could forge. Returns False after replying.
+
+        Three independent checks, each aimed at a different way a page reaches
+        a loopback service: a foreign ``Host`` (DNS rebinding), a foreign
+        ``Origin`` (cross-site POST), and -- when ``start_server`` installed
+        one -- a missing per-launch token. Local tools that forge all three are
+        outside this threat model: they already run as the user.
+
+        ``require_token=False`` is for read-only liveness probes only. The wake
+        listener is a separate process that polls ``/api/status`` to decide
+        whether the desktop is running; it cannot know a per-launch token and
+        stops polling once a 200 arrives. Host and Origin checks still apply,
+        so a browser page cannot read the status either.
+        """
+        host = self.headers.get("Host", "")
+        if not _loopback_host(host):
+            self.send_error(403, "forbidden host")
+            return False
+        origin = self.headers.get("Origin")
+        if origin:
+            port = self.server.server_address[1]
+            if not _origin_matches(origin, host, port):
+                self.send_error(403, "forbidden origin")
+                return False
+        if api and require_token:
+            token = getattr(self.server, "alan_token", "") or ""
+            if token:
+                supplied = self.headers.get(TOKEN_HEADER, "")
+                try:
+                    ok = hmac.compare_digest(supplied, token)
+                except TypeError:
+                    ok = False
+                if not ok:
+                    self.send_error(403, "missing or invalid token")
+                    return False
+        return True
+
     def do_GET(self):
         parsed = urlparse(self.path)
         path = parsed.path
-
-        if path == "/api/approvals":
-            pending = APPROVAL_BRIDGE.pending() if APPROVAL_BRIDGE is not None else []
-            out = json.dumps({"pending": pending}).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(out)))
-            self.end_headers()
-            self.wfile.write(out)
+        # Synthetic handlers (unit tests call this method unbound) carry no
+        # request metadata, so there is nothing to enforce and no send_error
+        # to reject with. Only real requests are guarded.
+        if isinstance(self, BaseHTTPRequestHandler) and not self._guard_request(
+            api=path.startswith("/api/"),
+            require_token=path != "/api/status",
+        ):
             return
+
         if path == "/api/status":
             with _alan_lock:
                 alan = NeonHandler.alan
+            # The wake listener polls this without a token, so the endpoint
+            # cannot require one. It must not hand runtime details (models,
+            # agents, paths) to a caller that cannot prove it is the page the
+            # token was issued to.
+            token = getattr(self.server, "alan_token", "") or ""
+            supplied = self.headers.get(TOKEN_HEADER, "")
+            try:
+                trusted = bool(token) and hmac.compare_digest(supplied, token)
+            except TypeError:
+                trusted = False
             data = {}
-            if alan is not None:
+            if not trusted:
+                data = {"ok": True}
+            elif alan is not None:
                 try:
                     data = alan.runtime.status()
                 except Exception as e:
@@ -1756,6 +1914,17 @@ class NeonHandler(BaseHTTPRequestHandler):
             key = os.environ.get("OPENWEATHER_API_KEY", "")
             text = data.decode("utf-8")
             text = text.replace('window.OWM_KEY = "";', f'window.OWM_KEY = "{key}";')
+            token = getattr(self.server, "alan_token", "") or ""
+            if token:
+                bootstrap = _TOKEN_BOOTSTRAP % json.dumps(token)
+                lowered = text.lower()
+                head = lowered.find("<head")
+                if head != -1:
+                    close = text.find(">", head)
+                    if close != -1:
+                        text = text[: close + 1] + bootstrap + text[close + 1:]
+                else:
+                    text = bootstrap + text
             data = text.encode("utf-8")
         ctype = "text/html; charset=utf-8"
         if path.endswith(".css"):
@@ -1774,7 +1943,17 @@ class NeonHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         parsed = urlparse(self.path)
-        length = int(self.headers.get("Content-Length", 0))
+        if isinstance(self, BaseHTTPRequestHandler) and not self._guard_request(
+            api=True
+        ):
+            return
+        try:
+            length = int(self.headers.get("Content-Length", 0) or 0)
+        except (TypeError, ValueError):
+            length = 0
+        if length > MAX_REQUEST_BODY:
+            self.send_error(413, "request body too large")
+            return
         body = self.rfile.read(length)
         try:
             data = json.loads(body.decode("utf-8")) if body else {}
@@ -1819,24 +1998,7 @@ class NeonHandler(BaseHTTPRequestHandler):
             _send_json(self, payload)
             return
 
-        if parsed.path.startswith("/api/approvals/"):
-            decision = {"ok": False, "message": "no approval bridge"}
-            if APPROVAL_BRIDGE is not None:
-                try:
-                    approval_id = int(parsed.path.rsplit("/", 1)[-1])
-                except (ValueError, TypeError):
-                    approval_id = None
-                if approval_id is not None:
-                    resolved = APPROVAL_BRIDGE.decide(
-                        approval_id, bool(data.get("approve"))
-                    )
-                    decision = {
-                        "ok": resolved,
-                        "message": "" if resolved else "already resolved or expired",
-                    }
-            out = json.dumps(decision).encode("utf-8")
-
-        elif parsed.path == "/api/chat":
+        if parsed.path == "/api/chat":
             text = (data.get("message") or "").strip()
             if _is_suspect_transcript(text):
                 # A stuck transcript must not reach the model. Length only:
@@ -2724,6 +2886,11 @@ def start_server(alan, port=PORT):
             "Failed to bind HTTP server on 127.0.0.1:%s: %s", port, exc
         )
         raise
+    # One token for this launch, carried on the server object (not the handler
+    # class) so parallel servers and direct-construction tests do not share or
+    # inherit it. The served page is given it by _TOKEN_BOOTSTRAP; /api/*
+    # refuses anything else. ALAN_NEON_TOKEN lets a launcher pin a value.
+    httpd.alan_token = os.environ.get("ALAN_NEON_TOKEN") or secrets.token_urlsafe(32)
     actual_port = httpd.server_address[1]
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     thread.start()

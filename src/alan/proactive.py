@@ -1,9 +1,8 @@
 """Proactive suggestions for Alan.
 
 A small, honest proactive layer: it does not act on its own. It assembles a
-briefing from memory, schedule and pending approvals, and hands it to the
-caller (CLI, chat or scheduler) to display or send. Nothing here touches the
-machine; it only reads.
+briefing from memory and schedule, and hands it to the caller (CLI, chat or
+scheduler) to display or send. Nothing here touches the machine; it only reads.
 """
 
 from __future__ import annotations
@@ -37,24 +36,11 @@ def morning_brief(alan: Any) -> str:
         sched = getattr(alan, "scheduler", None)
         if sched is not None:
             tasks = list(sched.store.list()) if hasattr(sched, "store") else []
-            pending = [t for t in tasks if getattr(t, "status", "") in ("pending", "scheduled", "waiting_approval")]
+            pending = [t for t in tasks if getattr(t, "status", "") in ("pending", "scheduled")]
             if pending:
                 lines.append(f"Scheduled ({len(pending)}):")
                 for t in pending[:8]:
                     lines.append(f"  - {getattr(t, 'request', str(t))[:120]}")
-                lines.append("")
-    except Exception:  # noqa: BLE001
-        pass
-
-    # Pending approvals
-    try:
-        approvals = getattr(alan, "pending_approvals", None)
-        if callable(approvals):
-            items = approvals() or []
-            if items:
-                lines.append(f"Approvals waiting ({len(items)}):")
-                for a in items[:8]:
-                    lines.append(f"  - {str(a)[:120]}")
                 lines.append("")
     except Exception:  # noqa: BLE001
         pass

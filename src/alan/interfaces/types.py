@@ -71,7 +71,6 @@ class PermissionDecision(str, Enum):
 
     ALLOWED = "allowed"
     DENIED = "denied"
-    CONFIRMATION_REQUIRED = "confirmation_required"
     NOT_APPLICABLE = "not_applicable"
 
     def __str__(self) -> str:  # pragma: no cover - cosmetic

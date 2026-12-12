@@ -52,16 +52,16 @@ def test_allow_rule_cannot_rescue_a_guard() -> None:
     assert gate.check(req("shell.execute")) is PermissionDecision.DENIED
 
 
-def test_guard_runs_before_confirmation_so_allow_rule_is_powerless() -> None:
-    """A policy that would confirm must not confirm a guarded call."""
-    gate = PermissionGate(ceiling=RiskLevel.MEDIUM_RISK, auto_confirm=True)
+def test_guard_refuses_even_when_policy_and_rules_allow() -> None:
+    """A guarded call is refused despite an allow policy and an allow rule."""
+    gate = PermissionGate(ceiling=RiskLevel.MEDIUM_RISK)
     gate.set_policy(
-        Policy(capability="shell.*", risk=RiskLevel.MEDIUM_RISK, requires_confirmation=False)
+        Policy(capability="shell.*", risk=RiskLevel.MEDIUM_RISK)
     )
     gate.set_rules(RuleSet([ActionRule(capability="shell.*", effect="allow")]))
     gate.set_guards(GuardSet([Guard(name="no-shell", capability="shell.*")]))
 
-    # auto_confirm=True means every non-guarded call would be ALLOWED.
+    # Without the guard this call would be ALLOWED.
     assert gate.check(req("shell.execute", RiskLevel.MEDIUM_RISK)) is PermissionDecision.DENIED
 
 

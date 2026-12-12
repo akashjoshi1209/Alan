@@ -24,7 +24,6 @@ from alan.audio_engine import AudioEngine, PLAYBACK_SAMPLE_RATE, SessionMode
 from alan.config import HOME, LOG_DIR, load_settings
 from alan.core.events import Events
 from alan.voice import tts_ready
-from .approvals import ApprovalBridge
 from .neon_server import start_server, _alan_lock
 from .neon_speech import NeonSpeechOutput
 
@@ -167,10 +166,6 @@ class AlanNeonWindow(QMainWindow):
                 self.alan.start_scheduler()
             except Exception:
                 pass
-            try:
-                self.alan.start_telegram()
-            except Exception:
-                pass
 
         # Hands-free starts on the first real show, not during construction:
         # headless tests and startup-failure paths must not open a microphone.
@@ -291,17 +286,8 @@ class AlanNeonWindow(QMainWindow):
             logger.error("Could not show startup error dialog: %s", exc)
 
     def init_alan(self):
-        # Chat runs in the HTTP server's worker threads, so the confirmer must
-        # also be thread-safe: ApprovalBridge blocks the worker while this
-        # Qt window's web UI shows the request and answers Approve/Reject.
-        # A Qt dialog raised from a server thread is not safe, which is why
-        # the old neon desktop could not ask at all.
-        self.approvals = ApprovalBridge()
-        import alan.desktop.neon_server as ns
-        ns.APPROVAL_BRIDGE = self.approvals
         try:
             self.alan = Alan(
-                confirmer=self.approvals.confirm,
                 attach_trace=True,
                 trace_name="desktop-events.jsonl",
             )
@@ -976,7 +962,6 @@ class AlanNeonWindow(QMainWindow):
             if self.alan:
                 try:
                     self.alan.stop_scheduler()
-                    self.alan.stop_telegram()
                 except Exception:
                     pass
                 try:

@@ -16,7 +16,6 @@ from alan.audio_engine import AudioEngine, PLAYBACK_SAMPLE_RATE, SessionMode
 from alan.audio_coordinator import AudioCoordinator
 from alan.tools.music import MusicTools
 from .bridge import AlanBridge
-from .confirmer import ThreadSafeConfirmer
 from .credentials import configure_provider_from_message, provider_setup_requested
 from alan.interfaces.types import MemoryItem, MemoryLevel, MemoryType
 from .terminal import TerminalWidget
@@ -151,23 +150,16 @@ class AlanDesktopWindow(QMainWindow):
         self._start_tts_sidecar()
         self._start_audio_sidecar()
 
-        # Start scheduler and telegram like in chat
+        # Start the scheduler like in chat
         if self.alan:
             try:
                 self.alan.start_scheduler()
             except:
                 pass
-            try:
-                self.alan.start_telegram()
-            except:
-                pass
 
     def init_alan(self):
         try:
-            # Chat runs in an AlanWorker QThread, so the confirmer marshals the
-            # permission dialog to this Qt main thread (see ThreadSafeConfirmer).
-            confirm_proxy = ThreadSafeConfirmer(self)
-            self.alan = Alan(confirmer=confirm_proxy.confirm)
+            self.alan = Alan()
             self.bridge = AlanBridge(self.alan)
             self.print_welcome()
         except Exception as e:
@@ -697,7 +689,7 @@ class AlanDesktopWindow(QMainWindow):
         self.init_alan()
         if not self.alan:
             return
-        for start_service in (self.alan.start_scheduler, self.alan.start_telegram):
+        for start_service in (self.alan.start_scheduler,):
             try:
                 start_service()
             except Exception as exc:
@@ -1071,11 +1063,10 @@ class AlanDesktopWindow(QMainWindow):
         self.init_alan()
         if not self.alan:
             return
-        for start_service in (self.alan.start_scheduler, self.alan.start_telegram):
-            try:
-                start_service()
-            except Exception as exc:
-                self.terminal.append_text(f"[ERROR] Could not restart Alan services: {exc}\n")
+        try:
+            self.alan.start_scheduler()
+        except Exception as exc:
+            self.terminal.append_text(f"[ERROR] Could not restart Alan services: {exc}\n")
         self.terminal.append_message("Provider settings applied.", user=False)
 
     @Slot()
@@ -1116,10 +1107,7 @@ music
 /music feedback TEXT save feedback after music playback
 
 always-on
-/activity            tasks, approvals, recent runs
-/approve ID          decide a pending approval
-/reject ID           decide a pending approval
-/telegram            phone bridge state
+/activity            tasks and recent runs
 /phone status        phone autonomy state
 /phone pause         pause new phone actions
 /phone kill          stop active task until resume
@@ -1202,7 +1190,6 @@ memory
         if self.alan:
             try:
                 self.alan.stop_scheduler()
-                self.alan.stop_telegram()
             except:
                 pass
         event.accept()

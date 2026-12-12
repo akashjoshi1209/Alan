@@ -59,9 +59,6 @@ class ScopedTools(ToolInvoker):
     * the ceiling is checked against the spec's own risk, so a tool too risky
       for this agent is refused *here* rather than surfacing later as a gate
       denial that reads like bad luck;
-    * ``confirm`` and ``confirmer`` are dropped rather than forwarded. Approval
-      is the operator's to give. An agent able to approve its own calls could
-      raise its own permission simply by being asked to;
     * registration is refused outright, because a scope that could add tools
       would be wider than the one it exists to narrow.
 
@@ -90,8 +87,6 @@ class ScopedTools(ToolInvoker):
         agent: str = "alan",
         session_id: str | None = None,
         trace_id: str | None = None,
-        confirm: bool = False,  # noqa: ARG002 - deliberately not forwarded
-        confirmer: Callable[[PermissionRequest], bool] | None = None,  # noqa: ARG002
     ) -> ToolResult:
         if name not in self._allowed:
             return ToolResult(
@@ -112,7 +107,7 @@ class ScopedTools(ToolInvoker):
             )
         return self._registry.invoke(
             name, arguments, agent=agent, session_id=session_id,
-            trace_id=trace_id, confirm=False, confirmer=None,
+            trace_id=trace_id,
         )
 
     # -- read-only surface ---------------------------------------------
@@ -330,28 +325,6 @@ class ToolRegistry(ToolInvoker):
         with self._lock:
             return sorted(self._specs)
 
-    @staticmethod
-    def _approval_needed(
-        name: str, risk: RiskLevel, request: PermissionRequest | None,
-    ) -> str:
-        """Say what is blocked and what the operator can do about it.
-
-        The old wording -- "retry with confirm=True" -- described a flag no
-        caller in the tree ever set, so a blocked capability looked like a bug
-        rather than a decision. Whoever reads this is usually watching a tool
-        not run and wondering why, so the message names the capability, the
-        risk, and the one setting that changes it.
-        """
-        what = f"{name} (risk={risk.name.lower()}"
-        if request is not None:
-            what += f", capability {request.capability}"
-        return (
-            f"{what}) needs your approval before it can run, and there is no "
-            f"one here to ask, so it was not run. "
-            "Set permissions.auto_confirm = true in settings.toml to approve "
-            "this class of action without asking, or lower the request."
-        )
-
     def _resolve_executor(self, spec: ToolSpec) -> Callable[..., Any]:
         """Resolve the executor to call for ``spec``.
 
@@ -382,8 +355,6 @@ class ToolRegistry(ToolInvoker):
         agent: str = "alan",
         session_id: str | None = None,
         trace_id: str | None = None,
-        confirm: bool = False,
-        confirmer: Callable[[PermissionRequest], bool] | None = None,
     ) -> ToolResult:
         args = dict(arguments or {})
         spec = self.spec(name)
@@ -409,16 +380,16 @@ class ToolRegistry(ToolInvoker):
         # `browser.open`, `web.search` declares `browser.search`. Matching on the
         # name found no such policy, fell through to a default derived from the
         # spec's own risk, and so silently ignored every rule the operator had
-        # written for those capabilities -- including the one that decides they
-        # need approval at all.
+        # written for those capabilities -- including a block rule.
         #
         # Tools that declare no permissions are still matched on their name, so
         # nothing about them changes.
+        # Tool execution is authorized, then performed. There is no approval
+        # step: a capability that needs a human answer is configured out
+        # (ceiling, deny, a block rule or a guard), not prompted mid-run.
         capabilities = spec.permissions or (name,)
 
         denied = False
-        needs_confirmation = False
-        awaiting: PermissionRequest | None = None
         first: PermissionRequest | None = None
         for capability in capabilities:
             candidate = PermissionRequest(
@@ -434,14 +405,9 @@ class ToolRegistry(ToolInvoker):
                 first = candidate
             decision = self.gate.check(candidate, emit=emit)
             if decision is PermissionDecision.DENIED:
-                # A denial anywhere refuses the whole call. It is the strictest
-                # answer and must not be overridable by an approval elsewhere.
+                # A denial anywhere refuses the whole call.
                 denied = True
                 break
-            if decision is PermissionDecision.CONFIRMATION_REQUIRED:
-                # Sticky: a later ALLOWED must not erase the outstanding request.
-                needs_confirmation = True
-                awaiting = candidate
 
         if denied:
             # Name the guard that refused, when one did. A bare "permission
@@ -456,19 +422,6 @@ class ToolRegistry(ToolInvoker):
                 ok=False, tool=name,
                 error=detail,
             )
-        if needs_confirmation and not confirm:
-            approved = False
-            if confirmer is not None and awaiting is not None:
-                try:
-                    approved = bool(confirmer(awaiting))
-                except Exception:  # noqa: BLE001 - a broken prompt is a refusal
-                    approved = False
-            if not approved:
-                emit(Events.TOOL_FAILED, tool=name, error="confirmation required")
-                return ToolResult(
-                    ok=False, tool=name,
-                    error=self._approval_needed(name, spec.risk, awaiting),
-                )
 
         emit(
             Events.TOOL_STARTED, tool=name,

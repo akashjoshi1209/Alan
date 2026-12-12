@@ -1,20 +1,16 @@
 """Phase 5: the headless always-on surface (`alan serve`).
 
 Dots / Grok Bot / Muse all keep working while no app is open. The honest copy
-of that is: keep working while *the terminal is closed*. `alan serve`
-runs the scheduler and (when configured) the Telegram approval bridge
-with no chat surface, stopping on Ctrl+C.
+of that is: keep working while *the terminal is closed*. `alan serve` runs the
+scheduler alone with no chat surface, stopping on Ctrl+C.
 
 What is pinned here:
 
-* `_start_always_on` reports exactly which loops are on, and the bridge starts
-  with the same chat-owned lifecycle as usual (built by the runtime, started
-  only by this surface);
-* with nothing configured it is an explicit no-op, not a silent background;
-* the serve command stops both loops and closes the runtime on the way out
+* with the scheduler disabled it is an explicit no-op, not a silent background;
+* with the scheduler enabled it starts the loop;
+* the serve command stops the loop and closes the runtime on the way out
   (source-level guard, same style as the doctor guards);
-* tests never touch the network -- the bridge in the start test uses a fake
-  transport and a real scheduler is stopped immediately.
+* there is no Telegram bridge or approval surface left to serve.
 """
 
 from __future__ import annotations
@@ -25,79 +21,45 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from alan import cli  # noqa: E402
 from alan.assistant import Alan  # noqa: E402
-from alan.cli import _start_always_on  # noqa: E402
 from alan.config import load_settings  # noqa: E402
 from alan.runtime import build_runtime  # noqa: E402
-from alan.telegram import TelegramBridge  # noqa: E402
 
 
-class _QuietTransport:
-    """A transport that never returns updates and records nothing: the poll
-    loop paces itself on empty answers, so a start/stop never touches the
-    network."""
-
-    def get_updates(self, offset, poll_seconds):  # pragma: no cover - trivial
-        return []
-
-    def send_message(self, chat_id, text):  # pragma: no cover - trivial
-        return True
-
-
-class StartAlwaysOnTest(unittest.TestCase):
-    def _runtime(self, *, scheduler_on, telegram_on):
+class ServeCommandTest(unittest.TestCase):
+    def _runtime(self, *, scheduler_on):
         settings = load_settings()
         settings.scheduler.enabled = scheduler_on
-        settings.telegram.bot_token = ""
-        settings.telegram.chat_id = ""
-        runtime = build_runtime(settings, register_tools=False)
-        if telegram_on:
-            runtime.telegram = TelegramBridge(
-                "tok-123",
-                "42",
-                decide=runtime.decide_approval,
-                activity=lambda: runtime.activity_text(),
-                transport=_QuietTransport(),
-            )
-        return runtime
+        return build_runtime(settings, register_tools=False)
 
-    def test_reports_when_nothing_is_configured(self) -> None:
-        runtime = self._runtime(scheduler_on=False, telegram_on=False)
+    def test_nothing_to_serve_is_an_explicit_exit(self) -> None:
+        runtime = self._runtime(scheduler_on=False)
         alan = Alan(runtime=runtime)
         try:
-            self.assertEqual(_start_always_on(alan), (False, False))
+            self.assertFalse(alan.start_scheduler())
         finally:
-            alan.stop_scheduler()
-            alan.stop_telegram()
             alan.close()
 
     def test_starts_the_scheduler_when_enabled(self) -> None:
-        runtime = self._runtime(scheduler_on=True, telegram_on=False)
+        runtime = self._runtime(scheduler_on=True)
         alan = Alan(runtime=runtime)
         try:
-            self.assertEqual(_start_always_on(alan), (True, False))
+            self.assertTrue(alan.start_scheduler())
         finally:
             alan.stop_scheduler()
-            alan.stop_telegram()
             alan.close()
 
-    def test_starts_the_bridge_when_configured(self) -> None:
-        runtime = self._runtime(scheduler_on=False, telegram_on=True)
-        alan = Alan(runtime=runtime)
-        try:
-            self.assertEqual(_start_always_on(alan), (False, True))
-            self.assertTrue(runtime.telegram.started)
-        finally:
-            alan.stop_scheduler()
-            alan.stop_telegram()
-            alan.close()
-        self.assertFalse(runtime.telegram.started, "stopping the surface stops the loop")
+    def test_there_is_no_telegram_bridge(self) -> None:
+        self.assertFalse(hasattr(cli, "_start_always_on"))
+        self.assertFalse(hasattr(Alan, "start_telegram"))
+        self.assertFalse(hasattr(Alan, "stop_telegram"))
 
 
 class ServeSourceGuardTest(unittest.TestCase):
     """Source-level, in the style of the doctor guards: the serve command must
-    actually start both loops, name the nothing-to-serve path, and stop both
-    loops in its finally block -- or the headless surface silently half-exists."""
+    actually start the loop, name the nothing-to-serve path, and stop the loop
+    in its finally block -- or the headless surface silently half-exists."""
 
     def setUp(self) -> None:
         self.cli_source = (
@@ -107,9 +69,9 @@ class ServeSourceGuardTest(unittest.TestCase):
         self.serve_body = serve_body
 
     def test_start_and_stop_contract(self) -> None:
-        self.assertIn("_start_always_on", self.serve_body)
+        self.assertIn("alan.start_scheduler()", self.serve_body)
         self.assertIn("alan.stop_scheduler()", self.serve_body)
-        self.assertIn("alan.stop_telegram()", self.serve_body)
+        self.assertIn("alan.close()", self.serve_body)
         self.assertIn("finally:", self.serve_body)
 
     def test_nothing_to_serve_is_explicit(self) -> None:

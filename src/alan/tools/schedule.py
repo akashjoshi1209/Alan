@@ -149,14 +149,7 @@ class ScheduleTools(ToolProvider):
         tasks = self.scheduler.store.list()
         if not tasks:
             return "no scheduled tasks"
-        lines = self.scheduler.activity_lines()
-        waiting = self.scheduler.waiting()
-        if waiting:
-            lines.append(
-                f"{len(waiting)} task(s) need approval: /approve <id> or "
-                f"/reject <id> (see /activity)"
-            )
-        return "\n".join(lines)
+        return "\n".join(self.scheduler.activity_lines())
 
     def _remove_task(self, match: str) -> str:
         match = (match or "").strip()

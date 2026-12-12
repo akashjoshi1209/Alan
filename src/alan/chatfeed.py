@@ -1,11 +1,10 @@
 """Live background feed for the chat loop (Phase 4 "richer TUI").
 
-A chat session owns the scheduler. Tasks start, wait for approval and finish
-while a reply is streaming or while the user is typing, and printing from those
-threads straight into ``console.input`` garbles the prompt the user is reading.
-So the feed *collects* short, rendered lines for the events it cares about and
-the chat loop drains them at the safe moment -- after a reply, before the next
-prompt.
+A chat session owns the scheduler. Tasks start and finish while a reply is
+streaming or while the user is typing, and printing from those threads straight
+into ``console.input`` garbles the prompt the user is reading. So the feed
+*collects* short, rendered lines for the events it cares about and the chat loop
+drains them at the safe moment -- after a reply, before the next prompt.
 
 Everything here is plain console text (``[dim]``-ready), not markdown: feed
 lines go through `rich`'s markup and must survive `print(markup=False)`-style
@@ -39,11 +38,6 @@ def render_event_line(event: Event) -> Optional[str]:
     if name == Events.TASK_FAILED:
         error = str(fields.get("error") or fields.get("summary", ""))[:_MAX_LINE]
         return f"\u2022 task {task_id} FAILED: {error}"
-    if name == Events.TASK_WAITING:
-        return (
-            f"\u2022 task {task_id} is waiting for your approval "
-            "(see /activity; /approve <id>)"
-        )
     if name == Events.TASK_PAUSED:
         return f"\u2022 task {task_id} paused"
     if name == Events.TASK_RESUMED:

@@ -10,10 +10,13 @@ bypass it. The guarantee is structural rather than advisory:
 * denials are emitted as events, so a bypass attempt is visible.
 
 On top of the tiered policies sits an optional :class:`~alan.permissions.rules.RuleSet`
--- the operator's allow/ask/block per action class. Rules can tighten a decision
-(always ask, or refuse outright) or loosen *one specific thing* (skip the prompt
-for reads the policy would confirm), but they run *after* the hard checks:
+-- the operator's allow/block per action class. Rules can tighten a decision by
+refusing an action class outright, but they run *after* the hard checks:
 FORBIDDEN stays dead and nothing exceeds ``ceiling``. See rules.py for why.
+
+There is no approval/confirmation step: a capability the policy allows runs.
+Capabilities that should not run unattended are refused (FORBIDDEN, ``allow =
+False``, denied patterns, or a guard), not queued for a prompt.
 """
 
 from __future__ import annotations
@@ -41,7 +44,6 @@ class Policy:
     capability: str
     risk: RiskLevel = RiskLevel.SAFE
     allow: bool = True
-    requires_confirmation: bool = False
     allowed_prefixes: tuple[str, ...] = ()
     denied_patterns: tuple[str, ...] = ()
     reason: str = ""
@@ -57,14 +59,12 @@ class PermissionGate:
 
     ceiling: RiskLevel = RiskLevel.MEDIUM_RISK
     policies: dict[str, Policy] = field(default_factory=dict)
-    auto_confirm: bool = False
-    confirmer: Callable[[PermissionRequest], bool] | None = None
     decisions: list[PermissionDecision] = field(default_factory=list)
     #: Operator rules (allow/ask/block), consulted after the hard checks.
     rules: RuleSet | None = None
     #: Deny-only monotonic guards (from DeepSeek Harness's ``ctx.tools.guard()``).
-    #: Consulted *before* the confirmation logic so an ``allow`` rule can never
-    #: rescue a capability a guard refuses -- see :mod:`.guards`.
+    #: Consulted after every other check, so no ``allow`` rule can rescue a
+    #: capability a guard refuses -- see :mod:`.guards`.
     guards: GuardSet | None = None
     #: The reason the last check was denied by a guard, if it was. Read by the
     #: registry so a refusal names the guard instead of just "permission denied".
@@ -127,16 +127,12 @@ class PermissionGate:
         if capability in FORBIDDEN:
             return PermissionDecision.DENIED
 
-        # Operator rules first, so "block" short-circuits before policy work.
-        # An allow/ask effect is applied further down, *after* the hard checks:
-        # a rule must never be able to reach something the gate refuses.
-        rule_effect: str | None = None
+        # Operator rules: a "block" rule short-circuits before policy work.
+        # A rule can only refuse; it cannot widen what the ceiling allows.
         if self.rules is not None:
             rule = self.rules.match(capability)
-            if rule is not None:
-                if rule.effect == "block":
-                    return PermissionDecision.DENIED
-                rule_effect = rule.effect
+            if rule is not None and rule.effect == "block":
+                return PermissionDecision.DENIED
 
         policy = self.policy_for(capability, request.risk)
         risk = max(policy.risk, request.risk)
@@ -155,34 +151,13 @@ class PermissionGate:
                        for prefix in policy.allowed_prefixes):
                 return PermissionDecision.DENIED
 
-        # Deny-only guards. This runs *after* the hard checks and *before*
-        # the confirmation logic, which is what makes it monotonic: everything
-        # below only ever tightens (asking for confirmation), so no ``allow``
-        # rule and no ``requires_confirmation = False`` can widen a refusal
-        # made here. A guard that refuses short-circuits to DENIED.
+        # Deny-only guards. This runs after the hard checks, which is what makes
+        # it monotonic: no ``allow`` rule can widen a refusal made here. A guard
+        # that refuses short-circuits to DENIED.
         if self.guards is not None:
             guard = self.guards.denying(request)
             if guard is not None:
                 self.last_reason = guard.explain()
-                return PermissionDecision.DENIED
-
-        requires_confirmation = (
-            policy.requires_confirmation or risk > RiskLevel.SAFE
-        )
-        if rule_effect == "allow":
-            requires_confirmation = False
-        elif rule_effect == "ask":
-            requires_confirmation = True
-
-        # These capabilities can run arbitrary code with Alan's OS identity.
-        # An operator allow rule must not turn them into unattended execution.
-        if capability in {"shell.execute", "shell.python", "code.delegate_write"}:
-            requires_confirmation = True
-
-        if requires_confirmation and not self.auto_confirm:
-            if self.confirmer is None:
-                return PermissionDecision.CONFIRMATION_REQUIRED
-            if not self.confirmer(request):
                 return PermissionDecision.DENIED
 
         return PermissionDecision.ALLOWED
@@ -214,10 +189,9 @@ def default_gate(
 ) -> PermissionGate:
     """A sensible default policy set.
 
-    Reads are safe, writes are low risk, package installs need confirmation,
-    deletes and outbound calls are high risk, and privileged execution is
-    refused outright. ``rules``, when given, layers the operator's
-    allow/ask/block rules on top (never above ``ceiling``).
+    Reads are safe, writes are low risk, deletes and outbound calls are high
+    risk, and privileged execution is refused outright. ``rules``, when given,
+    layers the operator's block rules on top (never above ``ceiling``).
     """
     gate = PermissionGate(ceiling=ceiling, rules=rules)
     for capability, risk in (
@@ -242,16 +216,7 @@ def default_gate(
         ("browser.click", RiskLevel.HIGH_RISK),
         ("shell.install", RiskLevel.MEDIUM_RISK),
     ):
-        gate.set_policy(
-            Policy(
-                capability=capability,
-                risk=risk,
-                requires_confirmation=(
-                    risk >= RiskLevel.HIGH_RISK
-                    or capability in {"shell.execute", "shell.python"}
-                ),
-            )
-        )
+        gate.set_policy(Policy(capability=capability, risk=risk))
 
     # Handing a coding task to another agent is a different class of act from
     # launching a program the user named, even though both go through
@@ -259,21 +224,13 @@ def default_gate(
     #
     # ``system.open`` starts Notepad because the user said "open notepad". This
     # one hands a 550B model a shell, the operator's API keys and a directory,
-    # and lets it rewrite files -- so a single mistaken word ("fix it" meant for
-    # a scratch file) becomes a real edit to a real project. That asymmetry is
-    # worth a confirmation prompt even though the risk number is identical.
-    #
-    # Read-only delegation deliberately does *not* require confirmation. Asking
-    # before every inspection would train the user to type "y" reflexively, which
-    # is worse than no prompt when the prompt matters.
-    #
-    # MEDIUM_RISK rather than HIGH_RISK so it stays reachable under the default
-    # ceiling: the point is the question, not the refusal.
+    # and lets it rewrite files -- so it sits at the same MEDIUM_RISK tier and
+    # stays reachable under the default ceiling, but nothing here can make it
+    # run above the operator's ceiling.
     gate.set_policy(
         Policy(
             capability="code.delegate_write",
             risk=RiskLevel.MEDIUM_RISK,
-            requires_confirmation=True,
         )
     )
     return gate

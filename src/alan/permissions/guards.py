@@ -1,14 +1,14 @@
 """Monotonic, deny-only guards on the permission gate (from DeepSeek Harness).
 
-The gate decides by risk tier and the operator's allow/ask/block rules. Those
-rules can *loosen*: an ``allow`` rule clears a confirmation so a read runs
-without prompting. That is useful, but it means a rule is one typo away from
-loosening something a security policy meant to keep tight.
+The gate decides by risk tier and the operator's allow/block rules. Those
+rules can *loosen*: an ``allow`` rule covers a capability under the ceiling.
+That is useful, but it means a rule is one typo away from loosening something
+a security policy meant to keep tight.
 
 A **guard** is the opposite direction. It can only ever *deny*. Once a guard
 matches a capability the gate returns DENIED, and nothing later in the
-evaluation -- not a rule's ``allow``, not a policy's ``requires_confirmation =
-False`` -- can turn that back into a run. The property is called *monotonic*:
+evaluation -- not a rule's ``allow``, not an operator policy -- can turn that
+back into a run. The property is called *monotonic*:
 adding a guard can only tighten the gate, never widen it, and the ordering of
 guards relative to rules cannot change a decision to be more permissive.
 

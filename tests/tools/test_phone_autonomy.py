@@ -147,7 +147,7 @@ class PhoneAutonomyTests(unittest.TestCase):
         # doubles and injected collaborators are consumed explicitly first.
         autonomy_enabled = bool(overrides.pop("autonomy_enabled", True))
         bus = overrides.pop("bus", None) or PhoneSafeEventBus()
-        gate = overrides.pop("gate", None) or PermissionGate(auto_confirm=True)
+        gate = overrides.pop("gate", None) or PermissionGate()
         control = overrides.pop("control", None) or PhoneControl()
         transport = overrides.pop("transport", None) or FakeTransport(self.root / "screens")
         fail_action = overrides.pop("fail_action", None)
@@ -391,7 +391,6 @@ class PhoneAutonomyTests(unittest.TestCase):
 
     def test_rule_blocking_phone_act_prevents_task_execution(self) -> None:
         gate = PermissionGate(
-            auto_confirm=True,
             rules=RuleSet([ActionRule("phone.act", "block", "operator block")]),
         )
         h = self.harness(gate=gate)
@@ -410,7 +409,7 @@ class PhoneAutonomyTests(unittest.TestCase):
                 for step in args.get("steps", [])
             )
 
-        gate = PermissionGate(auto_confirm=True)
+        gate = PermissionGate()
         gate.set_guards(GuardSet([Guard(
             name="block-nested-package", capability="phone.act",
             reason="operator deny", predicate=denies,

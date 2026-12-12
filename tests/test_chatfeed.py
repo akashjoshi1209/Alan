@@ -37,12 +37,6 @@ class RenderTest(unittest.TestCase):
         self.assertIn("tsk_b FAILED", failed)
         self.assertIn("boom", failed)
 
-    def test_waiting_task_points_at_the_decision_surface(self) -> None:
-        line = self._line(Events.TASK_WAITING, task_id="tsk_c")
-        self.assertIn("tsk_c", line)
-        self.assertIn("waiting for your approval", line)
-        self.assertIn("/approve", line)
-
     def test_scheduler_bookends_render(self) -> None:
         self.assertIn("scheduler", self._line(Events.SCHEDULER_STARTED))
         self.assertIn("scheduler", self._line(Events.SCHEDULER_STOPPED))
@@ -50,7 +44,6 @@ class RenderTest(unittest.TestCase):
 
     def test_unrelated_events_are_skipped(self) -> None:
         self.assertIsNone(self._line(Events.TOOL_STARTED, tool="web.search"))
-        self.assertIsNone(self._line(Events.APPROVAL_SUBMITTED, approval_id="apr_x"))
         self.assertIsNone(self._line(Events.MODEL_STARTED, provider="ollama"))
 
     def test_lines_are_bounded(self) -> None:

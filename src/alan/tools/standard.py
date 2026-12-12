@@ -16,8 +16,9 @@ Namespace map:
 ``shell.*`` and ``filesystem.delete`` only exist when an
 :class:`~alan.interfaces.capabilities.ExecutionProvider` was supplied, which
 itself is gated by ``[tools] execution`` in configuration. Execution is
-opt-in and requires approval. ``[tools] execution_root`` sets the working
-directory and limits file APIs; it does not confine subprocesses.
+opt-in and sits at the risk tier the gate enforces. ``[tools] execution_root``
+sets the working directory and limits file APIs; it does not confine
+subprocesses.
 """
 
 from __future__ import annotations
@@ -185,7 +186,8 @@ class StandardTools(ToolProvider):
         return ToolSpec(
             name="shell.execute",
             description=("Run an arbitrary command with Alan's OS permissions. "
-                         "Requires explicit approval; pass argv, never a shell string."),
+                         "Medium risk, subject to the permission gate; pass argv, "
+                         "never a shell string."),
             input_schema={
                 "type": "object",
                 "properties": {
@@ -226,7 +228,7 @@ class StandardTools(ToolProvider):
         return ToolSpec(
             name="shell.python",
             description=("Run arbitrary Python with Alan's OS permissions in a "
-                         "bounded child interpreter. Requires explicit approval."),
+                         "bounded child interpreter. Subject to the permission gate."),
             input_schema={
                 "type": "object",
                 "properties": {

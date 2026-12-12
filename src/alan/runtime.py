@@ -4,8 +4,7 @@ One function builds the whole system from a :class:`~alan.config.Settings`, in
 dependency order, and hands back a handle that owns every resource:
 
     settings -> event bus -> permission gate -> memory -> execution
-             -> tools -> model router -> agents -> orchestrator
-             -> approval queue -> scheduler
+             -> tools -> model router -> agents -> orchestrator -> scheduler
 
 Everything that needs the system (CLI, assistant, tests, demos) builds it here,
 so there is exactly one place where Alan's wiring is decided and no module has
@@ -36,7 +35,7 @@ from .ecc import EccCatalog, EccDevTools, SkillTools, find_ecc_root
 from .interfaces.capabilities import BrowserProvider
 from .interfaces.memory import MemoryProvider
 from .interfaces.model import as_model_provider
-from .interfaces.types import PermissionRequest, RiskLevel, ToolSpec
+from .interfaces.types import RiskLevel, ToolSpec
 from .knowledge import KnowledgeStore, NullEmbedder, build_embedder
 from .llm import _construct, _to_categories, known_providers
 from .llm.base import ProviderError
@@ -54,9 +53,7 @@ from .models.model_knowledge import ModelKnowledge
 from .core.model_intent_resolver import ModelIntentResolver
 from .models.performance_learner import PerformanceLearner
 from .permissions.gate import PermissionGate, Policy, default_gate
-from .permissions.queue import ApprovalQueue
 from .permissions.rules import parse_rules
-from .telegram import TelegramBridge
 from .tools.browser import SidecarBrowser
 from .tools.coding import LocalCoding
 from .tools.cua import CUATools
@@ -123,13 +120,8 @@ class AlanRuntime:
     #: The embedder the knowledge tools use, so one-shot commands search and
     #: ingest through exactly the same vectors as a chat run.
     knowledge_embedder: Any = None
-    #: Unattended permission requests, waiting for a human decision.
-    approvals: ApprovalQueue | None = None
     #: Background task loop. ``None`` when ``[scheduler] enabled = false``.
     scheduler: Scheduler | None = None
-    #: Long-poll approval bridge to the operator's phone. Built when
-    #: ``[telegram]`` is configured; started only by a chat session.
-    telegram: TelegramBridge | None = None
     memory_note: str = ""
     model_note: str = ""
     browser_note: str = ""
@@ -259,27 +251,9 @@ class AlanRuntime:
                 if self.knowledge is not None
                 else {"enabled": False, "note": self.knowledge_note or "disabled"}
             ),
-            "telegram": (
-                {
-                    "enabled": True,
-                    "running": self.telegram.started,
-                    "note": self.telegram.status()["note"],
-                    "chat_id": self.telegram.chat_id,
-                }
-                if self.telegram
-                else {
-                    "enabled": False,
-                    "running": False,
-                    "note": "not configured (set bot_token and chat_id in settings.toml)",
-                    "chat_id": "",
-                }
-            ),
             "agents": self.orchestrator.available(),
             "risk_ceiling": str(self.gate.ceiling),
             "scheduler": self.scheduler_state(),
-            "pending_approvals": (
-                len(self.approvals.pending()) if self.approvals else 0
-            ),
             "events": len(self.bus.history()),
             "trace_file": str(self.trace_path) if self.trace_path else None,
             "ami": self._ami_status(),
@@ -434,7 +408,6 @@ class AlanRuntime:
             "enabled": True,
             "running": self.scheduler.running,
             "tasks": len(tasks),
-            "waiting": len(self.scheduler.waiting()),
             "due": len(self.scheduler.due_soon()),
             "note": self.scheduler.store.load_error,
         }
@@ -449,23 +422,8 @@ class AlanRuntime:
         if self.scheduler is not None:
             self.scheduler.stop()
 
-    def start_telegram(self) -> bool:
-        """Start the phone bridge if configured. Idempotent; False if none.
-
-        Like the scheduler, the long-poll thread is owned by a chat session and
-        is never started by a build or a one-shot command.
-        """
-        if self.telegram is None:
-            return False
-        return self.telegram.start()
-
-    def stop_telegram(self) -> None:
-        if self.telegram is not None:
-            self.telegram.stop()
-
     def activity_text(self, *, include_history: bool = False) -> str:
-        """The ``/activity`` view: tasks, approvals awaiting a decision, and
-        what recently completed."""
+        """The ``/activity`` view: scheduled tasks and what recently completed."""
         lines: list[str] = []
 
         lines.append("-- scheduled tasks --")
@@ -473,14 +431,6 @@ class AlanRuntime:
             lines.append("scheduler disabled ([scheduler] enabled = false)")
         else:
             lines.extend(self.scheduler.activity_lines())
-
-        pending = self.approvals.pending() if self.approvals else []
-        lines.append("-- awaiting approval --")
-        if not pending:
-            lines.append("nothing waiting")
-        else:
-            lines.extend(a.summary() for a in pending)
-            lines.append("decide with: /approve <id> or /reject <id>")
 
         if include_history and self.scheduler is not None:
             recent: list[str] = []
@@ -497,50 +447,7 @@ class AlanRuntime:
                     break
             lines.append("-- recent runs --")
             lines.extend(recent or ["none yet"])
-
-        waiting = self.scheduler.waiting() if self.scheduler else []
-        if waiting:
-            lines.append(
-                f"note: {len(waiting)} task(s) stopped at a permission gate and "
-                "will not continue until approved."
-            )
         return "\n".join(lines)
-
-    def decide_approval(self, approval_id: str, approve: bool) -> str:
-        """Approve/reject by id (or a unique suffix). Returns a reply string."""
-        if self.approvals is None:
-            return "approvals are unavailable"
-        approval = self.approvals.get(approval_id)
-        if approval is None:
-            # Accept a unique trailing fragment -- ids are shown truncated in
-            # activity output, and demanding a copy-paste of tsk_/apr_ ids
-            # defeats the purpose of a quick phone reply.
-            matches = [
-                a for a in self.approvals.pending()
-                if a.id.endswith(approval_id)
-            ]
-            if len(matches) == 1:
-                approval = matches[0]
-            elif len(matches) > 1:
-                return f"{approval_id} is ambiguous: " + ", ".join(
-                    a.id for a in matches
-                )
-        if approval is None:
-            return f"no pending approval {approval_id!r} (see /activity)"
-        decided = self.approvals.decide(approval.id, approve)
-        if decided is None:
-            return f"{approval.id} was already decided"
-        verb = "approved" if approve else "rejected"
-        if approve:
-            return (
-                f"{verb} {approval.id} ({approval.capability}); "
-                f"task {approval.task_id or '-'} will run again."
-            )
-        return (
-            f"{verb} {approval.id} ({approval.capability}); "
-            f"task {approval.task_id or '-'} paused -- /schedule resume "
-            f"{approval.task_id} to restart it."
-        )
 
     def close(self) -> None:
         # The scheduler first: no new work may start while tools are being
@@ -583,7 +490,6 @@ def build_gate(settings: Settings) -> PermissionGate:
                         RiskLevel.MEDIUM_RISK),
         rules,
     )
-    gate.auto_confirm = settings.permissions.auto_confirm
     for capability in settings.permissions.deny:
         gate.set_policy(Policy(capability=capability, allow=False,
                                reason="denied in settings.toml"))
@@ -687,53 +593,6 @@ _START_COMMAND = {
 }
 
 
-def _route_confirmer(
-    user_confirmer: Callable[[PermissionRequest], bool] | None,
-    approvals: ApprovalQueue,
-    auto_confirm: bool = False,
-) -> Callable[[PermissionRequest], bool]:
-    """One approval channel that serves both interactive and scheduled runs.
-
-    The orchestrator has a single confirmer slot, but the two kinds of session
-    need different behaviour:
-
-    * ``sched-<task id>`` sessions have no one at a console, so a question
-      becomes an :class:`Approval` the user answers later from ``/activity``
-      (or Telegram, once the bridge lands). The queue returns False now and
-      remembers an approval for the task's next run.
-    * every other session goes to the interactive confirmer, or fails closed
-      when there is none -- exactly the behaviour of passing ``None``, so
-      scripts and tests are unaffected.
-
-    ``auto_confirm`` is the operator's opt-out of being asked at all. The gate
-    already auto-allows tool capabilities in that mode; this covers the
-    confirmations that do not go through the gate (paid inference and queued
-    scheduled-task approvals).
-    """
-    if auto_confirm:
-        def auto_route(request: PermissionRequest) -> bool:
-            # Tool confirmations never reach this channel: the gate has already
-            # auto-allowed them. These are the two questions that bypass it.
-            if request.capability == "paid_inference":
-                return True
-            if (request.session_id or "").startswith("sched-"):
-                return True
-            # Keep every other caller fail-closed, as it is with the gate off.
-            return False
-
-        return auto_route
-
-    def route(request: PermissionRequest) -> bool:
-        session = request.session_id or ""
-        if session.startswith("sched-"):
-            return approvals.confirmer(request, task_id=session[len("sched-"):])
-        if user_confirmer is not None:
-            return user_confirmer(request)
-        return False
-
-    return route
-
-
 def _build_ami_components(settings: Settings, previous_selection: Any = None) -> dict[str, Any]:
     """Rebuild every AMI projection from the same live configuration snapshot.
 
@@ -819,18 +678,8 @@ def build_runtime(
     attach_trace: bool = False,
     trace_name: str = "events.jsonl",
     register_tools: bool = True,
-    confirmer: Callable[[PermissionRequest], bool] | None = None,
 ) -> AlanRuntime:
     """Assemble Alan. Never raises for a missing optional dependency.
-
-    ``confirmer`` is the approval channel for capabilities that need a human to
-    agree. Pass one only from a surface that can actually put the question to
-    someone -- the interactive CLI. Left as ``None``, which is the default and
-    the right answer for scripts, tests and anything unattended, a capability
-    that needs approval fails closed instead of running unasked. Scheduled
-    sessions are the exception: they route to the approval queue so an
-    unattended run stops at the gate and waits for a decision instead of
-    silently failing or silently proceeding.
 
     The scheduler is *built* here (so ``/activity`` and ``alan schedule`` work
     in one-shot commands) but never *started* here -- ``build_runtime`` must
@@ -855,11 +704,22 @@ def build_runtime(
         trace_path = trace.path
 
     gate = build_gate(settings)
-    approvals = ApprovalQueue(bus=bus)
     router, model_note = build_router(settings)
     # Let routed models emit their own model.* events on the shared bus.
     for provider in router.providers:
         provider._bus = bus  # type: ignore[attr-defined]
+
+    # Response cache (layer 7). Built only when the operator switched it on;
+    # the orchestrator decides per turn whether a turn is clean enough to cache.
+    response_cache = None
+    if settings.cache.enabled:
+        from .core.semantic_cache import ResponseCache
+
+        response_cache = ResponseCache(
+            ttl_seconds=settings.cache.ttl_seconds,
+            max_entries=settings.cache.max_entries,
+            min_similarity=settings.cache.min_similarity,
+        )
 
     # Alan Model Intelligence components. They are built from the same live
     # settings snapshot as the router, so explicit capability declarations are
@@ -1159,9 +1019,6 @@ def build_runtime(
             auto_recall=settings.memory.auto_recall,
             auto_remember=settings.memory.auto_remember,
             local_only=settings.permissions.local_only,
-            confirmer=_route_confirmer(
-                confirmer, approvals, settings.permissions.auto_confirm
-            ),
             # The one wiring with an operator behind it, so this is where
             # remembering failures switches on: a hand-built orchestrator keeps
             # the default (off) and writes nothing to shared state.
@@ -1169,6 +1026,7 @@ def build_runtime(
             user_id=settings.memory.dataset,
         ),
         agents=standard_agents(coding),
+        cache=response_cache,
     )
 
     # What Alan *does* becomes memory, from the same bus everything else
@@ -1183,8 +1041,8 @@ def build_runtime(
         unsubscribers.append(observer.attach(bus))
         closeables.append(observer)
 
-    # The approval queue decides, the scheduler reacts: approving re-queues the
-    # waiting task, rejecting pauses it (see Scheduler.on_approval_decided).
+    # The scheduler runs each due task through the ordinary orchestrator and
+    # permission gate, like any other request.
     scheduler: Scheduler | None = None
     if settings.scheduler.enabled:
         store = ScheduleStore(DATA_DIR / "state" / "schedule.json")
@@ -1195,11 +1053,9 @@ def build_runtime(
             store,
             runner,
             bus=bus,
-            approvals=approvals,
             tick_seconds=settings.scheduler.tick_seconds,
             task_timeout=settings.scheduler.task_timeout,
         )
-        approvals.set_on_decide(scheduler.on_approval_decided)
         if register_tools:
             registry.register_provider(ScheduleTools(scheduler))
 
@@ -1229,7 +1085,6 @@ def build_runtime(
         phone=phone_tools,
         phone_control=phone_control,
         phone_autonomy=phone_autonomy,
-        approvals=approvals,
         scheduler=scheduler,
         memory_note=memory_note,
         model_note=model_note,
@@ -1252,28 +1107,6 @@ def build_runtime(
 
     # Store one consistent AMI snapshot for desktop UI, router and tools.
     _attach_ami_components(runtime, ami_components)
-
-    # The Telegram bridge is built (subscribing to the bus) but never started
-    # here: start_telegram belongs to chat, exactly like the scheduler. It is
-    # wired after the runtime exists so its `decide` can be the same call the
-    # chat loop's /approve makes -- one decision path for both surfaces.
-    if (
-        settings.telegram.enabled
-        and settings.telegram.bot_token
-        and settings.telegram.chat_id
-    ):
-        bridge = TelegramBridge(
-            settings.telegram.bot_token,
-            settings.telegram.chat_id,
-            decide=runtime.decide_approval,
-            activity=lambda: runtime.activity_text(include_history=True),
-            bus=bus,
-            long_poll=settings.telegram.long_poll,
-            retry_seconds=settings.telegram.retry_seconds,
-            notify_tasks=settings.telegram.notify_tasks,
-        )
-        runtime.telegram = bridge
-        runtime._closeables.append(bridge)
     return runtime
 
 

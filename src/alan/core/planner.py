@@ -67,7 +67,9 @@ class Plan:
         return {
             "goal": self.goal,
             "intent": self.intent,
-            "category": self.category.value,
+            # Failure paths fabricate a Plan with category=None purely to carry
+            # the error; serialising it must not raise.
+            "category": self.category.value if self.category is not None else None,
             "complexity": self.complexity,
             "needs_memory": self.needs_memory,
             "rationale": self.rationale,

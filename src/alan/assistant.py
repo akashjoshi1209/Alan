@@ -36,7 +36,7 @@ from .core.orchestrator import (
     _MEMORY_ACTIONS_HANDLED_INLINE,
 )
 from .interfaces.model import as_model_provider
-from .interfaces.types import MemoryItem, PermissionRequest
+from .interfaces.types import MemoryItem
 from .llm import Message, Provider, build_provider
 from .memory.providers import build_memory_provider
 from .runtime import AlanRuntime, build_runtime
@@ -93,22 +93,10 @@ class Alan:
         *,
         runtime: AlanRuntime | None = None,
         session_id: str | None = None,
-        confirmer: Callable[[PermissionRequest], bool] | None = None,
         attach_trace: bool = False,
         trace_name: str = "events.jsonl",
     ) -> None:
-        """``confirmer`` is how a person approves a capability needing approval.
-
-        Only a surface that can genuinely put the question to someone should pass
-        one -- the interactive CLI does, scripts and tests do not. With none, such
-        a capability fails closed and says which setting would change that, which
-        is the safe direction: an unattended run must not stop to ask, and must
-        not proceed unasked either.
-
-        Ignored when ``runtime`` is supplied, since that runtime's orchestrator is
-        already configured.
-
-        ``attach_trace`` enables persistent JSONL event tracing (desktop
+        """``attach_trace`` enables persistent JSONL event tracing (desktop
         sessions use ``attach_trace=True`` with ``trace_name="desktop-events.jsonl"``).
         """
         self.settings = settings or load_settings()
@@ -117,7 +105,6 @@ class Alan:
         if runtime is None:
             runtime = build_runtime(
                 self.settings,
-                confirmer=confirmer,
                 attach_trace=attach_trace,
                 trace_name=trace_name,
             )
@@ -401,8 +388,8 @@ class Alan:
             return router.providers[0].describe()
 
     # -- always-on operation ---------------------------------------------
-    # Thin passthroughs: the behaviour lives on the runtime (approval queue,
-    # scheduler), and Alan keeps a single surface for the chat loop to talk to.
+    # Thin passthroughs: the behaviour lives on the runtime (scheduler), and
+    # Alan keeps a single surface for the chat loop to talk to.
     @property
     def scheduler(self):  # pragma: no cover - convenience alias
         return self.runtime.scheduler
@@ -416,23 +403,8 @@ class Alan:
     def stop_scheduler(self) -> None:
         self.runtime.stop_scheduler()
 
-    def start_telegram(self) -> bool:
-        """Start the phone approval bridge if ``[telegram]`` is configured.
-        Also chat-owned, for the same reason as the scheduler."""
-        return self.runtime.start_telegram()
-
-    def stop_telegram(self) -> None:
-        self.runtime.stop_telegram()
-
-    @property
-    def telegram(self):  # pragma: no cover - convenience alias
-        return self.runtime.telegram
-
     def activity(self, *, include_history: bool = False) -> str:
         return self.runtime.activity_text(include_history=include_history)
-
-    def decide(self, approval_id: str, approve: bool) -> str:
-        return self.runtime.decide_approval(approval_id, approve)
 
     # -- memory ---------------------------------------------------------
     def _store_memory_ctx(

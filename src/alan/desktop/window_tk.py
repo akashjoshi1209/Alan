@@ -7,7 +7,6 @@ from tkinter import messagebox
 
 from alan.assistant import Alan
 from alan.interfaces.types import MemoryItem, MemoryLevel, MemoryType
-from .confirmer_tk import MarshalConfirmer
 from .terminal_tk import TerminalWidget
 
 
@@ -147,14 +146,10 @@ class AlanDesktopWindow:
         
         self.init_alan()
         
-        # Start scheduler and telegram
+        # Start the scheduler
         if self.alan:
             try:
                 self.alan.start_scheduler()
-            except:
-                pass
-            try:
-                self.alan.start_telegram()
             except:
                 pass
         
@@ -162,10 +157,7 @@ class AlanDesktopWindow:
     
     def init_alan(self):
         try:
-            # Chat runs in a plain threading.Thread, so the Tk confirmer is
-            # marshalled onto the root loop's thread (see MarshalConfirmer).
-            confirmer = MarshalConfirmer(self.root)
-            self.alan = Alan(confirmer=confirmer.confirm)
+            self.alan = Alan()
             self.status_label.config(text="● Connected", fg="#3fb950")
             self.print_welcome()
         except Exception as e:
@@ -335,10 +327,7 @@ class AlanDesktopWindow:
   /forget              Clear this session's memory
 
   Always-on
-  /activity            Tasks, approvals, recent runs
-  /approve ID          Decide a pending approval
-  /reject ID           Decide a pending approval
-  /telegram            Phone bridge state
+  /activity            Tasks and recent runs
   /schedule            List scheduled tasks
   /schedule add TEXT   Schedule a task
   /schedule cancel ID  Cancel task
@@ -387,7 +376,6 @@ class AlanDesktopWindow:
         if self.alan:
             try:
                 self.alan.stop_scheduler()
-                self.alan.stop_telegram()
             except:
                 pass
         self.root.destroy()

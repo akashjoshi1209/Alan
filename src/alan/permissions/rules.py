@@ -1,15 +1,17 @@
-"""Action rules: allow / ask / block, per capability (Dots-style custom rules).
+"""Action rules: allow / block, per capability (Dots-style custom rules).
 
 The permission gate decides by *risk tier*; rules let the operator decide by
 *action class*, which is what people actually think in: "reads are always fine",
-"never send anything without asking me", "this machine may run shell commands".
+"never send anything out", "this machine may run shell commands".
 
-Three effects, matched in list order with the **last matching rule winning**, so
+Two effects, matched in list order with the **last matching rule winning**, so
 a broad rule can be followed by a narrow exception:
 
-    allow   run without asking (still subject to the risk ceiling and deny list)
-    ask     always ask, even for a capability whose policy would not
+    allow   run (still subject to the risk ceiling and deny list); the default
     block   refuse outright, even for a capability whose policy would allow it
+
+There is no "ask": Alan never stops an approved action to prompt for approval.
+Rules can only refuse; they never create a prompt.
 
 What rules can never do, deliberately:
 
@@ -17,7 +19,7 @@ What rules can never do, deliberately:
 * push a request above the operator's ceiling -- ``allow`` on ``shell.*`` does
   not make ``PRIVILEGED`` reachable when the ceiling is ``MEDIUM_RISK``;
 * be written by an agent. Rules come from ``settings.toml`` and from nowhere
-  else; an approval given in chat is one-shot and says how to make it permanent.
+  else.
 
 Pattern syntax matches the gate's own convention:
 
@@ -35,7 +37,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Iterable, Sequence
 
-EFFECTS = ("allow", "ask", "block")
+EFFECTS = ("allow", "block")
 
 
 @dataclass(frozen=True)

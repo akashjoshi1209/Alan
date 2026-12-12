@@ -30,7 +30,6 @@ from .config import (
     load_settings,
 )
 from .core.scheduler import parse_when
-from .interfaces.types import PermissionRequest
 from .llm import ProviderError, known_providers
 from .sidecars import ensure_detached
 from .memory.access import (
@@ -141,10 +140,6 @@ def _capability_line(settings) -> str:
         ("voice", getattr(settings.voice, "enabled", False)),
         ("ecc", getattr(settings.ecc, "enabled", False)),
         ("scheduler", getattr(settings.scheduler, "enabled", False)),
-        (
-            "telegram",
-            bool(getattr(getattr(settings, "telegram", None), "bot_token", "")),
-        ),
     ]
     return "  ".join(
         f"{name} {theme.mark('ok' if enabled else 'off')}" for name, enabled in flags
@@ -181,9 +176,7 @@ _HELP_SECTIONS = [
         ("/forget", "clear this session's memory"),
     ]),
     ("always-on", [
-        ("/activity", "tasks, approvals, recent runs"),
-        ("/approve ID, /reject ID", "decide a pending approval"),
-        ("/telegram", "phone bridge state"),
+        ("/activity", "tasks and recent runs"),
         ("/phone status|pause|kill|resume", "control phone autonomy"),
         ("/schedule", "list scheduled tasks"),
         ("/schedule add TEXT", "schedule a task (say when it should run)"),
@@ -759,43 +752,6 @@ def _everything(provider, context: MemoryAccessContext | None = None) -> list:
     return items
 
 
-def _confirm_on_console(request: PermissionRequest) -> bool:
-    """Ask the operator, on the terminal, whether a capability may run.
-
-    This is the only place in Alan where a destructive or outbound action is
-    approved by a person, and it is deliberately the *only* place: the gate
-    refuses anything it cannot confirm, and this is the one surface that can.
-
-    Anything ambiguous is a no. Ctrl-C, a closed stdin, a non-interactive pipe
-    and a bare Enter all decline, because a capability that acts without a clear
-    yes has not been approved -- it has merely not been stopped. The prompt names
-    the capability and its risk rather than the tool, because the capability is
-    what the operator actually granted access to.
-    """
-    try:
-        console.print()
-        console.print(
-            f"[bold yellow]Approval needed:[/bold yellow] {request.capability} "
-            f"(risk={request.risk})",
-            style="yellow",
-        )
-        if request.reason:
-            console.print(f"  {request.reason}", style="dim")
-        if request.arguments:
-            shown = ", ".join(
-                f"{key}={value!r}" for key, value in sorted(request.arguments.items())
-            )
-            console.print(f"  arguments: {shown}", style="dim")
-        answer = typer.prompt("Allow this?", default="n", show_default=True)
-    except (KeyboardInterrupt, EOFError, typer.Abort):
-        # A withdrawn hand is a refusal. Aborting the tool call without letting
-        # it run is the whole point of asking.
-        return False
-    except Exception:  # noqa: BLE001 - a prompt that cannot be shown cannot approve
-        return False
-    return str(answer).strip().lower() in {"y", "yes"}
-
-
 def _speak(reply: str, *, announce: bool = False) -> None:
     """Speak a finished reply, if the operator asked for speech.
 
@@ -826,7 +782,7 @@ def _one_shot(text: str, use_stream: bool) -> None:
     # to JSON until it answers, and doctor names which one is in use.
     ensure_detached()
     try:
-        alan = Alan(confirmer=_confirm_on_console)
+        alan = Alan()
     except ProviderError as exc:
         console.print(f"[red]{exc}[/red]")
         raise typer.Exit(code=1)
@@ -971,7 +927,7 @@ def chat(
     # so a cold cognee warms up in parallel with startup, never in front of it.
     ensure_detached()
     try:
-        alan = Alan(confirmer=_confirm_on_console)
+        alan = Alan()
     except ProviderError as exc:
         console.print(f"[red]{exc}[/red]")
         raise typer.Exit(code=1)
@@ -992,11 +948,6 @@ def chat(
     # that is long-lived enough for it to mean anything.
     if alan.start_scheduler():
         console.print("[dim]scheduler running (see /activity)[/dim]")
-
-    # ... and the phone bridge, when the operator configured one. Both loops
-    # belong to chat; one-shot commands never spawn either.
-    if alan.start_telegram():
-        console.print("[dim]telegram bridge running (approvals on your phone)[/dim]")
 
     # Background task lines are collected between turns and printed at the safe
     # moment -- after a reply, before the next prompt -- never mid-prompt.
@@ -1138,29 +1089,7 @@ def chat(
                 console.print("[red]session not found[/red]")
             continue
 
-        # -- always-on: scheduler and approvals -------------------------
-        if user.startswith(("/approve ", "/reject ")):
-            approve = user.startswith("/approve")
-            target = user[len("/approve ") if approve else len("/reject ") :].strip()
-            if not target:
-                console.print(f"[yellow]usage: {user.split()[0]} <approval id>[/yellow]")
-            else:
-                console.print(alan.decide(target, approve))
-            continue
-        if user == "/telegram":
-            if alan.telegram is None:
-                console.print(
-                    "[yellow]telegram bridge not configured "
-                    "(set bot_token and chat_id in settings.toml)[/yellow]"
-                )
-            else:
-                state = alan.telegram.status()
-                console.print(
-                    f"[dim]telegram bridge: chat {state['chat_id']} "
-                    f"({('running' if state['running'] else 'stopped')}"
-                    f"{('/' + state['note']) if state['note'] else ''})[/dim]"
-                )
-            continue
+        # -- always-on: scheduler ---------------------------------------
         if user == "/phone" or user.startswith("/phone "):
             parts = user.split()
             action = parts[1].lower() if len(parts) > 1 else "status"
@@ -1245,7 +1174,6 @@ def chat(
 
     reader.save()
     alan.stop_scheduler()
-    alan.stop_telegram()
     feed.close()
     pending = alan.pending_memories()
     if pending:
@@ -1490,7 +1418,6 @@ def _doctor_rows(status: dict) -> list:
     voice = status["voice"]
     speech = status["speech"]
     knowledge = status["knowledge"]
-    telegram = status["telegram"]
     models_ready = any(model["available"] for model in status["models"])
     scheduler = status["scheduler"]
     if scheduler["enabled"]:
@@ -1504,7 +1431,6 @@ def _doctor_rows(status: dict) -> list:
         )
         sched_note = (
             f"{scheduler.get('tasks', 0)} task(s), "
-            f"{scheduler.get('waiting', 0)} waiting, "
             f"{scheduler.get('due', 0)} due"
         )
         if scheduler.get("note"):
@@ -1512,7 +1438,6 @@ def _doctor_rows(status: dict) -> list:
     else:
         sched_state = "off"
         sched_note = scheduler.get("note") or "disabled in settings"
-    pending = status["pending_approvals"]
     return [
         ("models", "ok" if models_ready else "err", status["model_note"]),
         (
@@ -1565,27 +1490,7 @@ def _doctor_rows(status: dict) -> list:
             ),
             speech["note"],
         ),
-        (
-            "telegram",
-            (
-                "off"
-                if not telegram["enabled"]
-                else "ok"
-                if telegram["running"]
-                else "warn"
-            ),
-            (
-                f"chat {telegram['chat_id']} - {telegram['note']}"
-                if telegram["enabled"]
-                else telegram["note"]
-            ),
-        ),
         ("scheduler", sched_state, sched_note),
-        (
-            "approvals",
-            "warn" if pending else "info",
-            f"{pending} waiting on you" if pending else "nothing waiting",
-        ),
         ("tools", "info", f"{len(status['tools'])} registered"),
         ("agents", "info", ", ".join(status["agents"])),
         ("ceiling", "info", status["risk_ceiling"]),
@@ -2155,7 +2060,7 @@ def activity(
         False, "--history", help="Include summaries of recent runs."
     ),
 ) -> None:
-    """Show scheduled tasks, approvals awaiting a decision and recent runs."""
+    """Show scheduled tasks and recent runs."""
     runtime = _runtime()
     try:
         console.print(runtime.activity_text(include_history=history))
@@ -2260,30 +2165,18 @@ def schedule(
         runtime.close()
 
 
-def _start_always_on(alan: Alan) -> tuple[bool, bool]:
-    """Start the scheduler and the phone bridge; report which are now on.
-
-    Kept separate from the blocking loop so tests can assert the start/stop
-    contract without owning a terminal.
-    """
-    return alan.start_scheduler(), alan.start_telegram()
-
-
 @app.command()
 def serve(
     seconds: float = typer.Option(
         0, "--seconds", help="Exit after this many seconds (default: until Ctrl+C)."
     ),
 ) -> None:
-    """Headless always-on: run the scheduler and (if configured) the Telegram
-    approval bridge with no chat surface.
+    """Headless always-on: run the scheduler with no chat surface.
 
     This is the keep-working-while-the-terminal-is-closed mode. It is explicit,
-    never implied: background loops still launch only from `alan chat` or this
-    command. Approval safety is unchanged -- a task stopped at the permission
-    gate waits in the queue until somebody decides from the phone bridge
-    (ADR-011), chat, or /activity. Nothing proceeds unasked, and nothing runs
-    unless you asked for this command.
+    never implied: the background loop still launches only from `alan chat` or
+    this command. Each due task runs through the ordinary permission gate, and
+    nothing runs unless you asked for this command.
     """
     alan = None
     try:
@@ -2292,21 +2185,16 @@ def serve(
         console.print(f"[red]{exc}[/red]")
         raise typer.Exit(code=1)
 
-    scheduler_on, telegram_on = _start_always_on(alan)
-    if not scheduler_on and not telegram_on:
+    scheduler_on = alan.start_scheduler()
+    if not scheduler_on:
         console.print(
-            "[yellow]nothing to serve[/yellow] -- enable [scheduler] and/or "
-            "add a [telegram] token + chat_id in config/settings.toml"
+            "[yellow]nothing to serve[/yellow] -- enable [scheduler] "
+            "in config/settings.toml"
         )
         alan.close()
         raise typer.Exit(code=1)
 
-    on = ", ".join(
-        name
-        for name, is_on in (("scheduler", scheduler_on), ("telegram bridge", telegram_on))
-        if is_on
-    )
-    console.print(f"[green]alan serving[/green] ({on}) -- Ctrl+C to stop")
+    console.print("[green]alan serving[/green] (scheduler) -- Ctrl+C to stop")
     try:
         if seconds > 0:
             # Sleep in capped chunks so a long `--seconds` still notices
@@ -2323,7 +2211,6 @@ def serve(
         console.print("\n[dim]stopped[/dim]")
     finally:
         alan.stop_scheduler()
-        alan.stop_telegram()
         alan.close()
 
 
@@ -2339,8 +2226,6 @@ def _task_detail(task: Any) -> str:
         f"next run:   {task.next_run_at}",
         f"created:    {task.created_at} by {task.created_by}",
     ]
-    if task.blocked_by:
-        lines.append(f"waiting on: approval {task.blocked_by}")
     for run in task.runs:
         mark = "ok" if run.get("ok") else "FAILED"
         lines.append(

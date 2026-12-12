@@ -47,15 +47,18 @@ _COMMAND_VERBS = (
 # Explicit command phrases (longest match wins).
 _COMMAND_PATTERNS = [
     # (pattern, action, scope, mode)
+    # Specific phrases first: the generic "use ..." selector below would
+    # otherwise swallow "use automatic model selection" and try to resolve it
+    # as a model name.
+    (r"^(?:use\s+automatic\s+model\s+selection|clear\s+model\s+selection)$", "clear_selection", "automatic", None),
     (r"^(?:use)\s+(.+)$", "select_model", "temporary", None),
     (r"^(?:switch to)\s+(.+)$", "select_model", "session", None),
     (r"^(?:make\s+(.+?)\s+my\s+default)$", "set_default", "persistent", None),
-    (r"^(?:use\s+automatic\s+model\s+selection|clear\s+model\s+selection)$", "clear_selection", "automatic", None),
     (r"^(?:clear\s+temporary\s+selection)$", "clear_temporary", "temporary", None),
     (r"^(?:clear\s+session\s+selection)$", "clear_session", "session", None),
     (r"^(?:clear\s+persistent\s+default)$", "clear_persistent", "persistent", None),
-    (r"^(?:local\ only)$", "set_constraint", None, "local_only"),
-    (r"^(?:cloud\ only)$", "set_constraint", None, "cloud_only"),
+    (r"^(local\ only)$", "set_constraint", None, "local_only"),
+    (r"^(cloud\ only)$", "set_constraint", None, "cloud_only"),
     (r"^(?:show\s+models|model\s+list)$", "list_models", None, None),
     (r"^(?:model\s+details)\s+(.+)$", "model_details", None, None),
     (r"^(?:refresh\s+models)$", "refresh_models", None, None),
@@ -160,7 +163,11 @@ class ModelIntentResolver:
             )
 
         if action == "set_constraint":
-            constraint_type = groups[0] if groups else None
+            # The pattern captures the phrase itself ("local only"); normalise
+            # it back to the identifier used everywhere else.
+            constraint_type = (
+                groups[0].strip().lower().replace(" ", "_") if groups else None
+            )
             if constraint_type == "local_only":
                 return ModelIntent(
                     action="set_constraint",

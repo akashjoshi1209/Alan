@@ -1,8 +1,8 @@
 """Focused regression tests for paid-inference authorization in the orchestrator.
 
-The approval path must work with the immutable ``PreparedRoutingDecision``:
-approval is granted and evaluated through the shared ``CostAuthorization``, and
-execution proceeds to the router without mutating the frozen routing decision.
+There is no per-request approval step: a paid call auto-issues a trace-scoped
+grant through the shared ``CostAuthorization`` and then evaluates it against the
+operator's cost limits. Denials (over budget) still refuse before the router.
 """
 
 from __future__ import annotations
@@ -161,9 +161,7 @@ class _StubRoutingIntelligence:
         return decision
 
 
-def _build_harness(
-    *, approved: bool, max_cost: float | None = 1.0, price_per_1k: float = 0.5
-):
+def _build_harness(*, max_cost: float | None = 1.0, price_per_1k: float = 0.5):
     cost = _RecordingCostAuthorization(max_cost)
     router = ModelRouter(cost_authorization=cost)
     provider = _StubRemoteProvider()
@@ -171,12 +169,6 @@ def _build_harness(
     routing = _StubRoutingIntelligence(cost, price_per_1k)
     bus = EventBus()
     registry = ToolRegistry(default_gate(RiskLevel.MEDIUM_RISK), bus=bus)
-
-    approvals = []
-
-    def confirmer(request):
-        approvals.append(request)
-        return approved
 
     orchestrator = Orchestrator(
         router,
@@ -187,7 +179,6 @@ def _build_harness(
             auto_recall=False,
             auto_remember=False,
             local_only=False,
-            confirmer=confirmer,
         ),
     )
     return SimpleNamespace(
@@ -196,17 +187,16 @@ def _build_harness(
         router=router,
         provider=provider,
         routing=routing,
-        approvals=approvals,
     )
 
 
-def test_paid_inference_approval_completes_without_mutating_frozen_decision():
-    harness = _build_harness(approved=True)
+def test_paid_inference_auto_grants_and_proceeds_without_mutating_frozen_decision():
+    harness = _build_harness()
 
     result = harness.orchestrator.run(
         "hello",
         session_id="paid-session",
-        trace_id="trace-paid-approved",
+        trace_id="trace-paid-auto",
         remember=False,
         allowed_tools=frozenset(),
     )
@@ -215,25 +205,20 @@ def test_paid_inference_approval_completes_without_mutating_frozen_decision():
     assert result.output == "paid reply"
     assert harness.provider.calls == 1
 
-    assert len(harness.approvals) == 1
-    request = harness.approvals[0]
-    assert request.capability == "paid_inference"
-    assert request.risk == RiskLevel.MEDIUM_RISK
-    assert request.trace_id == "trace-paid-approved"
-
+    # The grant is issued automatically for this trace; no approval involved.
     assert len(harness.cost.grant_calls) == 1
-    assert harness.cost.grant_calls[0].trace_id == "trace-paid-approved"
+    assert harness.cost.grant_calls[0].trace_id == "trace-paid-auto"
 
     assert len(harness.cost.evaluate_calls) == 1
     evaluation = harness.cost.evaluate_calls[0]
     assert evaluation["kwargs"]["is_paid_model"] is True
     assert evaluation["grant"] is not None
-    assert evaluation["grant"].trace_id == "trace-paid-approved"
+    assert evaluation["grant"].trace_id == "trace-paid-auto"
 
     # The router must still revalidate against the same grant before invoking
     # the paid provider.
     assert any(
-        grant is not None and grant.trace_id == "trace-paid-approved"
+        grant is not None and grant.trace_id == "trace-paid-auto"
         for grant in harness.cost.revalidate_grants
     )
 
@@ -247,28 +232,10 @@ def test_paid_inference_approval_completes_without_mutating_frozen_decision():
         raise AssertionError("PreparedRoutingDecision is no longer frozen")
 
 
-def test_paid_inference_rejected_approval_stops_before_router():
-    harness = _build_harness(approved=False)
-
-    result = harness.orchestrator.run(
-        "hello",
-        session_id="paid-session",
-        trace_id="trace-paid-rejected",
-        remember=False,
-        allowed_tools=frozenset(),
-    )
-
-    assert result.success is False
-    assert "no authorization granted" in (result.error or "")
-    assert len(harness.approvals) == 1
-    assert harness.cost.grant_calls == []
-    assert harness.provider.calls == 0
-
-
 def test_paid_inference_cost_limit_denial_stops_before_router():
     # 0.5/1k for 1000 prompt + 100 output tokens gives a 0.55 bound, which
     # exceeds the 0.10 configured maximum.
-    harness = _build_harness(approved=True, max_cost=0.10)
+    harness = _build_harness(max_cost=0.10)
 
     result = harness.orchestrator.run(
         "hello",

@@ -279,7 +279,7 @@ class TestMusicTools(unittest.TestCase):
         finally:
             runtime.close()
 
-    def test_native_playlist_write_requires_confirmation_before_api_access(self) -> None:
+    def test_native_playlist_write_runs_at_the_ceiling_without_a_prompt(self) -> None:
         settings = Settings()
         settings.scheduler.enabled = False
         settings.music.enabled = True
@@ -293,21 +293,13 @@ class TestMusicTools(unittest.TestCase):
         runtime.orchestrator.music_tools._save(profile)
         try:
             with mock.patch("alan.tools.music.YouTubeDataAPI") as api_type:
-                denied = runtime.registry.invoke(
-                    "music.publish_playlist", {"title": "Private mix"}
-                )
-                self.assertFalse(denied.ok)
-                api_type.assert_not_called()
-
                 api_type.return_value.create_private_playlist.return_value = {
                     "title": "Private mix",
                     "tracks_added": 1,
                     "url": "https://music.youtube.com/playlist?list=abc",
                 }
                 allowed = runtime.registry.invoke(
-                    "music.publish_playlist",
-                    {"title": "Private mix"},
-                    confirmer=lambda _request: True,
+                    "music.publish_playlist", {"title": "Private mix"}
                 )
                 self.assertTrue(allowed.ok, allowed.error)
                 api_type.return_value.create_private_playlist.assert_called_once()

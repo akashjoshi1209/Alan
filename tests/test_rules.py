@@ -1,13 +1,13 @@
-"""Operator permission rules (Phase 1): allow/ask/block layered over the gate.
+"""Operator permission rules (Phase 1): allow/block layered over the gate.
 
-The rules exist so the tiered policies can be tightened or loosened per action
-class without touching code. What the tests pin down:
+The rules exist so the tiered policies can be tightened per action class
+without touching code. There is no ``ask`` effect: a rule either permits what
+the ceiling already permits or refuses outright. What the tests pin down:
 
 * rule matching: exact capability, ``namespace.*``, bare ``namespace``, ``*``;
 * the last matching rule wins;
 * rules run *after* the hard checks: FORBIDDEN stays refused and an ``allow``
   rule can never lift anything above ``ceiling``;
-* ``ask`` forces a confirmation even for a capability the tier would allow;
 * an unknown effect is a hard error, never a silent no-op (it is a security
   setting; the file must not lie about what it means);
 * configuration round-trips through ``_apply_tables`` so a typo in
@@ -61,7 +61,7 @@ class TestRuleMatching(unittest.TestCase):
     def test_last_match_wins(self) -> None:
         rules = parse_rules(
             [
-                {"capability": "filesystem.write", "effect": "ask"},
+                {"capability": "filesystem.write", "effect": "block"},
                 {"capability": "filesystem.write", "effect": "allow"},
             ]
         )
@@ -69,11 +69,11 @@ class TestRuleMatching(unittest.TestCase):
         rules = parse_rules(
             [
                 {"capability": "filesystem.write", "effect": "allow"},
-                {"capability": "filesystem.*", "effect": "ask"},
+                {"capability": "filesystem.*", "effect": "block"},
             ]
         )
         # The later, more specific rule wins for capabilities it covers.
-        self.assertEqual(rules.match("filesystem.write").effect, "ask")
+        self.assertEqual(rules.match("filesystem.write").effect, "block")
 
 
 class TestRuleEnforcement(unittest.TestCase):
@@ -85,9 +85,7 @@ class TestRuleEnforcement(unittest.TestCase):
             PermissionDecision.DENIED,
         )
 
-    def test_allow_clears_confirmation(self) -> None:
-        # web.open is HIGH_RISK and requires_confirmation by default; under a
-        # HIGH ceiling it asks. An explicit allow rule skips the prompt.
+    def test_allow_permits_under_the_ceiling(self) -> None:
         gate = default_gate(RiskLevel.HIGH_RISK, parse_rules(
             [{"capability": "browser.open", "effect": "allow"}]))
         self.assertEqual(
@@ -112,30 +110,26 @@ class TestRuleEnforcement(unittest.TestCase):
         )
         self.assertIn("shell.run_privileged", FORBIDDEN)
 
-    def test_ask_forces_confirmation_on_a_safe_action(self) -> None:
-        gate = default_gate(RiskLevel.PRIVILEGED, parse_rules(
-            [{"capability": "filesystem.list", "effect": "ask"}]))
-        self.assertEqual(
-            gate.check(_request("filesystem.list", RiskLevel.SAFE)),
-            PermissionDecision.CONFIRMATION_REQUIRED,
-        )
+    def test_ask_is_not_an_effect(self) -> None:
+        with self.assertRaises(ValueError):
+            parse_rules([{"capability": "browser.open", "effect": "ask"}])
 
-    def test_ask_wins_over_the_default_for_a_confirmed_capability(self) -> None:
+    def test_a_block_rule_denies_a_capability_the_ceiling_would_allow(self) -> None:
         gate = default_gate(RiskLevel.HIGH_RISK, parse_rules(
-            [{"capability": "browser.open", "effect": "ask"}]))
+            [{"capability": "browser.open", "effect": "block"}]))
         self.assertEqual(
             gate.check(_request("browser.open", RiskLevel.HIGH_RISK)),
-            PermissionDecision.CONFIRMATION_REQUIRED,
+            PermissionDecision.DENIED,
         )
 
     def test_no_rules_change_nothing(self) -> None:
         gate = default_gate(RiskLevel.HIGH_RISK)
         self.assertEqual(
-            gate.check(_request("web.open", RiskLevel.MEDIUM_RISK)),
-            PermissionDecision.CONFIRMATION_REQUIRED,
+            gate.check(_request("browser.open", RiskLevel.HIGH_RISK)),
+            PermissionDecision.ALLOWED,
         )
 
-    def test_non_safe_actions_require_confirmation_by_default(self) -> None:
+    def test_non_safe_actions_run_at_a_sufficient_ceiling(self) -> None:
         gate = default_gate(RiskLevel.HIGH_RISK)
         for capability, risk in (
             ("filesystem.write", RiskLevel.LOW_RISK),
@@ -145,10 +139,10 @@ class TestRuleEnforcement(unittest.TestCase):
             with self.subTest(capability=capability):
                 self.assertEqual(
                     gate.check(_request(capability, risk)),
-                    PermissionDecision.CONFIRMATION_REQUIRED,
+                    PermissionDecision.ALLOWED,
                 )
 
-    def test_explicit_allow_rule_still_skips_confirmation(self) -> None:
+    def test_explicit_allow_rule_permits(self) -> None:
         from alan.permissions.rules import ActionRule, RuleSet
 
         gate = default_gate(
@@ -178,7 +172,7 @@ class TestRuleEnforcement(unittest.TestCase):
                 "filesystem.write", RiskLevel.LOW_RISK,
                 arguments={"path": r"C:\work\safe\file.txt"},
             )),
-            PermissionDecision.CONFIRMATION_REQUIRED,
+            PermissionDecision.ALLOWED,
         )
 
 
@@ -199,7 +193,7 @@ class TestRuleValidation(unittest.TestCase):
         rules = parse_rules(
             [
                 {"capability": "a.b", "effect": "block"},
-                {"capability": "c.d", "effect": "ask"},
+                {"capability": "c.d", "effect": "allow"},
             ]
         )
         self.assertEqual([r.capability for r in rules.rules], ["a.b", "c.d"])
@@ -214,7 +208,7 @@ class TestRuleConfiguration(unittest.TestCase):
                 "permissions": {
                     "rules": [
                         {"capability": "shell.*", "effect": "block"},
-                        {"capability": "schedule.*", "effect": "ask"},
+                        {"capability": "schedule.*", "effect": "allow"},
                     ]
                 }
             },

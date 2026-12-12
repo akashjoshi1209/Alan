@@ -858,7 +858,7 @@ class VibecoderTools:
 
         A separate tool rather than a flag on ``vibecoder.delegate``, because the
         Vibecoder can use its own shell and tools, so its prompt is not a security
-        boundary. Treat inspection as arbitrary execution and require approval.
+        boundary. Treat inspection as arbitrary execution under the same gate.
         """
         return ToolSpec(
             name="vibecoder.inspect",
@@ -867,7 +867,7 @@ class VibecoderTools:
                 "actually contains. Vibecoder's own model may invent a description "
                 "of a file it never opened, so a run that made no tool calls is "
                 "reported as having done nothing. Vibecoder can execute tools and "
-                "may modify files; this operation requires approval."
+                "may modify files; this operation runs at medium risk."
             ),
             input_schema=self._schema(),
             output_schema={"type": "object"},

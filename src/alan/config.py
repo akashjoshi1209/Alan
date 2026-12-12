@@ -376,7 +376,6 @@ class PermissionSettings:
     """
 
     ceiling: str = "medium_risk"
-    auto_confirm: bool = False
     #: Keep user facts and memory operations on this machine. True by default,
     #: because what Alan recalls is about the user. Setting it to false lets a
     #: cloud model handle a private request -- an operator decision, made
@@ -389,6 +388,24 @@ class PermissionSettings:
     #: the runtime when it builds the gate. Rules can only come from this file;
     #: nothing in Alan writes them.
     rules: tuple[dict, ...] = ()
+
+
+@dataclass
+class CacheSettings:
+    """The response cache (layer 7): repeated conversation turns, answered once.
+
+    Off by default in code so a hand-built Settings never caches silently; the
+    shipped ``config/settings.toml`` turns it on. Only turns the orchestrator
+    marks as clean are offered to it -- see :mod:`alan.core.semantic_cache`.
+    """
+
+    enabled: bool = False
+    #: How long an answer stays usable. Zero disables expiry (not recommended).
+    ttl_seconds: float = 600.0
+    max_entries: int = 256
+    #: 1.0 means exact-only after normalisation; lower enables a token
+    #: near-match. Clamped to >= 0.8 by the cache itself.
+    min_similarity: float = 0.95
 
 
 @dataclass
@@ -424,34 +441,6 @@ class MusicSettings:
         default_factory=lambda: os.environ.get("ALAN_YOUTUBE_CLIENT_SECRET", "").strip()
     )
     youtube_token_path: str = ""
-
-
-@dataclass
-class TelegramSettings:
-    """Phone bridge to the approval queue (Phase 4).
-
-    Disabled in effect by default: a blank ``bot_token`` builds no bridge at
-    all, starts no thread and never touches the network. When configured, only
-    ``chat_id`` may decide -- anyone else is ignored entirely. The bridge
-    long-polls the Telegram Bot API (Alan dials out), so there is no webhook,
-    no open port and nothing for the local network to expose.
-    """
-
-    enabled: bool = True
-    #: From @BotFather. LEAVE EMPTY to disable the whole bridge.
-    bot_token: str = ""
-    #: The one chat that may decide. A token that leaks to a wrong chat still
-    #: leaks nothing but silence.
-    chat_id: str = ""
-    #: Seconds each ``getUpdates`` call waits for a message (Telegram caps 50).
-    long_poll: float = 20.0
-    #: Pause between polls after a network error.
-    retry_seconds: float = 3.0
-    #: Announce task.started/finished/failed to the operator's chat too, so the
-    #: phone is a place results reach you, not just decisions. A task waiting
-    #: for approval is already announced by the approval line, so it is not
-    #: repeated here.
-    notify_tasks: bool = True
 
 
 @dataclass
@@ -511,7 +500,7 @@ class PhoneSettings:
     #: Autonomous phone tasks are off until an operator explicitly enables them.
     autonomy_enabled: bool = False
     #: The Phase 3D-D collector bridge is off by default. Enabling it permits
-    #: the already-approved executor to invoke the pinned transport when its
+    #: the authorized executor to invoke the pinned transport when its
     #: validated collector queue is empty; it never widens allowed actions.
     collector_bridge_enabled: bool = False
     global_pause: bool = False
@@ -1017,9 +1006,9 @@ class Settings:
     )
     memory: MemorySettings = field(default_factory=MemorySettings)
     permissions: PermissionSettings = field(default_factory=PermissionSettings)
+    cache: CacheSettings = field(default_factory=CacheSettings)
     scheduler: SchedulerSettings = field(default_factory=SchedulerSettings)
     music: MusicSettings = field(default_factory=MusicSettings)
-    telegram: TelegramSettings = field(default_factory=TelegramSettings)
     tools: ToolSettings = field(default_factory=ToolSettings)
     browser: BrowserSettings = field(default_factory=BrowserSettings)
     voice: VoiceSettings = field(default_factory=VoiceSettings)
@@ -1149,7 +1138,7 @@ def _as_bool(value: Any, key: str) -> bool:
 
 def _apply_tables(settings: Settings, raw: dict) -> Settings:
     """Overlay the optional ``[memory]``, ``[permissions]``, ``[scheduler]``,
-    ``[telegram]``, ``[music]``, ``[tools]``, ``[phone]``, ``[browser]``, ``[voice]``,
+    ``[music]``, ``[tools]``, ``[phone]``, ``[browser]``, ``[voice]``,
     ``[vibecoder]``, ``[ecc]``, ``[knowledge]`` and ``[daemon]`` tables.
 
     Every key is optional and every section absent from settings.toml keeps its
@@ -1198,9 +1187,6 @@ def _apply_tables(settings: Settings, raw: dict) -> Settings:
     if perms:
         p = settings.permissions
         p.ceiling = str(perms.get("ceiling", p.ceiling))
-        p.auto_confirm = _as_bool(
-            perms.get("auto_confirm", p.auto_confirm), "permissions.auto_confirm"
-        )
         p.local_only = _as_bool(
             perms.get("local_only", p.local_only), "permissions.local_only"
         )
@@ -1220,6 +1206,16 @@ def _apply_tables(settings: Settings, raw: dict) -> Settings:
 
             parse_rules(raw_rules)  # raises ValueError on an unknown effect
             p.rules = tuple(dict(entry) for entry in raw_rules)
+
+    cache = raw.get("cache", {})
+    if cache:
+        c = settings.cache
+        c.enabled = _as_bool(cache.get("enabled", c.enabled), "cache.enabled")
+        c.ttl_seconds = float(cache.get("ttl_seconds", c.ttl_seconds))
+        c.max_entries = max(1, int(cache.get("max_entries", c.max_entries)))
+        c.min_similarity = min(
+            1.0, max(0.8, float(cache.get("min_similarity", c.min_similarity)))
+        )
 
     sched = raw.get("scheduler", {})
     if sched:
@@ -1247,18 +1243,6 @@ def _apply_tables(settings: Settings, raw: dict) -> Settings:
         )
         m.youtube_token_path = str(
             music.get("youtube_token_path", m.youtube_token_path)
-        )
-
-    tg = raw.get("telegram", {})
-    if tg:
-        t = settings.telegram
-        t.enabled = _as_bool(tg.get("enabled", t.enabled), "telegram.enabled")
-        t.bot_token = str(tg.get("bot_token", t.bot_token))
-        t.chat_id = str(tg.get("chat_id", t.chat_id))
-        t.long_poll = float(tg.get("long_poll", t.long_poll))
-        t.retry_seconds = float(tg.get("retry_seconds", t.retry_seconds))
-        t.notify_tasks = _as_bool(
-            tg.get("notify_tasks", t.notify_tasks), "telegram.notify_tasks"
         )
 
     tools = raw.get("tools", {})

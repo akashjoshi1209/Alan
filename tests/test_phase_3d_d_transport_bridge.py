@@ -507,7 +507,7 @@ class Phase3DDBridgeTests(unittest.TestCase):
 
     def harness(self, *, bridge_enabled: bool) -> SimpleNamespace:
         bus = PhoneSafeEventBus()
-        gate = PermissionGate(auto_confirm=True)
+        gate = PermissionGate()
         control = PhoneControl()
         transport = BridgeFakeTransport(self.root / "screens")
         settings = PhoneSettings(

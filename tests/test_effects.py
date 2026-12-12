@@ -200,14 +200,8 @@ def test_events_are_emitted_on_the_bus(tmp_path) -> None:
 # -- registry integration -------------------------------------------------
 
 
-def _auto_confirm_gate():
-    gate = default_gate()
-    gate.auto_confirm = True
-    return gate
-
-
 def _registry(ledger) -> ToolRegistry:
-    reg = ToolRegistry(_auto_confirm_gate(), max_workers=2)
+    reg = ToolRegistry(default_gate(), max_workers=2)
     reg.register(
         ToolSpec(
             name="fs.write",
@@ -249,7 +243,7 @@ def test_registry_same_call_in_a_new_trace_reruns(tmp_path) -> None:
 
 def test_registry_records_failure(tmp_path) -> None:
     ledger = EffectLedger(tmp_path / "l.json")
-    reg = ToolRegistry(_auto_confirm_gate(), max_workers=2)
+    reg = ToolRegistry(default_gate(), max_workers=2)
 
     def boom(**_):
         raise RuntimeError("nope")
@@ -284,7 +278,7 @@ def test_safe_tools_are_not_recorded(tmp_path) -> None:
 
 
 def test_no_ledger_means_no_behaviour_change() -> None:
-    reg = ToolRegistry(_auto_confirm_gate(), max_workers=2)
+    reg = ToolRegistry(default_gate(), max_workers=2)
     reg.register(
         ToolSpec(
             name="fs.write", description="w",

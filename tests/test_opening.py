@@ -413,9 +413,7 @@ class RegisteredToolTest(unittest.TestCase):
     def _runtime(self):
         from alan.runtime import build_runtime
 
-        runtime = build_runtime()
-        runtime.gate.auto_confirm = True
-        return runtime
+        return build_runtime()
 
     def test_the_tool_is_registered_and_reachable(self) -> None:
         spec = self._runtime().registry.spec("system.open")
@@ -443,7 +441,6 @@ class RegisteredToolTest(unittest.TestCase):
 
         settings = Settings()
         settings.permissions.ceiling = "medium_risk"
-        settings.permissions.auto_confirm = True
         runtime = build_runtime(settings)
         result = runtime.registry.invoke("system.open", {"target": "notepad"})
         self.assertTrue(result.ok, result.error)

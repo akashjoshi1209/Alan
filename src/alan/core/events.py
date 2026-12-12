@@ -49,6 +49,8 @@ class Events:
     MODEL_COMPLETED = "model.completed"
     MODEL_COMPLETION_FAILED = "model.completion.failed"
     MODEL_FAILED = "model.failed"
+    CACHE_HIT = "cache.hit"
+    CACHE_STORED = "cache.stored"
     SUBAGENT_STARTED = "subagent.started"
     SUBAGENT_FINISHED = "subagent.finished"
     PLAN_CREATED = "plan.created"
@@ -58,7 +60,7 @@ class Events:
     REQUEST_STARTED = "request.started"
     REQUEST_FINISHED = "request.finished"
 
-    # Always-on operation: scheduler and approval queue (Phase 1).
+    # Always-on operation: the scheduler (Phase 1).
     SCHEDULER_STARTED = "scheduler.started"
     SCHEDULER_STOPPED = "scheduler.stopped"
     SCHEDULER_ERROR = "scheduler.error"
@@ -67,11 +69,8 @@ class Events:
     TASK_STARTED = "task.started"
     TASK_FINISHED = "task.finished"
     TASK_FAILED = "task.failed"
-    TASK_WAITING = "task.waiting_approval"
     TASK_PAUSED = "task.paused"
     TASK_RESUMED = "task.resumed"
-    APPROVAL_SUBMITTED = "approval.submitted"
-    APPROVAL_DECIDED = "approval.decided"
     ACTIVITY_ACCESSED = "activity.accessed"
 
 

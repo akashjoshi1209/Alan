@@ -67,7 +67,7 @@ class HelpScreenTest(unittest.TestCase):
     def test_completions_are_the_command_words_and_cannot_drift_from_help(self) -> None:
         options = cli._completion_options()
         for expected in ("/help", "/exit", "/reset", "/load", "/recall",
-                         "/approve", "/schedule"):
+                         "/schedule"):
             self.assertIn(expected, options)
         for option in options:
             self.assertNotIn(" ", option, "Tab completes whole command words")
@@ -155,15 +155,10 @@ def _status(**overrides) -> dict:
         # Reported separately from the microphone: an operator can be hearing
         # fine and have speech off, and doctor has to say which.
         "speech": {"state": "off", "note": "disabled in settings"},
-        "telegram": {
-            "enabled": False, "running": False,
-            "note": "not configured (set bot_token and chat_id)", "chat_id": "",
-        },
         "scheduler": {
             "enabled": True, "running": True, "tasks": 3,
-            "waiting": 1, "due": 0, "note": None,
+            "waiting": 0, "due": 0, "note": None,
         },
-        "pending_approvals": 0,
         "tools": ["open", "grep"],
         "agents": ["orchestrator", "browser"],
         "risk_ceiling": "privileged",
@@ -229,13 +224,6 @@ class DoctorRowsTest(unittest.TestCase):
                         "speech"),
             "err", "an unknown speech state must not draw a checkmark")
 
-    def test_telegram_distinguishes_off_configured_and_running(self) -> None:
-        self.assertEqual(self._state(_status(), "telegram"), "off")
-        enabled = {"enabled": True, "running": False, "note": "stopped", "chat_id": "1"}
-        self.assertEqual(self._state(_status(telegram=enabled), "telegram"), "warn")
-        enabled["running"] = True
-        self.assertEqual(self._state(_status(telegram=enabled), "telegram"), "ok")
-
     def test_scheduler_distinguishes_disabled_stopped_and_running(self) -> None:
         disabled = {"enabled": False, "running": False, "note": "disabled in settings"}
         self.assertEqual(self._state(_status(scheduler=disabled), "scheduler"), "off")
@@ -254,14 +242,6 @@ class DoctorRowsTest(unittest.TestCase):
         self.assertEqual(self._state(status, "brain"), "err")
         off = _status(knowledge={"enabled": False, "note": "disabled"})
         self.assertEqual(self._state(off, "brain"), "off")
-
-    def test_a_pending_approval_is_a_triangle_something_waits_on_you(self) -> None:
-        self.assertEqual(self._state(_status(), "approvals"), "info")
-        rows = cli._doctor_rows(_status(pending_approvals=2))
-        state, note = next(
-            (s, n) for name, s, n in rows if name == "approvals")
-        self.assertEqual(state, "warn")
-        self.assertIn("2", note)
 
     def test_no_available_model_is_an_error(self) -> None:
         status = _status(models=[

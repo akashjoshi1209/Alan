@@ -1,0 +1,28 @@
+{
+  "cases": [
+    {
+      "name": "model-list",
+      "request": "show models",
+      "success": true,
+      "regex": ["^(Available models:|No models available\\.)"],
+      "steps": ["list_models"],
+      "max_ms": 5000
+    },
+    {
+      "name": "refresh-models",
+      "request": "refresh models",
+      "success": true,
+      "contains": ["No models were activated"],
+      "steps": ["refresh_models"],
+      "max_ms": 5000
+    },
+    {
+      "name": "automatic-selection",
+      "request": "use automatic model selection",
+      "success": true,
+      "contains": ["automatic model selection"],
+      "steps": ["clear_selection"],
+      "max_ms": 5000
+    }
+  ]
+}

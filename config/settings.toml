@@ -229,26 +229,14 @@ mem0_store_path = ""
 # prompt can raise it.
 #
 # HIGH_RISK brings in exactly three capabilities: filesystem.delete,
-# browser.open and browser.click. All three set requires_confirmation, so each
-# individual call still asks you -- raising the ceiling widens what may be
-# *requested*, not what may happen unattended. PRIVILEGED stays unreachable and
+# browser.open and browser.click. Raising the ceiling widens what a request may
+# do; anything above the ceiling is refused. PRIVILEGED stays unreachable and
 # the FORBIDDEN set stays refused either way.
 #
 # It is also what makes web.open usable at all: the research agent declares
 # medium_risk while holding web.open, which is high_risk, so at the old ceiling
 # that tool could never run and the two settings contradicted each other.
-ceiling = "privileged"
-
-# auto_confirm = true lets Alan satisfy confirmation prompts itself.
-# ON: Alan approves every capability that would otherwise ask a human, so no
-# Approve / Reject dialog, terminal prompt or /activity approval card appears.
-# This also auto-approves paid inference and scheduled-task approvals. Only
-# capabilities in the FORBIDDEN set and anything in `deny` or blocked by a
-# `[[permissions.rules]]` rule are still refused.
-# OFF (the conservative default): every capability that needs a human answer
-# asks for it -- desktop dialogs, /api/approvals, terminal prompts, or
-# /activity for scheduled tasks; a surface with no channel fails closed.
-auto_confirm = true
+ceiling = "high_risk"
 
 # local_only = true keeps user facts and memory operations on this machine.
 # When it is true and no local model is running, Alan refuses those requests
@@ -264,16 +252,14 @@ deny = []
 # [[permissions.rules]] = operator rules layered on top of the ceiling.
 # Each rule names an action class and an effect:
 #
-#   allow  -> never ask for this exact action (still subject to `ceiling` and
-#             to the FORBIDDEN set; a rule can never reach either)
-#   ask    -> always ask before this action runs, even when the tier would
-#             not have required it
+#   allow  -> run (still subject to `ceiling` and the FORBIDDEN set; a rule
+#             can never reach either). The default for anything allowed.
 #   block  -> always denied
 #
 # Patterns: an exact capability ("shell.execute"), a namespace ("shell.*"), a
 # bare namespace ("shell"), or "*" for every capability. Last match wins.
 #
-# Rules exist because the tiers are coarse: "web.open is high risk, ask me" is
+# Rules exist because the tiers are coarse: "web.open is high risk, never" is
 # right for a stranger's machine and wrong for a URL on your own drive at home.
 # Uncomment and adjust to taste:
 #
@@ -283,12 +269,30 @@ deny = []
 #
 # [[permissions.rules]]
 # capability = "schedule.*"
-# effect = "ask"
+# effect = "allow"
+
+[cache]
+# Layer 7: answer a repeated conversation turn without paying the model twice.
+# Only "clean" turns are offered to the cache -- no memory recall or write, no
+# tool result, no conversation history, no privacy flag -- and the entry is
+# scoped to your identity, the local_only policy and the system prompt. A
+# changed persona or privacy setting therefore cannot serve an old answer.
+# Everything is in memory; nothing is written to disk.
+enabled = true
+# Seconds an answer stays usable.
+ttl_seconds = 600
+# LRU bound. A cache that grows forever is a memory leak with extra steps.
+max_entries = 256
+# 1.0 = exact match after case/whitespace normalisation. Lower values enable a
+# conservative token near-match; below ~0.8 different questions start to
+# collide, so the loader clamps it.
+min_similarity = 0.95
 
 [tools]
 # Every capability is opt-in. Local execution runs with Alan's OS permissions.
 # execution_root sets its default working directory and constrains file API
-# paths only; it is not an OS sandbox. Arbitrary execution always needs approval.
+# paths only; it is not an OS sandbox. Arbitrary execution is refused above the
+# configured ceiling.
 #
 # browser = true wires web.search and web.open to the sidecar. It does not start
 # one: with the sidecar down the tools report how to start it rather than
@@ -528,33 +532,6 @@ discovery_time = "09:00"
 # Optional native YouTube playlist API. Put ALAN_YOUTUBE_CLIENT_ID and
 # ALAN_YOUTUBE_CLIENT_SECRET in config\.env; OAuth tokens stay under data\music.
 
-[telegram]
-# Approvals on your phone (Phase 4). A scheduled task that stops at the
-# permission gate waits for a human; this bridge makes that human reachable.
-# It long-polls the Telegram Bot API -- Alan dials OUT, Telegram never calls
-# back in, so nothing on this network opens a port and Alan stays
-# offline-first.
-#
-#   bot_token  from @BotFather. LEAVE EMPTY to disable the bridge entirely.
-#   chat_id    the ONLY chat that may decide (/approve, /reject). Any other
-#              sender is ignored, silently. Message your bot once, then read
-#              the id from Telegram's getUpdates to find yours.
-#   long_poll  seconds each poll waits for a message (Telegram caps ~50).
-#   retry_seconds  pause after a network error.
-#
-# The token is a secret: do not commit it. A leaked token only ever reaches
-# the chat it is sent to, and only this chat's decisions are obeyed.
-enabled = true
-bot_token = ""
-chat_id = ""
-long_poll = 20.0
-retry_seconds = 3.0
-# Also announce task start / finish / failure to the chat, so the phone is a
-# place *results* reach you, not just decisions. A task stopped at the
-# permission gate is not repeated here -- its approval message already carries
-# the /approve instruction.
-notify_tasks = true
-
 [vibecoder]
 # Vibecoder writes the code; Alan plans, delegates and reports. Anything that
 # changes code is handed here rather than being written by Alan's own model,
@@ -632,7 +609,7 @@ timeout = 900.0
 # ordinary registry at SAFE risk, so the [permissions] rules below govern
 # them exactly like filesystem.* -- add a block rule on skill.* or ecc.* to
 # turn a whole namespace off again. No ECC hook is ported; its permission
-# auto-approve hook has no path into Alan (ADR-006).
+# auto-grant hook has no path into Alan (ADR-006).
 [ecc]
 # Master switch: catalog + skill.* tools + planner matching.
 enabled = true

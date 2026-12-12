@@ -17,11 +17,10 @@ shaped every decision here:
   *sequentially* in its own thread, each in a worker joined with a timeout, and
   refuses to start a task whose previous worker is still alive. There is no
   configuration for "run N at once"; the bounded concurrency is structural.
-* **Approvals stall, they do not fail silently.** A scheduled run that needs a
-  human files an :class:`~alan.permissions.queue.Approval`, stops, and marks
-  the task ``waiting_approval`` -- visible in ``/activity`` -- until somebody
-  decides. Approving re-queues the task immediately; rejecting pauses it so it
-  cannot nag or loop.
+* **No approval prompts.** A scheduled run is authorized by the same permission
+  gate as an interactive one; a capability the gate refuses fails the run
+  visibly in ``/activity`` instead of stalling on a question nobody is there
+  to answer.
 * **State survives a crash.** Every mutation is written with
   :func:`~alan.core.atomic.write_atomic` before the next one, so a crash
   mid-run loses at most the transition in flight, not the schedule.
@@ -50,12 +49,11 @@ from .events import EventBus, Events
 #: Task statuses. Transitions are one-way except pending <-> running.
 ST_PENDING = "pending"
 ST_RUNNING = "running"
-ST_WAITING = "waiting_approval"
 ST_PAUSED = "paused"
 ST_DONE = "done"
 ST_FAILED = "failed"
 
-VALID_STATUSES = (ST_PENDING, ST_RUNNING, ST_WAITING, ST_PAUSED, ST_DONE, ST_FAILED)
+VALID_STATUSES = (ST_PENDING, ST_RUNNING, ST_PAUSED, ST_DONE, ST_FAILED)
 
 #: How many run summaries a task keeps in the schedule file.
 RUN_HISTORY = 10
@@ -344,7 +342,6 @@ class ScheduledTask:
     run_count: int = 0
     max_runs: int = 0             # 0 = unlimited (only meaningful for interval)
     last_run_at: str = ""
-    blocked_by: str = ""          # approval id while waiting_approval
     runs: List[Dict[str, Any]] = field(default_factory=list)
 
     # -- derived ----------------------------------------------------------
@@ -374,7 +371,6 @@ class ScheduledTask:
             "run_count": self.run_count,
             "max_runs": self.max_runs,
             "last_run_at": self.last_run_at,
-            "blocked_by": self.blocked_by,
             "runs": list(self.runs),
         }
 
@@ -393,7 +389,6 @@ class ScheduledTask:
             run_count=int(raw.get("run_count", 0) or 0),
             max_runs=int(raw.get("max_runs", 0) or 0),
             last_run_at=str(raw.get("last_run_at", "")),
-            blocked_by=str(raw.get("blocked_by", "")),
             # Runs are read by `/activity --history` and `schedule show`, which
             # call ``run.get(...)`` on every entry. A corrupt store (hand-edited,
             # an older format) that holds non-dicts must not take the whole
@@ -584,7 +579,6 @@ class Scheduler:
         runner: TaskRunner,
         *,
         bus: Optional[EventBus] = None,
-        approvals: Any = None,  # Optional[ApprovalQueue]; Any avoids a cycle
         tick_seconds: float = 5.0,
         task_timeout: float = 600.0,
         now_fn: Callable[[], datetime] = _now_local,
@@ -592,7 +586,6 @@ class Scheduler:
         self.store = store
         self.runner = runner
         self.bus = bus
-        self.approvals = approvals
         self.tick_seconds = max(0.2, float(tick_seconds))
         # 0.1 rather than 1.0: a sub-second ceiling is useless in production,
         # but tests use tiny timeouts to exercise the abandoned-worker path
@@ -731,10 +724,9 @@ class Scheduler:
         if task is None:
             return None
         with self._lock:
-            if task.status not in (ST_PAUSED, ST_FAILED, ST_WAITING, ST_DONE):
+            if task.status not in (ST_PAUSED, ST_FAILED, ST_DONE):
                 return task
             task.status = ST_PENDING
-            task.blocked_by = ""
             if task.next_run_dt() is None or task.next_run_dt() <= self._now():
                 task.next_run_at = _iso(self._now())
             self.store.persist()
@@ -750,7 +742,6 @@ class Scheduler:
             if task.status == ST_RUNNING:
                 return task
             task.status = ST_PENDING
-            task.blocked_by = ""
             task.next_run_at = _iso(self._now())
             self.store.persist()
         self._emit(Events.TASK_RESUMED, task_id=task_id, reason="run_now")
@@ -767,34 +758,6 @@ class Scheduler:
             self.store.persist()
         self._emit(event, task_id=task_id, status=status)
         return task
-
-    # -- approvals --------------------------------------------------------
-
-    def on_approval_decided(self, approval: Any) -> None:
-        """Called by the ApprovalQueue after every decision.
-
-        Approved  -> the waiting task re-queues to run immediately.
-        Rejected  -> the task pauses; re-running is an explicit operator act,
-                     which is what keeps "no" from becoming a retry loop.
-        """
-        task_id = getattr(approval, "task_id", "")
-        if not task_id:
-            return
-        task = self.store.get(task_id)
-        if task is None or task.status != ST_WAITING:
-            return
-        with self._lock:
-            if getattr(approval, "status", "") == "approved":
-                task.status = ST_PENDING
-                task.blocked_by = ""
-                task.next_run_at = _iso(self._now())
-                event = Events.TASK_RESUMED
-            else:
-                task.status = ST_PAUSED
-                task.blocked_by = getattr(approval, "id", "")
-                event = Events.TASK_PAUSED
-            self.store.persist()
-        self._emit(event, task_id=task_id, approval_id=getattr(approval, "id", ""))
 
     # -- ticking ----------------------------------------------------------
 
@@ -856,13 +819,6 @@ class Scheduler:
 
     def _record(self, task: ScheduledTask, outcome: RunOutcome, now: datetime) -> None:
         """Apply one outcome to task state. The single write path per run."""
-        approvals_pending: Sequence[Any] = ()
-        if self.approvals is not None:
-            try:
-                approvals_pending = self.approvals.pending_for(task.id)
-            except Exception:  # pragma: no cover - defensive
-                approvals_pending = ()
-
         with self._lock:
             entry = {
                 "at": _iso(now),
@@ -873,13 +829,7 @@ class Scheduler:
             task.runs.append(entry)
             del task.runs[:-RUN_HISTORY]
 
-            if approvals_pending:
-                # The run stopped at a permission gate. That is neither a
-                # completion nor a crash -- it is a question waiting for a human.
-                task.status = ST_WAITING
-                task.blocked_by = approvals_pending[0].id
-                event = Events.TASK_WAITING
-            elif outcome.ok:
+            if outcome.ok:
                 task.run_count += 1
                 if task.is_interval and not (
                     task.max_runs and task.run_count >= task.max_runs
@@ -936,9 +886,6 @@ class Scheduler:
     def due_soon(self, now: Optional[datetime] = None) -> List[ScheduledTask]:
         now = now or self._now()
         return [t for t in self.store.list() if t.due(now)]
-
-    def waiting(self) -> List[ScheduledTask]:
-        return [t for t in self.store.list() if t.status == ST_WAITING]
 
     def activity_lines(self) -> List[str]:
         """Human-readable snapshot for ``/activity`` and ``alan activity``."""
